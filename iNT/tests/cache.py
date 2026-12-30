@@ -399,6 +399,16 @@ class SystemRoot(unittest.TestCase):
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertGreater(struct.unpack("<q", p.stdout)[0], 1)
 
+    def test_boot_identity_budget_reasons(self):
+        image = self.install_init()
+        image.write_bytes((BUILD / "traps").read_bytes())  # no arguments runs a busy loop
+        for timeout, limit, reason in ((5000, 1000, "instruction-budget"), (100, 600000000000, "budget-timeout")):
+            with self.subTest(reason=reason):
+                p = subprocess.run([HOST, "--boot", "--sysroot", self.root, "--trace", "--timeout-ms", str(timeout),
+                                    "--instruction-limit", str(limit)], capture_output=True, timeout=10)
+                self.assertEqual(p.returncode, 125, p.stderr)
+                self.assertIn(f"boot-shutdown reason={reason} exit=125".encode(), p.stderr)
+
     def test_boot_clock(self):
         image = self.install_init()
         cmd = [HOST, "--boot", "--sysroot", self.root]
@@ -741,6 +751,16 @@ class SystemRoot(unittest.TestCase):
                 else:
                     self.assertEqual(marker.read_bytes(), struct.pack("<II", 3, 2))
 
+        # Reuse the volume with one deleted file again. The earlier untraced
+        # boots must stay silent, while a traced boot should report compaction.
+        marker.unlink()
+        p = subprocess.run([HOST, "--boot", "--trace", "--sysroot", self.root, "--system-data", data,
+                            "--boot-process-limit", "2", "--guest-env", "SPAWN_TREE=2", "--timeout-ms", "10000"],
+                           capture_output=True, timeout=15)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn(b"system-data persistence pruned 1 dead owner slot(s)", p.stderr)
+        self.assertFalse(marker.exists())
+
     def test_boot_child_execve(self):
         folder = self.root / "sbin"
         folder.mkdir()
@@ -750,7 +770,7 @@ class SystemRoot(unittest.TestCase):
         for options in ([], ["--guest-env", "EXEC_IMPL=spawn"]):
             with self.subTest(options=options):
                 data = self.root.parent / ("setexec-data" if options else "exec-data")
-                data.mkdir()
+                (data / ("tmp" if options else "run")).mkdir(parents=True)
                 p = subprocess.run([HOST, "--boot", "--sysroot", self.root, "--system-data", data,
                                     "--guest-env", "EXEC_PROBE=parent", *options, "--timeout-ms", "10000"],
                                    capture_output=True, timeout=15)
@@ -819,7 +839,7 @@ class SystemRoot(unittest.TestCase):
         (folder / "replacement").write_bytes(replacement)
         (self.root / "StaticTrustCache").write_bytes(trust)
         data = self.root.parent / "exec-reject-data"
-        data.mkdir()
+        (data / "run").mkdir(parents=True)
         p = subprocess.run([HOST, "--boot", "--sysroot", self.root, "--system-data", data,
                             "--guest-env", "EXEC_PROBE=parent",
                             "--trace", "--timeout-ms", "10000"], capture_output=True, timeout=15)

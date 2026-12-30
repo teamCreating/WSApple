@@ -49,14 +49,18 @@ static std::filesystem::path systemMetalBundle() {
 static void selectMetalBundle(Mounts& paths) {
     paths.metalBundle.clear();
     if (paths.systemChildren && paths.systemChildren->graphics && paths.systemParent == 1 &&
-        paths.systemBootstrap && (paths.systemService || paths.systemApplication) &&
-        !paths.signing.serviceProxy && (paths.signing.flags & codesign::bootStatusPlatform))
+        paths.systemBootstrap && paths.managedImage() &&
+        system_process::graphicsAccess(paths.gpuMode, paths.cpuCompositor, paths.executableName, paths.signing)
+            == system_process::GraphicsAccess::metal)
         paths.metalBundle = systemMetalBundle();
+    system_process::applySystemMetalCapabilities(paths);
 }
 
 static int runSystemProcess(Mounts& paths, bool trace, std::span<const std::string> args,
-                            const inbox::Entry* pinned = nullptr) {
-    auto resolved = system_process::executable(paths.sysroot, paths.executableName, paths.executable);
+                            const inbox::Entry* pinned = nullptr,
+                            std::string_view appContainer = {}, std::string_view appSigningId = {}) {
+    auto resolved = system_process::systemExecutable(paths.sysroot, paths.systemData, paths.executableName,
+                                                      paths.systemApplication, paths.executable);
     if (resolved.error) throw std::runtime_error("invalid system executable " + paths.executableName);
     inbox::Entry program;
     if (!pinned && !openMountedImage(paths.executable, program))
@@ -70,10 +74,35 @@ static int runSystemProcess(Mounts& paths, bool trace, std::span<const std::stri
         paths.systemAuditVersion = system_process::Table::initAuditVersion;
     }
     if (paths.init || paths.systemPid) {
-        auto checked = codesign::bootSigning(image, file, paths.bootTrust.get());
-        if (paths.systemApplication && (!paths.bootTrust || !paths.bootTrust->matchesSystemLaunchProfile() ||
-            !checked.allowsSystemApplication(paths.executableName, paths.systemParent)))
-            throw std::runtime_error("invalid system application image");
+        auto checked = codesign::bootSigning(image, file, paths.bootTrust.get(), paths.executableName, paths.sysroot);
+        if (codesign::systemExtension(paths.executableName)) {
+            if (!paths.systemService || !paths.bootTrust || !paths.bootTrust->matchesSystemLaunchProfile() ||
+                !spawn_abi::mobileGroups(paths.credentials) ||
+                !checked.allowsSystemExtension(paths.executableName, paths.systemParent, appSigningId) ||
+                system_process::verifyPluginContainer(paths.systemData, appContainer,
+                    checked.identity.identifier, paths.environment).error)
+                throw std::runtime_error("invalid system extension image");
+        }
+        if (paths.systemApplication) {
+            if (!paths.bootTrust || !paths.bootTrust->matchesSystemLaunchProfile() ||
+                (!appContainer.empty() && !spawn_abi::applicationContainer(appContainer)) ||
+                !checked.allowsSystemApplication(paths.executableName, paths.systemParent, appContainer, appSigningId) ||
+                (!appContainer.empty() && system_process::verifyApplicationContainerMetadata(
+                    paths.systemData, appContainer, checked.identity.identifier).error))
+                throw std::runtime_error("invalid system application image");
+            if (!appContainer.empty()) {
+                const auto shortPath = appContainer.substr(sizeof("/private") - 1);
+                bool seenHome = false;
+                for (std::string_view entry : paths.environment) {
+                    if (!entry.starts_with("HOME=")) continue;
+                    entry.remove_prefix(5);
+                    if (seenHome || (entry != appContainer && entry != shortPath))
+                        throw std::runtime_error("invalid system application image");
+                    seenHome = true;
+                }
+            }
+        }
+        paths.sandboxContainer = appContainer;
         paths.signing = std::move(checked.identity);
         if (paths.init) {
             if (image.hasCodeSignature && !(paths.signing.flags & codesign::bootStatusSigned))
@@ -109,17 +138,23 @@ static int runSystemProcess(Mounts& paths, bool trace, std::span<const std::stri
     auto replace = [&](Mounts::Exec request) -> Result {
         using namespace idroid::darwin;
         if (!request.credentials.valid()) return {EPERM_, true};
+        const bool proxyBundle = request.proxyApplication || request.proxyWidget;
+        if (proxyBundle && (!codesign::mobileApplicationProxy(paths, request) ||
+            !paths.systemBootstrap || !paths.bootTrust || !paths.bootTrust->matchesSystemLaunchProfile()))
+            return {EPERM_, true};
         Replacement next{};
         auto& target = next.mounts;
         target = paths;
         target.systemApplication = false;
+        target.systemWidget = false;
         target.replaceImage = {};
         target.nanoAllocator = false;
         if (!request.keepBootstrap) target.systemBootstrap.reset();
         target.registeredBootstrap = request.registeredBootstrap;
         if (!request.keepRegisteredMemory) target.registeredMemory.reset();
         target.executableName = request.path;
-        auto resolved = system_process::executable(paths.sysroot, request.path, target.executable);
+        auto resolved = system_process::systemExecutable(paths.sysroot, paths.systemData, request.path,
+                                                         request.proxyApplication, target.executable, request.proxyWidget);
         if (resolved.error) return resolved;
         inbox::Entry input;
         if (!openMountedImage(target.executable, input)) return {ENOENT_, true};
@@ -129,24 +164,46 @@ static int runSystemProcess(Mounts& paths, bool trace, std::span<const std::stri
             next.image.trace = trace;
             auto checked = codesign::bootSigning(next.image, next.bytes, paths.bootTrust.get());
             if (!codesign::allowsProxyTarget(paths, request, checked)) return {EPERM_, true};
+            if (request.proxyWidget) {
+                if (system_process::verifyPluginContainer(paths.systemData, request.appContainer,
+                        checked.identity.identifier, request.env, trace).error) return {EACCES_, true};
+                target.foregroundApplication = false;
+                target.systemWidget = true;
+                if (trace) std::fprintf(stderr, " setexec-widget=%s", checked.identity.identifier.c_str());
+            }
+            if (request.proxyApplication) {
+                if (!request.appContainer.empty() && system_process::verifyApplicationContainerMetadata(
+                        paths.systemData, request.appContainer, checked.identity.identifier).error)
+                    return {EACCES_, true};
+                target.systemApplication = target.foregroundApplication = true;
+                target.nanoAllocator = request.nanoAllocator;
+                if (trace) std::fprintf(stderr, " setexec-application-category=%u",
+                                        unsigned(checked.member->constraintCategory));
+            }
             if (request.systemService) {
                 if (trace) std::fprintf(stderr, " setexec-category=%u embedded=%u",
                     checked.member ? unsigned(checked.member->constraintCategory) : 0, unsigned(checked.embedded));
-                if (!paths.signing.serviceProxy || paths.systemParent != 1 ||
-                    !checked.allowsSystemService(paths.systemParent)) return {ENOTSUP_, true};
+                if (!paths.signing.serviceProxy || paths.systemParent != 1) return {ENOTSUP_, true};
+                if (!checked.allowsSystemService(paths.systemParent) &&
+                    !(paths.systemBootstrap && paths.bootTrust && paths.bootTrust->matchesSystemLaunchProfile() &&
+                      codesign::allowsDataMigratorProxy(paths, request, checked))) return {ENOTSUP_, true};
             }
+            target.sandboxContainer = request.appContainer;
             target.signing = std::move(checked.identity);
             target.systemService = paths.systemService && request.systemService;
             if (next.image.hasCodeSignature && !(target.signing.flags & codesign::bootStatusSigned))
                 return {8, true};
-            if (!request.systemService && checked.embedded != codesign::EmbeddedLaunchPolicy::none) return {ENOTSUP_, true};
+            // allowsProxyTarget checked the exact signed widget parent fact.
+            if (!request.systemService && !request.proxyWidget &&
+                checked.embedded != codesign::EmbeddedLaunchPolicy::none) return {ENOTSUP_, true};
             if (paths.signing.flags & codesign::bootStatusPlatform) {
                 if (!(target.signing.flags & codesign::bootStatusPlatform)) return {EACCES_, true};
             }
             // Category 2 is qualified by the same firmware policy as launch type 1.
             // A differently sourced cache can identify platform code without
             // establishing what its constraint categories require at exec.
-            if (!request.systemService && checked.hasImplicitConstraint() && (!checked.matchesSystemCategory(2) ||
+            if (!request.systemService && !request.proxyApplication && checked.hasImplicitConstraint() &&
+                (!checked.matchesSystemCategory(2) ||
                 !paths.bootTrust || !paths.bootTrust->matchesSystemLaunchProfile()))
                 return {ENOTSUP_, true};
             target.interpreter.clear();
@@ -158,13 +215,17 @@ static int runSystemProcess(Mounts& paths, bool trace, std::span<const std::stri
         target.systemEnvironment = paths.systemEnvironment;
         system_process::mergeSystemEnvironment(target.environment, target.systemEnvironment);
         target.systemFiles = std::move(request.files);
+        target.systemCwd = std::move(request.cwd);
+        target.fileLimits = request.fileLimits;
+        target.creationMask = request.creationMask;
+        target.throttleDisk = request.throttleDisk;
         target.systemSignalMask = request.signalMask;
         target.systemGroup = request.group;
         target.systemSession = request.session;
         target.systemLogin = request.login;
         target.credentials = request.credentials;
         target.membership = request.membership;
-        if (request.systemService && paths.systemBootstrap) {
+        if ((request.systemService || proxyBundle) && paths.systemBootstrap) {
             // Keep the WSM task and adopt only the service rights selected
             // by the verified proxy after validating the replacement image.
             auto endpoint = std::make_shared<BootstrapEndpoint>();
@@ -179,6 +240,8 @@ static int runSystemProcess(Mounts& paths, bool trace, std::span<const std::stri
         }
         target.systemAuditVersion = paths.systemChildren->allocateAuditVersion();
         selectMetalBundle(target);
+        if (trace && target.systemService && target.cpuCompositor && target.executableName == "/usr/libexec/backboardd")
+            std::fprintf(stderr, " setexec-compositor=software");
         if (!target.systemAuditVersion) return {EAGAIN_, true};
         next.request = std::move(request);
         pending.emplace(std::move(next));
@@ -187,7 +250,9 @@ static int runSystemProcess(Mounts& paths, bool trace, std::span<const std::stri
     std::vector<std::string> replacementArgs;
     for (;;) {
         paths.replaceImage = replace;
-        int result = run(image, file, args, paths);
+        auto* disposable = paths.systemChildren && paths.systemChildren->limit() > 64 ? &file : nullptr;
+        system_process::workerLoad.run = system_process::WorkerLoadTiming::Clock::now();
+        int result = run(image, file, args, paths, disposable);
         paths.replaceImage = {};
         if (!pending) return result;
         paths = std::move(pending->mounts);
@@ -198,9 +263,19 @@ static int runSystemProcess(Mounts& paths, bool trace, std::span<const std::stri
         pending.reset();
         if (paths.systemBootstrap && !SessionIpc::bootExec(*paths.systemBootstrap, paths.systemAuditVersion))
             throw std::runtime_error("cannot advance inherited bootstrap audit version");
-        if (paths.systemIdentity) paths.systemIdentity->publish(paths.signing, paths.systemAuditVersion,
+        // RunningBoard can ask for the replacement's identity as soon as
+        // launchd observes NOTE_EXEC, before its first emulated instruction.
+        if (paths.systemBootstrap && paths.systemParent == 1 && (paths.systemWidget || paths.systemApplication)) {
+            BootAudit audit{paths.systemPid, paths.credentials.uid, paths.credentials.gid, paths.systemAuditVersion};
+            auto snapshot = system_process::launchImage(GetCurrentProcess(), paths.signing, audit, paths.launchPersona,
+                paths.systemGroup, paths.systemSession, paths.executableName, paths.credentials);
+            if (!SessionIpc::publishExecImage(*paths.systemBootstrap, audit.version, snapshot) && trace)
+                std::fprintf(stderr, "launch-image-deferred=%u\n", audit.pid);
+        }
+        if (paths.systemIdentity) paths.systemIdentity->publishExec(paths.signing, paths.systemAuditVersion,
             system_process::shortInfo(paths.systemPid, paths.systemParent, paths.systemGroup,
-                                      paths.systemSession, paths.executableName, paths.credentials));
+                                      paths.systemSession, paths.executableName, paths.credentials),
+            system_process::ProcessImage::from(image.uuid, paths.executableName));
     }
 }
 
@@ -260,6 +335,8 @@ static int runApplicationChild(Mounts& paths, bool trace, std::span<const std::s
 static int runSystemChild(int argc, wchar_t** argv) {
     using namespace system_process;
     if (argc != 6 && argc != 7) return 125;
+    const auto profile = std::getenv("IUWP_PROFILE_TRANSLATION");
+    if (profile && std::string_view(profile) == "1") workerLoad.enter();
     View identityView;
     try {
         auto length = std::stoul(argv[3]);
@@ -269,18 +346,40 @@ static int runSystemChild(int argc, wchar_t** argv) {
         if (!view) return 125;
         Startup state;
         std::memcpy(&state, view.get(), sizeof state);
+        if (state.privateWorkerTrace == 1 && state.parent == 1 && !state.applicationChild &&
+            std::wstring_view(argv[5]) == L"1" && GetFileType(GetStdHandle(STD_ERROR_HANDLE)) == FILE_TYPE_DISK) {
+            // Coalesce the header, arguments and result of a traced syscall.
+            // The engine flushes at the end of the call and before sleeping.
+            static char workerTrace[16384];
+            bufferedWorkerTrace = std::setvbuf(stderr, workerTrace, _IOFBF, sizeof workerTrace) == 0;
+        }
+        if (state.restoreEntryPriority) {
+            if (state.restoreEntryPriority != 1 || !state.systemService || state.parent != 1 ||
+                !restoreEntryPriority()) return 125;
+            if (std::wstring_view(argv[5]) == L"1")
+                std::fprintf(stderr, "boot-entry-thread pid=%u restored=1\n", state.pid);
+        }
         auto fileBytes = size_t(state.descriptorCount) * sizeof(BootDescriptor);
         if (!state.clock.valid() || (state.applicationChild && state.clock.divisor != 1) ||
+            !gpuModeName(state.gpuMode) || state.cpuCompositor > 1 ||
+            (state.gpuMode != GpuMode::full && !state.cpuCompositor) ||
+            (state.applicationChild && (state.cpuCompositor || state.graphics[0])) ||
             state.applicationChild > 1 || state.pid < 2 || state.pid > INT32_MAX ||
             state.arguments > maxStrings || state.environment > maxStrings || state.systemEnvironment > maxStrings ||
             (state.applicationChild && state.systemEnvironment) ||
-            state.descriptorCount > maxBootDescriptors || state.textBytes > maxText || !state.executable ||
+            !state.fileLimits.valid() || state.creationMask > 0777 || state.descriptorCount > maxBootDescriptors ||
+            state.textBytes > maxText || !state.executable ||
             bool(state.trustMapping) != bool(state.trustBytes) || !state.credentials.valid() ||
             state.login.back() || state.posixCredentials > 1 || state.foregroundApplication > 1 ||
             state.systemService > 1 || state.supervised > 1 || state.traceBootIpc > 1 ||
-            state.systemService > 1 || state.systemApplication > 1 || state.interactive > 1 ||
-            (state.systemApplication && (state.systemService || !state.foregroundApplication ||
-                !state.posixCredentials || !state.launchPersona || !state.bootstrapName ||
+            state.systemService > 1 || state.systemApplication > 1 || state.systemApplicationMetadata > 2 ||
+            (state.systemApplicationMetadata == 1) != bool(state.systemApplication) || state.interactive > 1 ||
+            (state.systemApplicationMetadata == 2 &&
+             (!state.systemService || !state.posixCredentials || !state.launchPersona || !state.bootstrapName ||
+              !spawn_abi::mobileGroups(state.credentials))) ||
+            (state.systemApplication && (state.systemService ||
+                (!state.foregroundApplication && !spawn_abi::backgroundSceneRole(state.membership.role)) ||
+                !state.posixCredentials || !state.launchPersona || !state.bootstrapName || argc != 7 ||
                 state.registeredBootstrap > 1 || bool(state.registeredBootstrap) != bool(state.secondaryBootstrap) ||
                 state.credentials.uid != 501 || state.credentials.gid != 501)) ||
             (state.posixCredentials && !state.credentials.uid) ||
@@ -288,10 +387,14 @@ static int runSystemChild(int argc, wchar_t** argv) {
              (state.applicationChild || state.parent != 1 || !state.trustMapping)) ||
             length != sizeof state + fileBytes + state.textBytes) return 125;
         if (state.applicationChild) {
+            if (state.firmwareMapping) return 125;
             if (state.parent <= 1 || state.trustMapping || state.bootstrapName || state.pidMapping ||
+                state.fileWake || state.persistWake ||
                 state.identityMapping || state.credentials.uid || state.auditVersion ||
                 state.networkMode > uint32_t(NetworkMode::client)) return 125;
-        } else if (!state.parent || state.parent >= state.pid || state.networkMode ||
+        } else if (!state.parent || state.parent >= state.pid ||
+                   state.networkMode > uint32_t(NetworkMode::client) ||
+                   (state.networkMode && state.clock.divisor != 1) ||
                    !state.pidMapping || !state.identityMapping ||
                    state.auditVersion <= Table::initAuditVersion || state.auditVersion > INT32_MAX) return 125;
         idroid::commpage::bootClock = state.clock;
@@ -309,6 +412,8 @@ static int runSystemChild(int argc, wchar_t** argv) {
             return value;
         };
         Mounts paths;
+        paths.gpuMode = state.gpuMode;
+        paths.cpuCompositor = state.cpuCompositor != 0;
         if (state.entryMapping || state.entryLength || state.entryProtection) {
             if (state.applicationChild || !state.entryMapping) return 125;
             paths.registeredMemory = SharedEntry::map(IpcHandle(reinterpret_cast<HANDLE>(state.entryMapping)),
@@ -318,7 +423,10 @@ static int runSystemChild(int argc, wchar_t** argv) {
         if (!state.applicationChild) {
             BOOL inJob = FALSE;
             if (!IsProcessInJob(GetCurrentProcess(), nullptr, &inJob) || !inJob) return 125;
-            paths.systemChildren = std::make_shared<Table>(Handle(reinterpret_cast<HANDLE>(state.pidMapping)));
+            paths.systemChildren = std::make_shared<Table>(Handle(reinterpret_cast<HANDLE>(state.pidMapping)),
+                Table::defaultProcessLimit, Handle(reinterpret_cast<HANDLE>(state.fileWake)),
+                Handle(reinterpret_cast<HANDLE>(state.persistWake)));
+            if (state.parent == 1) paths.systemChildren->initInfo = state.initInfo;
             if (state.graphics[0]) {
                 if (state.parent != 1 || !(state.systemService || state.systemApplication)) return 125;
                 paths.systemChildren->graphics = std::make_shared<gpu::Channel>(state.graphics);
@@ -328,6 +436,9 @@ static int runSystemChild(int argc, wchar_t** argv) {
                 Handle mapping(reinterpret_cast<HANDLE>(state.panelMapping));
                 paths.systemChildren->panel = std::make_shared<BootPanel>(state.display, mapping.get());
             }
+            if (state.firmwareMapping)
+                paths.systemChildren->firmware = std::make_shared<FirmwareIndex>(
+                    reinterpret_cast<HANDLE>(state.firmwareMapping));
             Handle identity(reinterpret_cast<HANDLE>(state.identityMapping));
             identityView.reset(MapViewOfFile(identity.get(), FILE_MAP_WRITE, 0, 0, sizeof(IdentityUpdates)));
             if (!identityView) return 125;
@@ -338,6 +449,7 @@ static int runSystemChild(int argc, wchar_t** argv) {
             mountSystemData(paths, argv[6]);
         }
         paths.executableName = next();
+        std::string appContainer, appSigningId;
         if (state.applicationChild) {
             auto path = [&] {
                 auto value = next();
@@ -349,13 +461,27 @@ static int runSystemChild(int argc, wchar_t** argv) {
             paths.bundleIdentifier = next();
             if (!installedApp(paths.bundle, paths.home, paths.bundleIdentifier)) return 125;
             paths.network = NetworkMode(state.networkMode);
-        } else if (paths.sysroot.empty()) return 125;
+        } else {
+            if (paths.sysroot.empty()) return 125;
+            paths.network = NetworkMode(state.networkMode);
+            if (state.systemApplicationMetadata) {
+                if (!system_process::validSystemLaunchRole(paths.executableName, state.systemApplicationMetadata == 2,
+                                                         state.foregroundApplication, state.membership.role)) return 125;
+                appContainer = next();
+                appSigningId = next();
+                if (state.systemApplicationMetadata == 2) {
+                    if (!codesign::systemExtension(paths.executableName) || !mobile::pluginContainer(appContainer))
+                        return 125;
+                } else if (!appContainer.empty() && !spawn_abi::applicationContainer(appContainer)) return 125;
+            }
+        }
         paths.systemPid = state.pid;
         paths.systemParent = state.parent;
         paths.systemService = state.systemService != 0;
         paths.systemApplication = state.systemApplication != 0;
         paths.parentVersion = state.parentVersion;
         paths.parentUniqueId = state.parentUniqueId;
+        paths.processUniqueId = state.processUniqueId;
         paths.systemAuditVersion = state.auditVersion;
         paths.systemGroup = state.group;
         paths.systemSession = state.session;
@@ -369,6 +495,8 @@ static int runSystemChild(int argc, wchar_t** argv) {
         paths.nanoAllocator = state.nanoAllocator;
         paths.foregroundApplication = state.foregroundApplication != 0;
         paths.systemPortHardLimit = state.portHardLimit;
+        paths.fileLimits = state.fileLimits;
+        paths.creationMask = state.creationMask;
         if (state.trustMapping)
             paths.bootTrust = codesign::BootTrust::adopt(reinterpret_cast<HANDLE>(state.trustMapping), state.trustBytes);
         paths.systemFiles.resize(state.descriptorCount);
@@ -402,8 +530,9 @@ static int runSystemChild(int argc, wchar_t** argv) {
         data.reset();
         bool trace = std::wstring_view(argv[5]) == L"1";
         paths.systemIdentity = static_cast<IdentityUpdates*>(const_cast<void*>(identityView.get()));
+        workerLoad.prepared = WorkerLoadTiming::Clock::now();
         int status = paths.applicationChild ? runApplicationChild(paths, trace, arguments, program) :
-            runSystemProcess(paths, trace, arguments, &program);
+            runSystemProcess(paths, trace, arguments, &program, appContainer, appSigningId);
         return status >= 0 && status <= 255 ? int(guestExitTag) | status : 0x100;
     } catch (const SignaledExit& error) {
         if (identityView && error.reason)
@@ -509,9 +638,9 @@ static void saveFrame(const std::filesystem::path& path, const iuwp::Frame& fram
 }
 
 static const char* classifyBootError(std::string_view message) {
-    if (message == "guest wait exceeds execution budget") return "budget-timeout";
-    if (message == "guest exceeded execution budget" ||
-        message == "guest exceeded execution budget or stopped unexpectedly") return "instruction-budget";
+    if (message == "guest wait exceeds execution budget" ||
+        message == "guest reached execution deadline") return "budget-timeout";
+    if (message == "guest exceeded execution budget") return "instruction-budget";
     if (message == "no system display frame submitted") return "no-frame";
     if (message.starts_with("guest abort (")) return "guest-abort";
     if (message.starts_with("guest boot stopped: required child ")) return "critical-child";
@@ -519,7 +648,7 @@ static const char* classifyBootError(std::string_view message) {
 }
 
 static void traceBootShutdown(bool trace, const char* reason, int exitCode) {
-    if (trace) std::fprintf(stderr, "\nboot-shutdown reason=%s exit=%d\n", reason, exitCode);
+    if (trace || iuwp::system_process::bootMetrics()) std::fprintf(stderr, "\nboot-shutdown reason=%s exit=%d\n", reason, exitCode);
 }
 
 // The first nonuniform scanout can still be the first step of a fade
@@ -544,7 +673,8 @@ static int runBootPanel(iuwp::Mounts paths, bool trace, const wchar_t* capture, 
         throw std::runtime_error("boot frame requires a new output file");
     const char* contrast = std::getenv("IUWP_BOOT_CAPTURE_CONTRAST");
     std::filesystem::path extra;
-    if (capture && trace && window && contrast && std::string_view(contrast) == "1") {
+    const bool evidence = trace || bootMetrics();
+    if (capture && evidence && window && contrast && std::string_view(contrast) == "1") {
         extra = capture;
         extra += L".contrast.bmp";
         if (std::filesystem::exists(extra)) throw std::runtime_error("boot contrast frame already exists");
@@ -559,18 +689,33 @@ static int runBootPanel(iuwp::Mounts paths, bool trace, const wchar_t* capture, 
     auto mode = test ? BootPanel::Input::test : window ? BootPanel::Input::window : BootPanel::Input::none;
     auto panel = std::make_shared<BootPanel>(paths.display, nullptr, mode);
     std::unique_ptr<iuwp::gpu::Worker> graphics;
-    if (!iuwp::gpu::bridgePath().empty()) {
+    const auto bridge = window ? iuwp::gpu::systemBridgePath() : iuwp::gpu::bridgePath();
+    paths.cpuCompositor = useCpuCompositor(paths.gpuMode, !bridge.empty());
+    if (!bridge.empty()) {
         try {
             if (iuwp::systemMetalBundle().empty()) throw std::runtime_error("missing Runtime/System/iUWPGPU.bundle");
             graphics = std::make_unique<iuwp::gpu::Worker>();
             auto& box = graphics->channel->box();
-            box.scanout = window && !test;
-            if (trace) std::fprintf(stderr, "system-gpu adapter=%s luid=%llx scanout=%d\n",
+            box.scanout = window && !test && !paths.cpuCompositor;
+            if (window && !test && paths.bootProcessLimit > 64) {
+                auto started = GetTickCount64();
+                const bool ok = graphics->probeClear();
+                if (evidence) std::fprintf(stderr, "boot-gpu-probe clear=%d elapsed_ms=%llu\n", int(ok),
+                                        (unsigned long long)(GetTickCount64() - started));
+                if (!ok) throw std::runtime_error("GPU clear/readback failed");
+            }
+            if (evidence) std::fprintf(stderr, "system-gpu adapter=%s luid=%llx scanout=%d\n",
                                     box.name, static_cast<unsigned long long>(box.luid), int(box.scanout));
         } catch (const std::exception& e) {
+            graphics.reset();
+            paths.cpuCompositor = true;
             std::fprintf(stderr, "system-gpu unavailable: %s; using CPU\n", e.what());
         }
+    } else if (window && evidence) {
+        std::fprintf(stderr, "system-gpu unavailable: no WSM_REIMS_DLL or bundled wsm_reims.dll; using CPU\n");
     }
+    if (evidence) std::fprintf(stderr, "boot-gpu mode=%s compositor=%s metal=%d\n", gpuModeName(paths.gpuMode),
+                               paths.cpuCompositor ? "cpu" : "gpu", int(bool(graphics)));
     iuwp::BootPointerGate pointers(idroid::commpage::clockDivisor());
     pointers.buttonRoute = [panel](const iuwp::BootFrameStamp& painted, uint64_t time) {
         return panel->buttonRoute(painted, time);
@@ -588,6 +733,7 @@ static int runBootPanel(iuwp::Mounts paths, bool trace, const wchar_t* capture, 
         guest.systemChildren->panel = panel;
         if (graphics) guest.systemChildren->graphics = graphics->channel;
         guest.cancelled = desktop.cancelled;
+        guest.bootMinimized = desktop.bootMinimized;
         bool captured = false;
         // Optional diagnostic capture after the SpringBoard fade-in. The
         // default still captures the first frame with any visible variation.
@@ -634,7 +780,7 @@ static int runBootPanel(iuwp::Mounts paths, bool trace, const wchar_t* capture, 
                             }())) {
                             saveFrame(capture, pixels, true);
                             frame.capturedVariedRGB = ticket && window;
-                            if (trace) std::fprintf(stderr, "\nsystem-panel pid=%u version=%u token=%u surface=%u "
+                            if (evidence) std::fprintf(stderr, "\nsystem-panel pid=%u version=%u token=%u surface=%u "
                                 "size=%ux%u sequence=%u\n", stamp.pid, stamp.version, stamp.token, stamp.surface,
                                 frame.width, frame.height, stamp.sequence);
                             captured = true;
@@ -752,6 +898,7 @@ int wmain(int argc, wchar_t** argv) {
     iuwp::Backend backend = iuwp::Backend::automatic;
     int first = 1;
     bool boot = false;
+    std::optional<iuwp::GpuMode> gpuMode;
     std::map<std::string, std::string> spawnHelpers;
     bool traceServices = false;
     bool trace = false, window = false, localPasteboard = false, closeAfterFrame = false;
@@ -781,6 +928,8 @@ int wmain(int argc, wchar_t** argv) {
     uint64_t instructions = 0;
     uint32_t timeout = 0;
     uint32_t bootProcessLimit = 0;
+    bool idleExit = false;
+    const wchar_t* servicePolicy = nullptr;
     uint32_t bootClockDivisor = 0;
     const wchar_t *dyld = nullptr, *home = nullptr, *cache = nullptr, *sysroot = nullptr, *systemData = nullptr;
     while (first < argc) {
@@ -798,6 +947,20 @@ int wmain(int argc, wchar_t** argv) {
         }
         if (arg == L"--boot" && !boot) { boot = true; ++first; continue; }
         if (arg == L"--trace-services") { traceServices = true; ++first; continue; }
+        if (arg == L"--gpu-mode") {
+            if (gpuMode || first + 1 >= argc || !(gpuMode = iuwp::system_process::parseGpuMode(argv[first + 1]))) {
+                std::fprintf(stderr, "expected one --gpu-mode full|apps|services\n");
+                return 125;
+            }
+            first += 2;
+            continue;
+        }
+        if (arg == L"--idle-exit" && !idleExit) { idleExit = true; ++first; continue; }
+        if (arg == L"--service-policy" && !servicePolicy && first + 1 < argc && *argv[first + 1]) {
+            servicePolicy = argv[first + 1];
+            first += 2;
+            continue;
+        }
         if (arg == L"--trace") { trace = true; ++first; continue; }
         if (arg == L"--isolated-pasteboard") { isolatedPasteboard = true; ++first; continue; }
         if (arg == L"--local-pasteboard") { localPasteboard = true; ++first; continue; }
@@ -1038,6 +1201,10 @@ int wmain(int argc, wchar_t** argv) {
         else if (arg == L"--sysroot") sysroot = argv[first++];
         else cache = argv[first++];
     }
+    if (gpuMode && !boot) {
+        std::fprintf(stderr, "--gpu-mode requires --boot\n");
+        return 125;
+    }
     if (systemData && !boot) {
         std::fprintf(stderr, "--system-data requires --boot\n");
         return 125;
@@ -1051,6 +1218,10 @@ int wmain(int argc, wchar_t** argv) {
         std::fprintf(stderr, "--boot-clock-divisor requires --boot and a scaled clock requires --network off\n");
         return 125;
     }
+    if ((idleExit || servicePolicy) && !boot) {
+        std::fprintf(stderr, "--idle-exit and --service-policy require --boot\n");
+        return 2;
+    }
     if (bootProcessLimit && !boot) {
         std::fprintf(stderr, "--boot-process-limit requires --boot\n");
         return 125;
@@ -1062,7 +1233,7 @@ int wmain(int argc, wchar_t** argv) {
     if (boot && (!sysroot || !*sysroot || first != argc || dyld || cache || home || runtime || !spawnHelpers.empty() ||
                  !bundleIdentifier.empty() || (window && !display.available()) || desktopLaunch != iuwp::DesktopLaunch::direct ||
                  localPasteboard || !steps.empty() || !pickedFiles.empty() || cancelPicker || closeAfterFrame)) {
-        std::fprintf(stderr, "usage: iuwp --boot --sysroot <dir> [--display WIDTHxHEIGHT[@SCALE] [--frame NEW.bmp] [--window]] [--boot-process-limit N | --process-limit N] [--boot-clock-divisor N] [--trace] [--timeout-ms N] [--instruction-limit N] [--network off|loopback|client] [--guest-env NAME=VALUE]... [--system-env NAME=VALUE]...\n");
+        std::fprintf(stderr, "usage: iuwp --boot --sysroot <dir> [--display WIDTHxHEIGHT[@SCALE] [--frame NEW.bmp] [--window]] [--gpu-mode full|apps|services] [--boot-process-limit N | --process-limit N] [--idle-exit] [--service-policy FILE] [--boot-clock-divisor N] [--trace] [--timeout-ms N] [--instruction-limit N] [--network off|loopback|client] [--guest-env NAME=VALUE]... [--system-env NAME=VALUE]...\n");
         return 125;
     }
     if (desktopLaunch != iuwp::DesktopLaunch::direct && (!window || !home || bundleIdentifier.empty())) {
@@ -1127,11 +1298,15 @@ int wmain(int argc, wchar_t** argv) {
             paths.systemEnvironment = std::move(systemEnvironment);
             iuwp::system_process::mergeSystemEnvironment(paths.environment, paths.systemEnvironment);
             if (bootClockDivisor && !idroid::commpage::startBootClock(bootClockDivisor)) return 125;
-            if (trace && bootClockDivisor > 1)
-                std::fprintf(stderr, "boot-clock divisor=%u\n", bootClockDivisor);
+            if (trace || iuwp::system_process::bootMetrics())
+                std::fprintf(stderr, "boot-clock divisor=%u\n", bootClockDivisor ? bootClockDivisor : 1u);
             paths.init = true;
+            paths.gpuMode = gpuMode.value_or(iuwp::GpuMode::full);
+            paths.cpuCompositor = true; // A panel boot updates this after probing the bridge.
             paths.traceBootIpc = trace && (paths.supervised || GetEnvironmentVariableW(L"IUWP_BOOT_IPC_TRACE", nullptr, 0));
             paths.bootProcessLimit = bootProcessLimit;
+            paths.idleExit = idleExit;
+            if (servicePolicy) paths.servicePolicy = std::filesystem::canonical(servicePolicy);
             if (systemData) iuwp::mountSystemData(paths, systemData);
             paths.executableName = "/sbin/launchd";
             paths.instructionLimit = instructions;

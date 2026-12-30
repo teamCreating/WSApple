@@ -21,6 +21,7 @@ pub(super) fn import_texture(
     width: u32,
     height: u32,
     d3d12: bool,
+    srgb: bool,
 ) -> Option<RtObj<RtTexture>> {
     reims_vgpu_vulkan::core::logging::init();
     let device = PLATFORM
@@ -55,9 +56,10 @@ pub(super) fn import_texture(
         return None;
     }
     let image = planes.pop()?;
-    // Imported planes are not assigned a shader resource index themselves;
-    // a same-format view allocates one for sampling while sharing the image.
-    image.new_texture_view(BGRA8_UNORM).ok()?
+    // Keep the D3D image and CPU transfers in the original byte format.
+    // The view controls sRGB conversion on sample and render only.
+    let format = if srgb { 81 } else { BGRA8_UNORM };
+    image.new_texture_view(format).ok()?
 }
 
 /// Return the DXGI adapter LUID used by the bridge's Vulkan device.
@@ -92,6 +94,31 @@ pub unsafe extern "C" fn wsm_reims_import_shared_v1(
     width: u32,
     height: u32,
 ) -> u32 {
+    // SAFETY: the caller supplies a live client and a borrowed NT handle.
+    unsafe { import_shared(client, handle, width, height, false) }
+}
+
+/// Import a BGRA8 surface using a BGRA8Unorm_sRGB Metal texture view.
+/// # Safety
+/// The client and borrowed NT handle must satisfy wsm_reims_import_shared_v1.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wsm_reims_import_shared_srgb_v1(
+    client: *mut Mutex<Client>,
+    handle: RawHandle,
+    width: u32,
+    height: u32,
+) -> u32 {
+    // SAFETY: same client and handle contract as the linear entry point.
+    unsafe { import_shared(client, handle, width, height, true) }
+}
+
+unsafe fn import_shared(
+    client: *mut Mutex<Client>,
+    handle: RawHandle,
+    width: u32,
+    height: u32,
+    srgb: bool,
+) -> u32 {
     if client.is_null()
         || handle.is_null()
         || handle as isize == -1
@@ -108,7 +135,7 @@ pub unsafe extern "C" fn wsm_reims_import_shared_v1(
         unsafe { client.as_ref() }?
             .lock()
             .ok()?
-            .register_shared(handle, width, height, None)
+            .register_shared(handle, width, height, None, srgb)
     })
     .ok()
     .flatten()
@@ -324,7 +351,7 @@ pub unsafe extern "C" fn wsm_reims_import_d3d12_v1(
         unsafe { client.as_ref() }?
             .lock()
             .ok()?
-            .register_shared(handle, width, height, Some(fence))
+            .register_shared(handle, width, height, Some(fence), false)
     })
     .ok()
     .flatten()

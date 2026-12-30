@@ -14,7 +14,7 @@ inline int runWorker(int argc, wchar_t** argv) {
         }
         Channel channel(handles);
         auto& box = channel.box();
-        Broker broker(bridgePath(), box);
+        Broker broker(systemBridgePath(), box);
         if (!SetEvent(channel.replyEvent())) return 125;
         while (WaitForSingleObject(channel.requestEvent(), INFINITE) == WAIT_OBJECT_0) {
             bool quit = box.request.op == stop;
@@ -63,6 +63,16 @@ public:
         process.reset(pi.hProcess);
         HANDLE wait[] = {channel->replyEvent(), pi.hProcess};
         check(WaitForMultipleObjects(2, wait, FALSE, 30000) == WAIT_OBJECT_0 && channel->box().luid);
+    }
+    // Exercise the real clear/readback path before the burst of daemon
+    // launches. The probe owns no presentation ticket or guest resources.
+    bool probeClear() {
+        Client probe(channel);
+        const IuwpClearColor color{1, 0, 0, 1};
+        std::array<uint8_t, 4> pixel{};
+        auto result = probe.command({clear, 0, 0, 1, 1},
+                                    {reinterpret_cast<const uint8_t*>(&color), sizeof color}, pixel);
+        return result.result && pixel == std::array<uint8_t, 4>{0, 0, 255, 255};
     }
     bool take(Frame& frame, Frame* capture = nullptr) {
         Request request{acquire};

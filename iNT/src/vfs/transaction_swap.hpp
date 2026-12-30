@@ -103,8 +103,10 @@ public:
 
 inline int acquire(const Path& path, const BY_HANDLE_FILE_INFORMATION& expected, inbox::Entry& file) {
     BY_HANDLE_FILE_INFORMATION actual{};
+    const ULONG kind = expected.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY ?
+                       FILE_DIRECTORY_FILE : FILE_NON_DIRECTORY_FILE;
     if (int e = mutations::open(path.parent, path.leaf, DELETE | FILE_WRITE_ATTRIBUTES | GENERIC_READ, FILE_OPEN,
-                                FILE_NON_DIRECTORY_FILE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                kind, FILE_SHARE_READ | FILE_SHARE_WRITE,
                                 file.handle, actual)) return e;
     if (!sameOwnerKey(actual, expected)) return EBUSY_;
     // Fail closed before the first rename if the volume ignored the ambient
@@ -141,6 +143,7 @@ inline bool preserveOwnerKey(HANDLE file, const BY_HANDLE_FILE_INFORMATION& expe
 // files by ID without DELETE or write access until this operation completes.
 inline int transactionSwap(const Path& a, const Path& b, const BY_HANDLE_FILE_INFORMATION& expectedA,
                            const BY_HANDLE_FILE_INFORMATION& expectedB) {
+    if ((expectedA.dwFileAttributes ^ expectedB.dwFileAttributes) & FILE_ATTRIBUTE_DIRECTORY) return ENOTSUP_;
     if (int e = txswap::checkParents(a, b)) return e;
     if (txswap::same(expectedA, expectedB)) return EINVAL_;
     static const txswap::Api api;

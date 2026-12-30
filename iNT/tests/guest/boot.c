@@ -100,6 +100,18 @@ static int boot_owners(void) {
         call(16, (word)"/sbin/launchd", 501, 501, 0, 0, 0) != -30 ||
         call(15, name, 01777, 0, 0, 0, 0) != -45 ||
         call(216, name, 0, 0, 1, 0, 0) != -45) return 137;
+    // logd_helper sets the data directory mode before handing it to _logd.
+    long parent = call(5, (word)"/private/var", 0x100000, 0, 0, 0, 0);
+    if (parent < 0 || call(467, parent, (word)"owner", 0751, 0x20, 0, 0) ||
+        call(468, -2, name, 272, 272, 0x20, 0) ||
+        call(339, fd, (word)info, 0, 0, 0, 0) || info[4] != 272 || info[5] != 272 ||
+        (info[1] & 0777) != 0751 ||
+        call(468, parent, (word)"owner", -1, 20, 0, 0) ||
+        call(468, parent, (word)"owner", 0, 0, 1, 0) != -22 ||
+        call(468, parent, (word)"missing", 0, 0, 0, 0) != -2 ||
+        call(468, -2, (word)"/sbin/launchd", 0, 0, 0x20, 0) != -30 ||
+        call(339, fd, (word)info, 0, 0, 0, 0) || info[4] != 272 || info[5] != 20 ||
+        call(6, parent, 0, 0, 0, 0, 0)) return 138;
     if (call(123, fd, 501, 501, 0, 0, 0) ||
         call(123, fd, -1, 20, 0, 0, 0) || call(123, fd, 502, -1, 0, 0, 0) ||
         call(123, fd, -1, -1, 0, 0, 0) || call(339, fd, (word)info, 0, 0, 0, 0) ||
@@ -110,6 +122,58 @@ static int boot_owners(void) {
         call(338, moved, (word)info, 0, 0, 0, 0) || info[4] != 502 || info[5] != 20 ||
         call(220, moved, (word)attr, (word)ids, sizeof ids, 0, 0) ||
         ids[0] != sizeof ids || ids[1] != 502 || ids[2] != 20) return 101;
+    return 0;
+}
+
+static int boot_creation_modes(void) {
+    unsigned info[36];
+    word folder = (word)"/var/mask-test", name = (word)"item";
+    if (call(60, 010027, 0, 0, 0, 0, 0) != 0022 || call(136, folder, 0777, 0, 0, 0, 0) ||
+        call(338, folder, (word)info, 0, 0, 0, 0) || (info[1] & 0777) != 0750) return 144;
+    long dir = call(5, folder, 0, 0, 0, 0, 0);
+    long fd = call(463, dir, name, 0xa02, 0666, 0, 0);
+    if (dir < 0 || fd < 0 || call(339, fd, (word)info, 0, 0, 0, 0) || (info[1] & 0777) != 0640 ||
+        call(6, fd, 0, 0, 0, 0, 0) || call(60, 0777, 0, 0, 0, 0, 0) != 0027) return 145;
+    // Reject malformed or unsupported ACLs without applying a partial chmod.
+    unsigned security[17] = {0};
+    const unsigned none = 0xffffff9b;
+    if (call(282, folder, none, none, 0700, (word)security, 0) != -22) return 148;
+    security[0] = 0x012cc16d;
+    security[9] = 129;
+    if (call(283, dir, none, none, 0700, (word)security, 0) != -22) return 148;
+    security[9] = 1;
+    if (call(282, folder, none, none, 0700, (word)security, 0) != -45 ||
+        call(339, dir, (word)info, 0, 0, 0, 0) || (info[1] & 0777) != 0750 ||
+        call(283, dir, none, none, 0700, 0, 0) ||
+        call(339, dir, (word)info, 0, 0, 0, 0) || (info[1] & 0777) != 0700) return 149;
+    // O_CREAT on a preexisting file must not change its permissions.
+    unsigned permit[23] = {0x012cc16d, [9] = 2, [11] = 0xabefcdab, 0xcdabefcd, 0xefcdabef, 0x2b010000,
+                           0x161, 0x3ffe, 0xabefcdab, 0xcdabefcd, 0xefcdabef, 0x2b010000, 1, 0x624};
+    unsigned observed[23] = {0};
+    word size = sizeof observed;
+    if (call(282, folder, none, none, ~0u, (word)permit, 0) ||
+        call(343, dir, (word)info, (word)observed, (word)&size, 0, 0) || size != sizeof permit) return 150;
+    for (unsigned i = 0; i < 23; ++i) if (observed[i] != permit[i]) return 150;
+    fd = call(5, (word)"/var/mask-test/item", 0x202, 0, 0, 0, 0);
+    if (fd < 0 || call(339, fd, (word)info, 0, 0, 0, 0) || (info[1] & 0777) != 0640 ||
+        call(6, fd, 0, 0, 0, 0, 0) || call(6, dir, 0, 0, 0, 0, 0)) return 146;
+    fd = call(216, (word)"/var/mask-test/zero", 0xa02, 4, 0, 0666, 0);
+    if (fd < 0 || call(339, fd, (word)info, 0, 0, 0, 0) || (info[1] & 0777) ||
+        call(6, fd, 0, 0, 0, 0, 0) || call(60, 0022, 0, 0, 0, 0, 0) != 0777) return 147;
+    return 0;
+}
+
+static int boot_flock(void) {
+    long a = call(5, (word)"/var/probe", 0, 0, 0, 0, 0);
+    long b = call(5, (word)"/private/var/probe", 0, 0, 0, 0, 0);
+    long copy = call(41, a, 0, 0, 0, 0, 0);
+    if (a < 0 || b < 0 || copy < 0 ||
+        call(131, -1, 1, 0, 0, 0, 0) != -9 || call(131, a, 4, 0, 0, 0, 0) != -22 ||
+        call(131, a, 1, 0, 0, 0, 0) || call(131, b, 5, 0, 0, 0, 0) ||
+        call(131, copy, 6, 0, 0, 0, 0) != -35 || call(131, b, 8, 0, 0, 0, 0) ||
+        call(131, a, 2, 0, 0, 0, 0) || call(6, a, 0, 0, 0, 0, 0) ||
+        call(131, b, 5, 0, 0, 0, 0) != -35 || call(6, copy, 0, 0, 0, 0, 0) ||
+        call(131, b, 6, 0, 0, 0, 0) || call(6, b, 0, 0, 0, 0, 0)) return 143;
     return 0;
 }
 
@@ -199,11 +263,28 @@ static int boot_snapshots(void) {
     if (found != 1 || call(199, dir, 0, 0, 0, 0, 0) ||
         call(461, dir, (word)attrs, (word)buffer, sizeof buffer, 0x20, 0) != 1 ||
         !equal((const char *)buffer + 36, scene)) return 132;
+    // SpringBoard's wallpaper cache enumeration uses FSOPT_PACK_INVAL.
+    // File attributes reserve seven words even for a directory.
+    unsigned cache_attrs[] = {5, 0x82079e0bu, 0, 0, 0x22d, 0};
+    unsigned record[128];
+    if (call(199, dir, 0, 0, 0, 0, 0) ||
+        call(461, dir, (word)cache_attrs, (word)record, sizeof record, 8, 0) != 1 ||
+        record[1] != cache_attrs[1] || record[4] || record[6] != 132 ||
+        !equal((const char *)&record[39], scene)) return 141;
+    for (unsigned i = 32; i < 39; ++i) if (record[i]) return 141;
     long file = call(463, dir, (word)"sceneID:com.apple.purplebuddy-default/snapshot", 0xa02, 0600, 0, 0);
     char path[1024];
     if (file < 0 || output(file, "scene", 5) != 5 || call(92, file, 50, (word)path, 0, 0, 0) ||
         !equal(path, "/private/var/moved/sceneID:com.apple.purplebuddy-default/snapshot") ||
         call(6, file, 0, 0, 0, 0, 0) || call(6, dir, 0, 0, 0, 0, 0)) return 133;
+    long nested = call(5, (word)"/private/var/moved/sceneID:com.apple.purplebuddy-default", 0, 0, 0, 0, 0);
+    unsigned status[36];
+    if (nested < 0 || call(338, (word)path, (word)status, 0, 0, 0, 0) ||
+        call(461, nested, (word)cache_attrs, (word)record, sizeof record, 8, 0) != 1 ||
+        record[0] != 168 || record[4] != cache_attrs[4] || record[6] != 132 ||
+        record[32] != 1 || record[33] != status[26] * 512 || record[34] ||
+        record[35] != status[28] || record[36] != status[6] || record[37] != 5 || record[38] ||
+        !equal((const char *)&record[39], "snapshot") || call(6, nested, 0, 0, 0, 0, 0)) return 142;
     return 0;
 }
 
@@ -266,7 +347,7 @@ static int boot_volume_attributes(void) {
     // UUID, valid/native attributes and one padded NUL for the missing name.
     const unsigned expected[35] = {
         [0] = 140, [1] = 0x80000000, [2] = 0x40020000, [10] = 96, [11] = 1,
-        [13] = 2, [17] = 2, [24] = 0xca279e2f, [25] = 0x407ad001, [26] = 5, [27] = 1
+        [13] = 2, [17] = 2, [24] = 0xca279e2f, [25] = 0x407ad001, [26] = 5, [27] = 0x62f
     };
     const char *paths[] = {"/", "/private/var", "/sbin/launchd"};
     for (unsigned i = 0; i < 3; ++i) {
@@ -452,6 +533,27 @@ static int boot_volumes(long executable) {
                 call(235, fd_s, (word)"", 0, 0, 0, 0) != -22 ||
                 call(235, 999, root_installed, 0, 0, 0, 0) != -9 ||
                 call(235, kq, root_installed, 0, 0, 0, 0) != -22) return 119;
+            const word identity = (word)"com.apple.containermanager.identity";
+            long dirfd = call(5, directory, 0, 0, 0, 0, 0);
+            if (dirfd < 0 || call(237, dirfd, identity, value, len, 0, 0) != -13 ||
+                call(237, fd_f, key, value, len, 0, create) != -17 ||
+                call(237, fd_f, key, value, len, 0, create | replace) != -22 ||
+                call(237, fd_f, key, value, len, 0, nofollow) != -22 ||
+                call(237, fd_f, key, value, len, 1, 0) != -22 ||
+                call(237, fd_s, key, value, len, 0, 0) != -30 ||
+                call(237, 999, key, value, len, 0, 0) != -9 ||
+                call(237, fd_f, root_installed, value, len, 0, 0) != -45 ||
+                call(237, fd_f, key, value, len - 1, 0, replace) ||
+                call(234, file, key, 0, 0, 0, 0) != len - 1) return 121;
+            if (call(237, dirfd, key, value, len, 0, create) ||
+                call(128, directory, moved, 0, 0, 0, 0) ||
+                call(234, moved, key, 0, 0, 0, 0) != len ||
+                call(239, dirfd, key, nofollow, 0, 0, 0) != -22 ||
+                call(239, dirfd, key, 0, 0, 0, 0) ||
+                call(239, dirfd, key, 0, 0, 0, 0) != -93 ||
+                call(234, moved, key, 0, 0, 0, 0) != -93 ||
+                call(128, moved, directory, 0, 0, 0, 0)) return 122;
+            call(6, dirfd, 0, 0, 0, 0, 0);
             call(6, kq, 0, 0, 0, 0, 0);
             call(6, fd_s, 0, 0, 0, 0, 0);
             call(6, fd_f, 0, 0, 0, 0, 0);
@@ -484,6 +586,10 @@ static int boot_volumes(long executable) {
     // Write through the short alias and read back through the mount point.
     long fd = call(5, (word)"/var/probe", 0x201, 0600, 0, 0, 0);
     if (fd < 0 || output(fd, "data", 4) != 4) return 66;
+    int modes = boot_creation_modes();
+    if (modes) return modes;
+    int locked = boot_flock();
+    if (locked) return locked;
     int exchange = boot_swap(fd);
     if (exchange) return exchange;
     if (call(10, (word)"/var/class-d", 0, 0, 0, 0, 0)) return 98;
@@ -495,9 +601,12 @@ static int boot_volumes(long executable) {
         call(92, dir, set_class, 1, 0, 0, 0) != -45 ||
         call(92, dir, set_class, 0x100000004UL, 0, 0, 0) != -45 ||
         call(406, dir, get_class, 0, 0, 0, 0) != class_d) return 106;
+    unsigned probe_stat[36];
     if (call(467, dir, (word)"probe", 0644, 0x20, 0, 0) ||
-        call(467, dir, (word)"probe", 0600, 0, 0, 0) != -45 ||
+        call(339, fd, (word)probe_stat, 0, 0, 0, 0) || (probe_stat[1] & 0777) != 0644 ||
+        call(467, dir, (word)"probe", 0600, 0, 0, 0) ||
         call(467, dir, (word)"probe", 0644, 1, 0, 0) != -22 ||
+        call(339, fd, (word)probe_stat, 0, 0, 0, 0) || (probe_stat[1] & 0777) != 0600 ||
         call(6, dir, 0, 0, 0, 0, 0)) return 93;
     // A private read-only MAP_RESILIENT_CODESIGN data mapping like logd's
     // timesync reader. It cannot be promoted to writable or executable.

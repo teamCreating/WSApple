@@ -81,6 +81,15 @@ int main() {
         CHECK(!created.error && !systemFiles.close(created.value).error);
         auto file = dir / "cache.plist";
         CHECK(std::ofstream(file) << "original");
+        // PhotoLibraryServices probes regular files with O_SYMLINK.
+        auto probe = systemFiles.open("/var/tmp/service/cache.plist", O_SYMLINK_ | O_CLOEXEC_);
+        CHECK(!probe.error);
+        char contents[8]{};
+        auto data = systemFiles.readAt(probe.value, 0, contents, sizeof contents);
+        CHECK(!data.error && data.value == sizeof contents && !std::memcmp(contents, "original", 8));
+        CHECK(!systemFiles.close(probe.value).error);
+        CHECK(systemFiles.open("/var", O_SYMLINK_).error);
+        CHECK(systemFiles.open(cache, O_SYMLINK_ | O_WRONLY_ | O_TRUNC_).error && bytes(file) == "original");
         auto single = systemFiles.open(cache, O_NOFOLLOW_ANY_ | unique);
         CHECK(!single.error);
         CHECK(!(systemFiles.spawnFiles(Files::Transfer::exec).at(uint32_t(single.value)).flags & unique));
@@ -100,6 +109,7 @@ int main() {
         if (!ec) {
             auto link = systemFiles.open(cache, O_NOFOLLOW_ANY_ | unique);
             CHECK(link.error && link.value == ELOOP_);
+            CHECK(systemFiles.open(cache, O_SYMLINK_).error);
         }
         // The data volume is fixed, but its guest-visible descendants can change.
         auto movedVolume = root / "MovedVolume";
@@ -197,8 +207,28 @@ int main() {
         CHECK(!present.error && !firmware.close(present.value).error);
         CHECK(fs::remove(flags / "Test.plist") && flag().error);
         CHECK(!MoveFileW(flags.c_str(), (root / "MovedFlags").c_str()));
+        for (std::string collection : {"Applications", "System/Library/CoreServices",
+                                       "System/Library/ExtensionKit/Extensions"}) {
+            auto parent = root / collection;
+            auto bundleDir = parent / "Demo.bundle";
+            auto openInfo = [&] {
+                return firmware.open("/" + collection + "/Demo.bundle/Info.plist", idroid::darwin::O_RDONLY_);
+            };
+            CHECK(openInfo().error);
+            CHECK(fs::create_directories(bundleDir));
+            CHECK(openInfo().error);
+            CHECK(std::ofstream(bundleDir / "Info.plist") << "info");
+            auto opened = openInfo();
+            CHECK(!opened.error && !firmware.close(opened.value).error);
+            CHECK(!MoveFileW(parent.c_str(), (root / "MovedCollection").c_str()));
+            CHECK(MoveFileW(bundleDir.c_str(), (parent / "Old.bundle").c_str()));
+            CHECK(openInfo().error);
+        }
         paths.sysroot = moved;
         firmware.mount(paths);
+        CHECK(MoveFileW((system / "Library/ExtensionKit").c_str(), (root / "MovedKit").c_str()));
+        CHECK(MoveFileW((root / "Applications").c_str(), (root / "MovedApps").c_str()));
+        CHECK(MoveFileW((system / "Library/CoreServices").c_str(), (root / "MovedCore").c_str()));
         CHECK(MoveFileW(flags.c_str(), (root / "MovedFlags").c_str()));
         CHECK(lookup().error);
         CHECK(MoveFileW(alternate.c_str(), (root / "MovedLibrary").c_str()));

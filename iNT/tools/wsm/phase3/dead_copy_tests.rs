@@ -31,7 +31,7 @@ fn boot_bootstrap_copy_of_dead_send_is_a_sentinel_not_a_grant() {
     assert_eq!(send_right(&mut child, target, dead, 19, 8), 0x1000000a);
     empty_queue(&mut root, service);
 
-    let mut plain = Task(Client::local(Arc::new(Kernel::default())), staging().unwrap());
+    let mut plain = Task(Client::local(Arc::new(Kernel::default())), staging().unwrap(), None);
     let dest = plain.0.allocate(1).unwrap();
     let port = plain.0.allocate(1).unwrap();
     assert_eq!(plain.0.insert(dest, dest, 20), 0);

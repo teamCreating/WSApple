@@ -380,7 +380,8 @@ std::shared_ptr<PointerAuth> makeAuth(bool abi) {
     return std::make_shared<NativeAuth>(abi);
 }
 
-int run(const Image& image, Bytes file, std::span<const std::string> args, const Mounts& paths) {
+int run(const Image& image, Bytes file, std::span<const std::string> args, const Mounts& paths,
+        std::vector<uint8_t>*) {
     if (paths.backend == Backend::translated)
         throw std::runtime_error("this host only supports native ARM64");
     return runNative(image, file, args, paths);

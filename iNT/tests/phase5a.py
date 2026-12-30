@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Collect iOS Phase 5A boot evidence. A verified image does not prove service readiness or UI."""
 import argparse
+from contextlib import contextmanager
 from datetime import datetime
 from hashlib import file_digest, sha256
 import json
@@ -13,7 +14,10 @@ import stat
 import struct
 import subprocess
 import sys
+import tempfile
+import time
 
+import poster_cache
 from userspace import default_host, executable_uuids, spawn_diagnostics
 
 
@@ -76,12 +80,24 @@ UIKIT_SPAWN = re.compile(
     r"pid=([1-9][0-9]{0,9}) host-pid=[1-9][0-9]{0,9} suspended=0 -> 0)")
 APP_OPEN = re.compile(r"pc=[0-9a-f]{1,16} open\[5\] [0-9a-f]{1,16} (?:0|4|100) 0 "
                       rf"path=/Applications/({'|'.join(APP_IDS)})\.app/(Info\.plist|\1) -> [0-9a-f]{{1,8}}")
+# Count cold scan progress independently of the small app acceptance set.
+LS_BUNDLE_ROOTS = {
+    "Applications": ".app",
+    "System/Library/CoreServices": ".app",
+    "System/Library/Frameworks": ".framework",
+    "System/Library/PrivateFrameworks": ".framework",
+    "System/Library/ExtensionKit/Extensions": ".appex",
+}
+LS_INFO_OPEN = re.compile(
+    r"pc=[0-9a-f]{1,16} (?:open\[5\]|open_nocancel\[398\]) [0-9a-f]{1,16} [0-9a-f]{1,8} 0 "
+    rf"path=/({'|'.join(map(re.escape, LS_BUNDLE_ROOTS))})/([^/\r\n]{{1,255}})/Info\.plist -> [0-9a-f]{{1,8}}")
+LS_TRIM = re.compile(r"boot-idle-trim resident-mib=\d+ available-mib=\d+")
 # 24C69 lsd commits each store by renaming a sibling file in its own container.
 LS_RENAME = re.compile(
     r"pc=[0-9a-f]{1,16} rename\[128\] [0-9a-f]{1,16} [0-9a-f]{1,16} path=/private/"
     r"(?P<store>var/mobile/Containers/Data/InternalDaemon/[A-F0-9]{8}(?:-[A-F0-9]{4}){3}-[A-F0-9]{12}/"
     r"Library/Caches/(?P<system>SystemDataOnly-)?com\.apple\.LaunchServices-35651616-v2)"
-    r"\([0-9a-f]{8}~\)\.csstore path=/private/(?P=store)\.csstore -> 0")
+    r"\([0-9a-f]{1,8}~\)\.csstore path=/private/(?P=store)\.csstore -> 0")
 
 
 MSG2 = re.compile(r"pc=[0-9a-f]{1,16} mach_msg2_trap\[-47\]((?: [0-9a-f]{1,16}){8})(.*?)"
@@ -95,6 +111,8 @@ STOP = re.compile(r"stop pc=([0-9a-f]{1,16}) lr=[0-9a-f]{1,16} thread=[1-9][0-9]
 FRAME = re.compile(r"frame\[([0-9]+)\]=([1-9a-f][0-9a-f]{0,11})")
 WINDOW_QUEUE = re.compile(r"window-(?:hid|power) queue-(wake|drained) port=((?!ffffffff$)[1-9a-f][0-9a-f]{0,7})")
 WINDOW_CONTACT = re.compile(r"window-hid contact phase=([1-4]) interval-ms=([0-9]{1,15}) lag-ms=([0-9]{1,15})")
+WINDOW_SCANOUT = re.compile(r"window-scanout pid=(\d{1,10}) version=(\d{1,10}) token=(\d{1,10}) "
+                            r"surface=(\d{1,10}) sequence=(\d{1,10}) tick=(\d{1,20})")
 WINDOW_DEVICE = re.compile(r"window-(?:hid|power) pid=([1-9][0-9]{0,9}) version=([1-9][0-9]{0,9}) "
                            r"device=([1-9a-f][0-9a-f]{0,5}03) enabled=1")
 WINDOW_OPEN = re.compile(r" io-connection=([1-9a-f][0-9a-f]{0,5}03) wake=0 service=([0-9a-f]{3,8}) "
@@ -260,6 +278,12 @@ ICON_PC = r"pc=[0-9a-f]{1,16} "
 ICON_PTR = r"[0-9a-f]{1,16}"
 ICON_FD = r"[1-9a-f][0-9a-f]{0,7}"
 ICON_OPEN = re.compile(ICON_PC + rf"open\[5\] {ICON_PTR} 40100000 0 path=/{ICON_DIR}/? -> ({ICON_FD})")
+# A reused data volume can load its active layout without saving it again.
+ICON_LOAD = re.compile(
+    ICON_PC + rf"open\[5\] {ICON_PTR} 4 0 path=/{ICON_DIR}/IconState\.plist -> (?P<fd>{ICON_FD})\n" +
+    ICON_PC + rf"fstat64\[339\] (?P=fd) {ICON_PTR} -> 0\n" +
+    ICON_PC + rf"read\[3\] (?P=fd) {ICON_PTR} (?P<size>[1-9a-f][0-9a-f]{{0,7}}) -> (?P=size)\n" +
+    ICON_PC + r"close\[6\] (?P=fd) -> 0")
 # 24C69 writes a temporary file (in a sibling or NSIRD_SpringBoard_* dir) and commits it with renameat.
 # Require the same directory descriptors, matching temp dir path, a complete write and a synced file.
 ICON_SAVE = re.compile(
@@ -278,8 +302,22 @@ class IconStateTrace:
         self.directory = None
         self.steps = []
         self.saves = {}
+        self.loading = []
+        self.loaded = None
 
     def observe(self, number, line):
+        if f" path=/{ICON_DIR}/IconState.plist -> " in line and " open[5] " in line:
+            self.loading = [(number, line)]
+        elif self.loading:
+            if number != self.loading[-1][0] + 1 or len(line) > 512:
+                self.loading.clear()
+            else:
+                self.loading.append((number, line))
+                if len(self.loading) == 4:
+                    if match := ICON_LOAD.fullmatch("\n".join(step for _, step in self.loading)):
+                        self.loaded = {"openLine": number - 3, "readLine": number - 1,
+                                       "closeLine": number, "bytes": int(match["size"], 16)}
+                    self.loading.clear()
         if match := ICON_OPEN.fullmatch(line):
             self.directory = number, match[1]
             self.steps.clear()
@@ -334,13 +372,15 @@ def read_observed_file(folder, relative, limit, expected_size=None):
         return
 
 
-def application_cache_markers(folder, store):
+def application_cache_markers(data_dir, store):
     """Report only paired 24C69 CSStore strings, never a registration or launch claim."""
-    data = read_observed_file(folder, store + ".csstore", 1 << 20)
+    # 24C69 stores after extension registration can reach 7,030,212 bytes. Only
+    # accept larger stores if both declared ends match the file exactly.
+    data = read_observed_file(data_dir, store.removeprefix("var/") + ".csstore", 8 << 20)
     if not data or len(data) < 20 or not data.startswith(b"bdsl\x02\x00"):
         return
     end, mirror = struct.unpack_from("<II", data, 12)
-    if end != mirror or not 20 <= end <= len(data):
+    if end != mirror or not 20 <= end <= len(data) or (len(data) > 1 << 20 and end != len(data)):
         return
 
     def contains(value):
@@ -354,12 +394,12 @@ def application_cache_markers(folder, store):
             if contains(f"/Applications/{app}.app/") and contains(identifier)]
 
 
-def preferences_location(folder, name, size):
+def preferences_location(data_dir, name, size):
     """Read only the final, bounded binary plist. Its contents can differ from the first save."""
     if name not in ("DesiredIconState.plist", "IconState.plist") or not 40 <= size <= 1 << 20:
         return
     try:
-        data = read_observed_file(folder, f"{ICON_DIR}/{name}", 1 << 20, size)
+        data = read_observed_file(data_dir, f"{ICON_DIR.removeprefix('var/')}/{name}", 1 << 20, size)
         if not data or not data.startswith(b"bplist00"):
             return
         offset, ref, count, root, table = struct.unpack_from(">6xBBQQQ", data, -32)
@@ -802,8 +842,52 @@ def record_milestone(events, number, line, *, window_hid=False, setup=None, butt
         samples.append({"line": number, "trap": "0" if outcome == "0" else "waiting"})
 
 
-def disable_missing_jobs(sysroot, data):
-    """Only seed the new /var. Leave launchd's signed job database untouched."""
+def seed_service_data(root, data):
+    # Keep the immutable restore image distinct from the new writable volume.
+    # Never import a previous boot's account store or reuse a host link.
+    relative = Path("db/DarwinDirectory/local/recordStore.data")
+    source = root / "private/var" / relative
+    if not source.is_file():
+        return []
+    if not source.resolve().is_relative_to(root.resolve()) or source.stat().st_nlink != 1:
+        raise ValueError("Invalid DarwinDirectory seed path")
+    version = root / "System/Library/CoreServices/SystemVersion.plist"
+    if not version.is_file() or plistlib.loads(version.read_bytes()).get("ProductBuildVersion") != "24C69":
+        return []
+    if source.stat().st_size != 43016:
+        raise ValueError("Unexpected DarwinDirectory seed size")
+    contents = source.read_bytes()
+    if sha256(contents).hexdigest() != "d8a45ba07476ba9c60ee6eb81cd43365c78ac4ce5df738b901ce05645886629f":
+        raise ValueError("Unexpected D27AP 24C69 DarwinDirectory seed")
+    directories = ["db/DarwinDirectory/local/users", "db/DarwinDirectory/local/groups",
+                   "db/lockdown", "db/lsd", "db/biome", "db/analyticsd", "db/coreml",
+                   "mobile/Library/Application Support", "mobile/Library/Preferences",
+                   "mobile/Library/Logs", "mobile/Media"]
+    for directory in directories:
+        (data / directory).mkdir(parents=True, exist_ok=True)
+    with (data / relative).open("xb") as out:
+        out.write(contents)
+    return directories
+
+
+def prepare_initial_directories(root, data, *, logs, users):
+    """On a fresh volume these parents must exist before the first daemons race to use them."""
+    log_dirs = ["db/diagnostics", "db/uuidtext", "log/com.apple.xpc.launchd", "logs"] if logs else []
+    user_dirs = []
+    if users:
+        user_dirs = ["root/Library/Preferences", "mobile/Library/MobileContainerManager",
+                     "mobile/Library/Caches", "boot", "keybags", "run", "tmp"]
+        if (root / "usr/share/zoneinfo.default/+VERSION").is_file():
+            user_dirs.extend(("db/timezone/tz", "mobile/tmp"))
+    for directory in log_dirs + user_dirs:
+        (data / directory).mkdir(parents=True)
+    if users:
+        user_dirs.extend(seed_service_data(root, data))
+    return log_dirs, user_dirs
+
+
+def daemon_inventory(sysroot):
+    """Group unambiguous firmware labels by executable availability."""
     with (sysroot / "System/Library/xpc/launchd.plist").open("rb") as source:
         config = plistlib.load(source)
     if not isinstance(config, dict) or not isinstance(config.get("LaunchDaemons"), dict):
@@ -820,7 +904,7 @@ def disable_missing_jobs(sysroot, data):
             continue
         if not isinstance(program, str) or programs.setdefault(label, program) != program:
             programs[label] = None
-    missing = {}
+    installed, missing = {}, {}
     for label, program in programs.items():
         if not program:
             continue
@@ -828,13 +912,68 @@ def disable_missing_jobs(sysroot, data):
         if path.root != "/" or ".." in path.parts or any(c in program for c in "\\:\0"):
             continue
         candidate = sysroot.joinpath(*path.parts[1:])
-        if candidate.resolve().is_relative_to(sysroot) and not candidate.exists():
+        if not candidate.resolve().is_relative_to(sysroot):
+            continue
+        if candidate.is_file():
+            installed[label] = program
+        elif not candidate.exists():
             missing[label] = program
+    return installed, missing
+
+
+def disable_missing_jobs(sysroot, data):
+    """Only seed the new /var. Leave launchd's signed job database untouched."""
+    _, missing = daemon_inventory(sysroot)
     output = data / "db/com.apple.xpc.launchd/disabled.plist"
     output.parent.mkdir(parents=True)
     with output.open("xb") as stream:
         plistlib.dump(dict.fromkeys(missing, True), stream, fmt=plistlib.FMT_BINARY)
     return dict(sorted(missing.items()))
+
+
+def configure_services(root, data, profile, reuse, *, sync_overrides=False):
+    """The daily launcher may reconcile an existing, marked iDroid volume."""
+    marker = data / "iUWP/ios-service-profile"
+    if reuse and os.path.lexists(marker) != (profile == "idroid"):
+        raise ValueError("service profile does not match the data volume")
+    if profile == "full":
+        return {}
+    import idroid_services
+    labels = idroid_services.DISABLED
+    installed, missing = daemon_inventory(root)
+    inventory = installed | missing
+    jobs = {label: inventory[label] for label in sorted(labels & inventory.keys())}
+    if not jobs:
+        raise ValueError("no matching iDroid jobs in the supplied LaunchDaemons inventory")
+    relative = "db/com.apple.xpc.launchd/disabled.plist"
+    override = idroid_services.volume_path(data, relative)
+    if reuse:
+        if (not marker.resolve().is_relative_to(data) or not marker.is_file() or
+                marker.stat().st_size > 32 or marker.read_bytes().strip() != b"idroid"):
+            raise ValueError("invalid iDroid service profile marker")
+        if sync_overrides:
+            migrated = idroid_services.volume_path(data, "db/com.apple.xpc.launchd/disabled.migrated")
+            if os.path.lexists(migrated) and not migrated.is_file():
+                raise ValueError("invalid iDroid migration marker")
+            idroid_services.merge_preferences(data, relative, dict.fromkeys(labels, True),
+                                               remove=idroid_services.RULES["reenable"], fmt=plistlib.FMT_XML)
+            if not os.path.lexists(migrated):
+                migrated.touch(exist_ok=False)
+        else:
+            if not override.is_file() or override.stat().st_size > 4 << 20:
+                raise ValueError("missing or invalid iDroid service overrides")
+            current = plistlib.loads(override.read_bytes())
+            if not isinstance(current, dict) or any(current.get(label) is not True for label in jobs):
+                raise ValueError("incomplete iDroid service overrides on reused volume")
+    else:
+        marker.parent.mkdir(exist_ok=True)
+        with marker.open("x", encoding="ascii") as stream:
+            stream.write("idroid\n")
+        override.parent.mkdir(parents=True, exist_ok=True)
+        with override.open("xb") as stream:
+            plistlib.dump(idroid_services.disabled_database({}), stream, fmt=plistlib.FMT_XML)
+        override.with_name("disabled.migrated").touch(exist_ok=False)
+    return jobs
 
 
 # 24C69 requests a task name via XPC. The private descriptor adds four
@@ -1094,6 +1233,7 @@ class ApplicationTrace:
     def __init__(self, program, traces):
         self.program, self.adopts, self.closed, self.invalid = program, [], False, False
         self.pending, self.replies, self.direct = None, {}, {}
+        self.task_requests = {}
         self.sent = AppTransactions() if APP_PATHS.get(program) in (APP_IDS["Setup"], APP_IDS["Preferences"]) else None
         self.received = {}
         self.sync = {} if program == BACK else []
@@ -1245,10 +1385,31 @@ class ApplicationTrace:
             # Never replace an ambiguous first copy or receipt with a later retry.
             if target := re.search(r"ipc=broker-task-(?:copy|received) pid=([0-9]{1,10}) ", line):
                 packet = TASK_COPY if self.program == RBS else TASK_REPLY
-                self.replies.setdefault(target[1], (number, packet.fullmatch(line), self.pending))
+                reply = packet.fullmatch(line)
+                request = self.pending
+                if self.program == BOARD:
+                    request = self.task_requests.pop(reply["rx"], None) if reply else None
+                    if not reply:
+                        self.task_requests.clear()
+                self.replies.setdefault(target[1], (number, reply, request))
             self.pending = None
-        elif " id=40000000 " in line:
-            self.pending = (TASK_IN if self.program == RBS else TASK_REQUEST).fullmatch(line)
+        elif self.program == RBS and " id=40000000 " in line:
+            self.pending = TASK_IN.fullmatch(line)
+        elif self.program == BOARD:
+            # Other SpringBoard threads can send unrelated XPC calls while
+            # the broker is copying a task name. Only the local reply right
+            # links the two records. An overlapping reuse is ambiguous.
+            if " id=40000000 " in line and (request := TASK_REQUEST.fullmatch(line)):
+                rx = request["rx"]
+                self.task_requests[rx] = None if rx in self.task_requests else request
+            elif self.task_requests:
+                if m := re.search(r"ipc=recv port=([0-9a-f]+) ", line):
+                    self.task_requests.pop(m[1], None)
+                if " id=40000000 " in line and "ipc=send " in line:
+                    if m := re.match(CA_TRAP + rf"[0-9a-f]+ [0-9a-f]+ ({CA_PORT})[0-9a-f]{{8}} ", line):
+                        self.task_requests.pop(m[1], None)
+                    elif " size=192 " in line:
+                        self.task_requests.clear()
         if self.program == BOARD and "ipc=recv " in line:
             for pid in re.findall(r" audit-pid=([0-9]{1,10}) ", line):
                 self.direct.setdefault(pid, (number, TASK_DIRECT.fullmatch(line)))
@@ -1495,12 +1656,14 @@ def correlate_lifecycle(result, traces, ambiguous):
         backgrounded = bool(c9d0b or suspend_ok or first_setup.get("splashBoardSnapshot"))
         post_swipe_reactivated = False
         if first_swipe_bb_line is not None and not passcode_detected and not _attempt_terminated_unexpectedly(first_setup):
-            post_sync = any(row["receive9d09Line"] > first_swipe_bb_line for row in sync_rows)
-            post_commit = any(row["receiveLine"] > first_swipe_bb_line for row in c9c42_rows)
-            post_scanout = any(line > first_swipe_bb_line for line, _ in bb_scanouts)
+            updates = [row["receive9d09Line"] for row in sync_rows] + [row["receiveLine"] for row in c9c42_rows]
+            update = min((line for line in updates if line > first_swipe_bb_line), default=None)
+            post_scanout = next((seq for line, seq in bb_scanouts if update and line > update), None)
             post_sb_ipc = (touch_line is not None and
                            first_setup.get("springBoardDirectIpc", {}).get("lastLine", 0) > touch_line)
-            post_swipe_reactivated = bool((post_sync or post_commit) and post_scanout and post_sb_ipc)
+            post_swipe_reactivated = bool(post_scanout and post_sb_ipc)
+            if post_swipe_reactivated and not watchdogs:
+                setup_lifecycle["responseSequence"] = post_scanout
         setup_lifecycle.update(
             pid=first_setup["pid"],
             version=first_setup["version"],
@@ -1669,6 +1832,8 @@ def correlate_lifecycle(result, traces, ambiguous):
             watchdogDetected=bool(watchdogs_p),
             terminatedUnexpectedly=unexpected_term,
         )
+        if settings_rt["roundTripVerified"]:
+            settings_rt.update(homeSwipeLine=home_swipe["startupLine"], responseSequence=home_scanout[1])
     elif prefs_all:
         settings_rt["failedAttempts"] = len(prefs_all)
     result["settingsRoundTrip"] = settings_rt
@@ -1692,7 +1857,7 @@ def classify_runtime_exit(report):
         return {"category": "clean-exit", "clean": True, "exitCode": 0, "source": "exit-code"}
     if exit_code is None:
         return {"category": "not-run", "clean": False, "exitCode": None, "source": "exit-code"}
-    if "guest wait exceeds execution budget" in diag:
+    if "guest wait exceeds execution budget" in diag or "guest reached execution deadline" in diag:
         category = "budget-timeout"
     elif "guest exceeded execution budget" in diag:
         category = "instruction-budget"
@@ -1708,7 +1873,7 @@ def classify_runtime_exit(report):
 
 
 def inspect_worker(path, pid, expected, via_proxy, scanout=None, *, window=False, contexts=None, queues=None,
-                   task_names=None, window_input=None):
+                   task_names=None, window_input=None, data_dir=None):
     """Join each dyld registration only to the current image in this PID's file."""
     images, errors, waits = [], [], {}
     result = {"worker": f"workers/{path.name}", "images": images, "proxyVerified": False,
@@ -1724,6 +1889,7 @@ def inspect_worker(path, pid, expected, via_proxy, scanout=None, *, window=False
     track = expected in TARGETS.values() and path.name == f"{pid}.stderr.log"
     lsd = expected == SERVICES["com.apple.lsd"] and path.name == f"{pid}.stderr.log"
     opened, stores = {}, {}
+    scanned, trims = {}, 0
     backboard = track and window and expected == TARGETS["com.apple.backboardd"]
     backlight = BacklightReads() if track and expected == TARGETS["com.apple.backboardd"] else None
     pending_wake = {}
@@ -1780,9 +1946,16 @@ def inspect_worker(path, pid, expected, via_proxy, scanout=None, *, window=False
         elif lsd and current and current["dyldLine"] and len(images) == target_index + 1:
             if STOP.fullmatch(line) or " exit[1] " in line:
                 lsd = False
-            elif match := APP_OPEN.fullmatch(line):
-                field = "infoLine" if match[2] == "Info.plist" else "executableLine"
-                opened.setdefault(match[1], {}).setdefault(field, number)
+            elif " open[5] " in line or " open_nocancel[398] " in line:
+                if match := LS_INFO_OPEN.fullmatch(line):
+                    root, bundle = match.groups()
+                    if bundle.endswith(LS_BUNDLE_ROOTS[root]):
+                        scanned.setdefault(root, {}).setdefault(bundle, number)
+                if match := APP_OPEN.fullmatch(line):
+                    field = "infoLine" if match[2] == "Info.plist" else "executableLine"
+                    opened.setdefault(match[1], {}).setdefault(field, number)
+            elif LS_TRIM.fullmatch(line):
+                trims += 1
             elif match := LS_RENAME.fullmatch(line):
                 scope = "systemDataOnly" if match["system"] else "main"
                 stores[scope] = number, match["store"]
@@ -1856,11 +2029,23 @@ def inspect_worker(path, pid, expected, via_proxy, scanout=None, *, window=False
         names.register(task_names, images, target)
     if result["imageVerified"] and target["uid"] == target["gid"] == 501:
         # Keep lsd file access separate from strings seen in the final stores.
+        if scanned:
+            result["bundleScans"] = {
+                root: dict(distinctInfoPlists=len(entries), firstLine=min(entries.values()),
+                           lastNewLine=max(entries.values()))
+                for root, entries in scanned.items()
+            }
+            if "Applications" in scanned:
+                result["applicationScan"] = dict(result["bundleScans"]["Applications"], idleTrims=trims)
+        if stores:
+            result["cacheRenameLines"] = {scope: pair[0] for scope, pair in stores.items()}
         if opened:
             result["applicationOpens"] = opened
         if path.parent.name == "workers":
+            if data_dir is None:
+                data_dir = path.parent.parent / "var"
             for scope, (number, store) in stores.items():
-                if apps := application_cache_markers(path.parent.parent, store):
+                if apps := application_cache_markers(data_dir, store):
                     result.setdefault("applicationCacheMarkers", {})[scope] = {"renameLine": number, "apps": apps}
     if result["imageVerified"] and expected in APP_PATHS and "stop" in milestones:
         result["milestones"] = milestones
@@ -1874,6 +2059,8 @@ def inspect_worker(path, pid, expected, via_proxy, scanout=None, *, window=False
                 milestones["backlightReads"] = backlight.lines
             if icons and icons.saves:
                 milestones["iconStateSaves"] = icons.saves
+            if icons and icons.loaded:
+                milestones["iconStateLoad"] = icons.loaded
             if context.rows:
                 milestones["quartzCore9d0a"] = context.rows
             identity = (pid, target["version"])
@@ -1976,21 +2163,109 @@ def direct_keybag_launches(folder, service, spawns, ambiguous):
         service.setdefault("directLaunches", []).append(record)
 
 
-def inspect_boot(folder, identifiers, display=None, *, window=False, capture_window=False):
+def record_window_timing(result, timing, mode, start, end, scans, swipe_ticks):
+    """Join Windows ticks only to verified backboardd frames and a specific F8 action."""
+    paint = result.get("windowPaint", {})
+    if not paint.get("verified") or start is None or end is None:
+        return
+    first = tuple(paint[key] for key in ("pid", "version", "token", "surface", "sequence"))
+    frames = {}
+    for line, stamp, tick in scans:
+        if stamp[:2] != first[:2]:
+            continue
+        if stamp[4] in frames or not start <= tick <= end:
+            return
+        frames[stamp[4]] = (line, stamp, tick)
+    initial = frames.get(first[4])
+    if not initial or initial[1] != first or initial[0] >= paint["startupLine"]:
+        return
+    timing.update(windowClockSource="GetTickCount64", firstWindowPaintMs=initial[2] - start)
+    swipes = result.get("windowSwipes", [])
+    if not swipes:
+        return
+    if mode == "manual":
+        action = swipes[0]
+        response = result["firstBootReadiness"]["setupLifecycle"].get("responseSequence")
+    elif mode in ("skip-setup", "reuse-data"):
+        trip = result["settingsRoundTrip"]
+        action = next((s for s in swipes if s["startupLine"] == trip.get("homeSwipeLine")), None)
+        response = trip.get("responseSequence")
+    else:
+        return
+    if action is None:
+        return
+    sent = swipe_ticks.get(action["startupLine"])
+    source = frames.get(action["sequence"])
+    if (sent is None or not source or source[0] >= action["startupLine"]
+            or not initial[2] <= source[2] <= sent <= end):
+        return
+    timing.update(firstInputMs=sent - start, action="setup-swipe" if mode == "manual" else "settings-to-home")
+    frame = frames.get(response)
+    if frame and frame[0] > action["startupLine"] and response > action["sequence"] and frame[2] >= sent:
+        timing.update(firstGuestResponseMs=frame[2] - start, operable=True)
+
+
+def inspect_boot(folder, identifiers, display=None, *, window=False, capture_window=False, installed=None,
+                 data_dir=None, timing=None, mode=None, start_tick=None, end_tick=None):
+    # Firmware labels extend the observation set. Built-in image expectations
+    # and the first-boot readiness criteria must remain independent of it.
+    expected = {**(installed or {}), **SERVICES}
     services = {name: {"path": path, "attempts": [], "launchdErrors": [], "imageVerified": False}
-                for name, path in SERVICES.items()}
+                for name, path in expected.items()}
     result = {"services": services, "applications": {}}
+    signal_exits = {}
+    sandbox_exits = {}
     diagnostics = []
     spawns = {}
     app_jobs, ambiguous = {}, set()
     panels = []
     captures = []
     shortcuts = []
+    scans, swipe_ticks = [], {}
     panel_prefix = "system-paint " if window else "system-panel "
     for number, line in trace_lines(folder / "startup.stderr.log"):
+        if line in ("service-registration ready", "service-registration unsupported", "service-registration mismatch"):
+            result["serviceRegistration"] = {"status": line.split()[1]}
+        elif line.startswith("service-registration applied "):
+            match = re.fullmatch(r"service-registration applied definitions=(\d{1,4}) removed=(\d{1,4}) "
+                                 r"deletions=(\d{1,5}) device-tree=([01]) seymour=([01])", line)
+            if match:
+                keys = ("definitions", "removed", "deletions", "deviceTree", "seymour")
+                result["serviceRegistration"] = dict(zip(keys, map(int, match.groups())), status="applied")
+        elif line == "service-policy enabled=1":
+            result["servicePolicyEnabled"] = True
+        elif line in ("service-policy activations=24C69", "service-policy activations=unsupported"):
+            result["servicePolicyActivations"] = line.split("=", 1)[1]
+        elif line.startswith(("service-policy unresolved=", "service-policy demand=")):
+            match = re.fullmatch(r"service-policy (unresolved|demand)=([a-zA-Z0-9_.+-]{1,255})", line)
+            if match:
+                field = "servicePolicyDemand" if match[1] == "demand" else "servicePolicyUnresolved"
+                counts = result.setdefault(field, {})
+                counts[match[2]] = counts.get(match[2], 0) + 1
+        elif line.startswith("service-policy label="):
+            match = re.fullmatch(r"service-policy label=([a-zA-Z0-9_.+-]+) removed=([01]) deferred=(0|2|4|8)", line)
+            if match:
+                field = "servicePolicyRemoved" if match[2] == "1" else "servicePolicyDeferred"
+                counts = result.setdefault(field, {})
+                counts[match[1]] = counts.get(match[1], 0) + 1
+        if line.startswith("idle-exit-"):
+            if line == "idle-exit-policy enabled=1":
+                result["idleExitEnabled"] = True
+            elif match := re.fullmatch(r"idle-exit-reaped pid=(\d+) status=(\d+)", line):
+                result.setdefault("idleExitReaps", []).append(
+                    {"pid": int(match[1]), "status": int(match[2]), "line": number})
+            elif line.startswith("idle-exit-request pid="):
+                result["idleExitRequests"] = result.get("idleExitRequests", 0) + 1
+        if "Ignoring disabled state because DisableAllowed=false: " in line:
+            result.setdefault("ignoredServiceOverrides", []).append(line.rsplit(": ", 1)[-1])
         if window and len(shortcuts) < 16 and line.startswith("window-hid swipe-up "):
-            if match := re.fullmatch(r"window-hid swipe-up sequence=([1-9][0-9]{0,9})", line):
+            if match := re.fullmatch(r"window-hid swipe-up sequence=([1-9][0-9]{0,9})(?: tick=(\d{1,20}))?", line):
                 shortcuts.append((number, int(match[1])))
+                if match[2]:
+                    swipe_ticks[number] = int(match[2])
+        if window and timing is not None and line.startswith("window-scanout "):
+            if match := WINDOW_SCANOUT.fullmatch(line):
+                scans.append((number, tuple(map(int, match.groups()[:5])), int(match[6])))
         if window and line.startswith("window-power short-press "):
             if match := WINDOW_POWER_PRESS.fullmatch(line):
                 presses = result.setdefault("windowPowerPresses", [])
@@ -2023,16 +2298,40 @@ def inspect_boot(folder, identifiers, display=None, *, window=False, capture_win
         if "com.apple.xpc.launchd|" not in line or not (event := SERVICE.search(line)):
             continue
         label, pid, level, message = event.groups()
+        if (level == "Error" and message.startswith("Could not import service from caller: ") and
+                "caller = launchd[1], error = 138:" in message):
+            result.setdefault("hardwareRejectedServices", {}).setdefault(label, number)
+        # Count launchd observations even for jobs outside the tracked set.
+        # Proxy and service notices can both refer to the same exit.
+        crash = None
+        if pid and "OS_REASON_SANDBOX" in message and re.fullmatch(
+                r"(?:(?:xpcproxy|service) )?exited due to OS_REASON_SANDBOX(?: \| .*)?", message):
+            sandbox_exits.setdefault((label, int(pid)), dict(
+                label=label, pid=int(pid), line=number,
+                profileNotFound=message.endswith(f" | {label}: profile not found")))
+        if pid and "exited due to SIG" in message:
+            crash = re.fullmatch(r"(?:(?:xpcproxy|service) )?exited due to "
+                                 r"(SIG(?:TRAP|ABRT|BUS|ILL|SEGV|FPE|SYS|KILL))(?:, ran for \d+ms)?", message)
+            if crash:
+                signal_exits.setdefault((label, int(pid)), dict(label=label, pid=int(pid),
+                                                                signal=crash[1], line=number))
         if label not in services:
             continue
         service = services[label]
         if level in ("Error", "Emergency") or "spawn failed" in message:
             service["launchdErrors"].append({"line": number, "text": message[:360]})
             del service["launchdErrors"][:-5]
+        if crash and crash[1] != "SIGKILL":
+            for attempt in reversed(service["attempts"]):
+                if attempt["pid"] == int(pid):
+                    attempt.setdefault("crashSignal", {"signal": crash[1], "line": number})
+                    break
         if pid and message in (f"xpcproxy spawned with pid {pid}", f"service spawned with pid {pid}"):
             service["attempts"].append({"pid": int(pid), "launchdLine": number,
                                         "viaProxy": message.startswith("xpcproxy")})
 
+    result["launchdSignalExits"] = list(signal_exits.values())
+    result["launchdSandboxExits"] = list(sandbox_exits.values())
     result["spawnDiagnostics"] = spawn_diagnostics("\n".join(diagnostics))
     result["launchdVerified"] = "launchdPidLine" in result and "launchdUUIDLine" in result
     task_names = {}
@@ -2046,17 +2345,21 @@ def inspect_boot(folder, identifiers, display=None, *, window=False, capture_win
         scanout = panels[0][1][0].replace("system-panel ", "system-scanout ", 1)
         if window:
             window_input = WindowInputTrace(panels[0][1], shortcuts)
+    # Read guest files only from this boot's mounted /var. A separate data
+    # volume can be fresh or reused and need not be inside the evidence folder.
+    if data_dir is None:
+        data_dir = folder / "var"
     for service in services.values():
         for attempt in service["attempts"]:
             pid, proxy = attempt["pid"], attempt["viaProxy"]
             program, attempt["spawnLine"] = spawns.get(pid, (None, None))
-            if not result["launchdVerified"] or program != (PROXY if proxy else service["path"]):
+            if pid in ambiguous or not result["launchdVerified"] or program != (PROXY if proxy else service["path"]):
                 attempt.update(imageVerified=False, proxyVerified=False,
                                error="Missing matching launchd identity or successful spawn")
                 continue
             attempt.update(inspect_worker(folder / f"workers/{pid}.stderr.log", pid, service["path"], proxy,
                                           scanout if service is backboard else None, window=window,
-                                          contexts=contexts, queues=queues, task_names=task_names,
+                                          contexts=contexts, queues=queues, task_names=task_names, data_dir=data_dir,
                                           window_input=window_input if window_input and pid == window_input.pid
                                           else None))
             service["imageVerified"] |= attempt["imageVerified"]
@@ -2065,8 +2368,12 @@ def inspect_boot(folder, identifiers, display=None, *, window=False, capture_win
     correlate_contexts(contexts)
     correlate_queues(queues)
     for attempt in services["com.apple.SpringBoard"]["attempts"]:
-        for name, save in attempt.get("milestones", {}).get("iconStateSaves", {}).items():
-            if position := preferences_location(folder, name, save["last"]["bytes"]):
+        milestones = attempt.get("milestones", {})
+        observed = {name: save["last"]["bytes"] for name, save in milestones.get("iconStateSaves", {}).items()}
+        if load := milestones.get("iconStateLoad"):
+            observed.setdefault("IconState.plist", load["bytes"])
+        for name, size in observed.items():
+            if position := preferences_location(data_dir, name, size):
                 result.setdefault("preferencesInFinalIconState", {})[name] = position
     result["targetImagesVerified"] = all(services[label]["imageVerified"] for label in TARGETS)
     if display:
@@ -2083,6 +2390,8 @@ def inspect_boot(folder, identifiers, display=None, *, window=False, capture_win
             else:
                 result["panelOutput"] = {"verified": False, "error": "No unique capture matching first paint"}
     correlate_lifecycle(result, task_names, ambiguous)
+    if window and timing is not None:
+        record_window_timing(result, timing, mode, start_tick, end_tick, scans, swipe_ticks)
     return result
 
 
@@ -2092,19 +2401,195 @@ def boot_clock_divisor(value):
     return int(value)
 
 
+def _volume_lock_path(data):
+    normalized = os.path.normcase(os.path.realpath(data))
+    digest = sha256(normalized.encode("utf-8", errors="surrogateescape")).hexdigest()[:24]
+    return Path(tempfile.gettempdir()) / f"iuwp-data-lock-{digest}.lock"
+
+
+@contextmanager
+def lock_system_data(data):
+    """Hold a non-blocking exclusive OS lock so two sessions cannot write one data volume concurrently."""
+    lock_path = _volume_lock_path(data)
+    handle = lock_path.open("a+b")
+    locked = False
+    try:
+        handle.seek(0, os.SEEK_END)
+        if handle.tell() == 0:
+            handle.write(b"\0")
+            handle.flush()
+        handle.seek(0)
+        if os.name == "nt":
+            import msvcrt
+            try:
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            except OSError as error:
+                raise RuntimeError(f"system data volume is already locked by another session: {data}") from error
+        else:
+            import fcntl
+            try:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError as error:
+                raise RuntimeError(f"system data volume is already locked by another session: {data}") from error
+        locked = True
+        yield lock_path
+    finally:
+        if locked:
+            try:
+                handle.seek(0)
+                if os.name == "nt":
+                    import msvcrt
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
+        handle.close()
+
+
+_BUDDY_PREFS = "mobile/Library/Preferences/com.apple.purplebuddy.plist"
+_MIGRATION_PREFS = "mobile/Library/Preferences/com.apple.migration.plist"
+_SPRINGBOARD_PREFS = "Managed Preferences/mobile/com.apple.springboard.plist"
+
+
+def _setup_preferences(root, *, home=False):
+    prefs = {
+        _BUDDY_PREFS: {
+            "SetupDone": True,
+            "SetupFinishedAllSteps": True,
+            "SetupState": "SetupUsingAssistant",
+            "SetupVersion": 11,
+            "SetupLastExit": datetime(2026, 12, 1, 0, 0, 0),
+            "setupMigratorVersion": 13,
+        },
+    }
+    if home:
+        prefs[_BUDDY_PREFS].update(ForceNoBuddy=True, HSA2UpgradeMiniBuddy3Ran=True,
+                                   PaymentMiniBuddy4Ran=True, Language="en-US", Locale="en_US")
+    system_version = root / "System/Library/CoreServices/SystemVersion.plist"
+    if system_version.is_file():
+        with system_version.open("rb") as stream:
+            build_version = plistlib.load(stream).get("ProductBuildVersion")
+        if isinstance(build_version, str) and build_version:
+            prefs[_MIGRATION_PREFS] = {
+                "DMLastMigrationResults": {"buildVersion": build_version, "success": True},
+                "DMUserDataDisposition": {
+                    "EraseIsRapidReturnToService": False,
+                    "SyntheticDidUpgrade": False,
+                    "buildVersion": build_version,
+                },
+                "LastSystemVersion": build_version,
+            }
+    return prefs
+
+
+def seed_idroid_home(root, data):
+    """Mirror iPhone fwprep's completed Setup and managed SpringBoard defaults."""
+    import idroid_services
+    prefs = _setup_preferences(root, home=True)
+    if _MIGRATION_PREFS not in prefs and not os.path.lexists(data / _MIGRATION_PREFS):
+        raise ValueError("missing ProductBuildVersion for iDroid migration record")
+    buddy = prefs[_BUDDY_PREFS]
+    # Migrators may rewrite Setup's completion flags. Keep an existing locale
+    # and migration history when upgrading a marked volume via the daily launcher.
+    locale = {key: buddy.pop(key) for key in ("Language", "Locale")}
+    idroid_services.merge_preferences(data, _BUDDY_PREFS, buddy, defaults=locale)
+    if _MIGRATION_PREFS in prefs:
+        idroid_services.merge_preferences(data, _MIGRATION_PREFS, prefs[_MIGRATION_PREFS], create_only=True)
+    idroid_services.merge_preferences(data, _SPRINGBOARD_PREFS, {
+        "SBDontLockEver": True, "SBDisableHomeButtonDoublePress": True,
+    }, remove=("SBAlwaysRenderSystemApertureFillOnGPU",), retire_true=("SBDisallowGlassTime",))
+    return sorted([*prefs, _SPRINGBOARD_PREFS])
+
+
+def prepare_idroid_data(root, data, mode, reuse=False):
+    """Shared by the daily launcher and new Phase 5A volumes, never measurement-only reuse."""
+    import idroid_services
+    if not reuse:
+        with (data / idroid_services.BOOT_MODE).open("x", encoding="ascii") as marker:
+            marker.write(mode + "\n")
+    persona = idroid_services.seed_data_volume(data)
+    staged = idroid_services.stage_system_apps(root, data) if not reuse and mode == "skip-setup" else []
+    home = seed_idroid_home(root, data) if mode == "skip-setup" else []
+    idroid_services.seed_display_preferences(data)
+    return home, persona, staged
+
+
+def idroid_setup_flags(data):
+    """Read the actual pre-boot flags, including volumes that predate the mode marker."""
+    import idroid_services
+    path = idroid_services.volume_path(data, _BUDDY_PREFS)
+    if not os.path.lexists(path):
+        return {}
+    if not path.is_file() or path.stat().st_size > 4 << 20:
+        raise ValueError("invalid iDroid Setup preferences")
+    prefs = plistlib.loads(path.read_bytes())
+    if not isinstance(prefs, dict):
+        raise ValueError("invalid iDroid Setup preferences")
+    return {key: prefs[key] for key in ("SetupDone", "SetupFinishedAllSteps", "ForceNoBuddy")
+            if isinstance(prefs.get(key), bool)}
+
+
+def seed_skip_setup_prefs(root, data):
+    """Minimal full-profile Setup completion, without lock screen or rendering changes."""
+    prefs = _setup_preferences(root)
+    for relative, payload in prefs.items():
+        destination = data / relative
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        with destination.open("xb") as stream:
+            plistlib.dump(payload, stream, fmt=plistlib.FMT_BINARY)
+    return sorted(prefs)
+
+
+def _load_system_ipa():
+    tools_root = str(Path(__file__).resolve().parents[1])
+    if tools_root not in sys.path:
+        sys.path.insert(0, tools_root)
+    from tools import system_ipa
+    return system_ipa
+
+
+if os.name == "nt":
+    import ctypes
+    host_tick = ctypes.WinDLL("kernel32").GetTickCount64
+    host_tick.restype = ctypes.c_uint64
+else:
+    def host_tick():
+        return None
+
+
 def main(argv=None):
+    request_tick = host_tick()
+    request_start_ns = time.monotonic_ns()
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("sysroot", type=Path)
     parser.add_argument("--host", type=Path, default=default_host())
     parser.add_argument("--host-model", type=str.strip, help="Windows machine label for the report")
     parser.add_argument("--guest-model", type=str.strip, help="iOS device and board label for the report")
+    parser.add_argument("--boot-mode", choices=("manual", "skip-setup", "reuse-data"),
+                        help="manual Setup, skip-setup (default for iDroid), or reuse-data without re-seeding")
+    parser.add_argument("--data-dir", type=Path,
+                        help="existing guest data volume to reuse (required for --boot-mode reuse-data)")
+    parser.add_argument("--fresh-data-dir", type=Path,
+                        help="create the guest data volume separately from evidence on a new path")
+    parser.add_argument("--network", choices=("off", "loopback", "client"), default="off",
+                        help="guest network mode (default off; scaled clocks require off)")
     parser.add_argument("--evidence-dir", type=Path, required=True, help="new directory outside the firmware")
-    parser.add_argument("--timeout-ms", type=int, default=120000)
-    parser.add_argument("--instruction-limit", type=int, default=2_000_000_000)
+    parser.add_argument("--timeout-ms", type=int, help="host execution timeout in milliseconds (default 120000)")
+    parser.add_argument("--instruction-limit", type=int, help="guest instruction budget (default 2000000000)")
+    parser.add_argument("--unlimited", action="store_true",
+                        help="run a window without time or instruction limits (requires --window)")
     parser.add_argument("--boot-process-limit", type=int, default=24)
+    parser.add_argument("--boot-cpu-headroom", action="store_true",
+                        help="opt in to translator thread placement for expanded eight-CPU x64 boots")
+    parser.add_argument("--boot-metrics", action="store_true",
+                        help="diagnostic host timings without per-call trace (not eligible for acceptance)")
     parser.add_argument("--boot-clock-divisor", type=boot_clock_divisor, action="append", metavar="N",
                         help="divide the guest boot clock by N (1..64, default 1). Host timeouts use real time.")
     parser.add_argument("--display", metavar="WIDTHxHEIGHT[@SCALE]")
+    parser.add_argument("--gpu-mode", choices=poster_cache.GPU_MODES, action="append",
+                        help="GPU policy (default full). apps and services use a CPU window server")
     display_mode = parser.add_mutually_exclusive_group()
     display_mode.add_argument("--window", action="store_true",
                               help="show the boot display in a window (requires --display)")
@@ -2116,42 +2601,102 @@ def main(argv=None):
                         help="create empty diagnostics and launchd log directories on the new data volume")
     parser.add_argument("--prepare-user-dirs", action="store_true",
                         help="create empty home and session directories for guest-generated test data")
+    parser.add_argument("--prepare-bgra8", action="store_true",
+                        help="disable deep framebuffer without changing the selected boot mode")
     parser.add_argument("--prepare-home-prefs", action="store_true",
                         help="diagnostic only: seed purplebuddy and SpringBoard managed preferences to boot directly "
                              "to the Home Screen with 8-bit BGRA framebuffer")
+    parser.add_argument("--track-installed-daemons", action="store_true",
+                        help="correlate installed LaunchDaemons with spawn, worker image and dyld evidence")
     parser.add_argument("--disable-missing-jobs", action="store_true",
                         help="diagnostic only: seed disabled.plist for jobs missing from this extracted sysroot")
+    parser.add_argument("--service-profile", choices=("full", "idroid"),
+                        help="default: idroid on an isolated volume. Use full for the original service inventory")
+    parser.add_argument("--idle-exit", action="store_true",
+                        help="also test cooperative iDroid idle exit with the full service inventory")
     parser.add_argument("--system-env", action="append", default=[], metavar="NAME=VALUE",
                         help="boot-wide environment entry forwarded to iuwp --boot --system-env")
     args = parser.parse_args(argv)
+    if args.gpu_mode and len(args.gpu_mode) != 1:
+        parser.error("--gpu-mode may only be specified once")
+    gpu_mode = args.gpu_mode[0] if args.gpu_mode else "full"
+    # The explicit missing-files diagnostic supplies its own disabled database.
+    if args.service_profile is None:
+        args.service_profile = "full" if args.disable_missing_jobs else "idroid"
+    if args.service_profile == "idroid" and args.disable_missing_jobs:
+        parser.error("--service-profile idroid cannot be combined with --disable-missing-jobs")
+    if args.service_profile == "idroid" and args.boot_mode is None and not args.prepare_home_prefs:
+        args.boot_mode = "skip-setup"
     if args.host_model == "" or args.guest_model == "":
         parser.error("model labels cannot be blank")
     if args.boot_clock_divisor and len(args.boot_clock_divisor) > 1:
         parser.error("--boot-clock-divisor may only be specified once")
     divisor = args.boot_clock_divisor[0] if args.boot_clock_divisor else 1
+    if divisor > 1 and args.network != "off":
+        parser.error("scaled --boot-clock-divisor requires --network off")
+    if args.boot_mode == "reuse-data":
+        if not args.data_dir or args.fresh_data_dir:
+            parser.error("--boot-mode reuse-data requires --data-dir and forbids --fresh-data-dir")
+        if (args.prepare_log_dirs or args.prepare_user_dirs or args.prepare_bgra8 or
+                args.prepare_home_prefs or args.disable_missing_jobs):
+            parser.error("--boot-mode reuse-data cannot modify or re-seed an existing data volume")
+    elif args.data_dir:
+        parser.error("--data-dir requires --boot-mode reuse-data")
+    if args.boot_mode in ("manual", "skip-setup") and args.prepare_home_prefs:
+        parser.error(f"--boot-mode {args.boot_mode} cannot be combined with diagnostic --prepare-home-prefs")
     if args.window and not args.display:
         parser.error("--window requires --display")
     if args.boot_touch_test and not args.display:
         parser.error("--boot-touch-test requires --display")
     if args.capture_window_frame and not args.window:
         parser.error("--capture-window-frame requires --window")
-    if args.timeout_ms <= 0 or args.instruction_limit <= 0 or not 2 <= args.boot_process_limit <= 64:
-        parser.error("execution limits must be positive and --boot-process-limit must be 2..64")
+    if args.unlimited:
+        if not args.window:
+            parser.error("--unlimited requires --window")
+        if args.timeout_ms is not None or args.instruction_limit is not None:
+            parser.error("--unlimited cannot be combined with --timeout-ms or --instruction-limit")
+    else:
+        if args.timeout_ms is None:
+            args.timeout_ms = 120000
+        if args.instruction_limit is None:
+            args.instruction_limit = 2_000_000_000
+    if (not 2 <= args.boot_process_limit <= 224 or
+            (not args.unlimited and (args.timeout_ms <= 0 or args.instruction_limit <= 0))):
+        parser.error("execution limits must be positive and --boot-process-limit must be 2..224")
     root, host, folder = args.sysroot.resolve(), args.host.resolve(), args.evidence_dir.resolve()
     if folder.is_relative_to(root):
         parser.error("--evidence-dir must be outside the firmware")
-    data, workers = folder / "var", folder / "workers"
+    reuse_data = args.boot_mode == "reuse-data"
+    data, workers = (args.data_dir.resolve() if reuse_data else folder / "var"), folder / "workers"
+    if args.fresh_data_dir:
+        data = args.fresh_data_dir.resolve()
+        if (data.is_relative_to(root) or data.is_relative_to(folder) or folder.is_relative_to(data)
+                or data.exists() or not data.parent.is_dir()):
+            parser.error("--fresh-data-dir requires a new sibling or separate location outside firmware and evidence")
+    if reuse_data:
+        if (not data.is_dir() or data.is_relative_to(root) or root.is_relative_to(data)
+                or data.is_relative_to(folder) or folder.is_relative_to(data)):
+            parser.error("--data-dir requires an existing directory isolated from firmware and evidence")
     try:
         folder.mkdir(parents=True)
-        data.mkdir()
+        if not reuse_data:
+            data.mkdir()
         workers.mkdir()
     except OSError as error:
         parser.error(str(error))
-    command = [host, "--boot", "--sysroot", root, "--system-data", data, "--network", "off", "--trace",
-               "--timeout-ms", str(args.timeout_ms), "--instruction-limit", str(args.instruction_limit),
-               "--boot-process-limit", str(args.boot_process_limit)]
+    command = [host, "--boot", "--sysroot", root, "--system-data", data, "--network", args.network,
+               *([] if args.boot_metrics else ["--trace"])]
+    if not args.unlimited:
+        command.extend(["--timeout-ms", str(args.timeout_ms), "--instruction-limit", str(args.instruction_limit)])
+    command.extend(["--boot-process-limit", str(args.boot_process_limit)])
     if args.boot_clock_divisor:
         command.extend(["--boot-clock-divisor", str(divisor)])
+    if args.service_profile == "idroid" or args.idle_exit:
+        command.append("--idle-exit")
+    if args.service_profile == "idroid":
+        command.extend(["--service-policy", folder / "idroid-services.tsv"])
+    if gpu_mode != "full":
+        command.extend(["--gpu-mode", gpu_mode])
     for entry in args.system_env:
         command.extend(["--system-env", entry])
     if args.display:
@@ -2162,124 +2707,201 @@ def main(argv=None):
             command.extend(["--boot-touch-test", folder / "touch"])
         elif not args.window or args.capture_window_frame:
             command.extend(["--frame", folder / "panel.bmp"])
-    report = {"command": list(map(str, command)), "network": "off", "runtimeExitCode": None,
+    report = {"command": list(map(str, command)), "network": args.network, "runtimeExitCode": None,
+              "bootCpuHeadroomRequested": args.boot_cpu_headroom,
+              "bootIpcReserveRequested": os.environ.get("IUWP_BOOT_IPC_RESERVE") == "1",
+              "bootMode": args.boot_mode, "evidenceMode": "metrics" if args.boot_metrics else "trace",
               "hostModelLabel": args.host_model, "guestModelLabel": args.guest_model,
               "systemRoot": str(root), "systemData": str(data), "workerTraceDir": str(workers),
               "display": args.display, "window": args.window, "bootProcessLimit": args.boot_process_limit,
-              "bootClockDivisor": divisor, "timeoutMs": args.timeout_ms, "instructionLimit": args.instruction_limit,
+              "bootClockDivisor": divisor, "unlimited": args.unlimited,
+              "timeoutMs": args.timeout_ms, "instructionLimit": args.instruction_limit,
               "systemEnv": list(args.system_env),
+              "serviceProfile": args.service_profile, "gpuMode": gpu_mode, "posterCache": None,
+              "servicePolicyEnabled": False, "servicePolicyRemoved": {}, "servicePolicyDeferred": {},
+              "servicePolicyActivations": None, "servicePolicyUnresolved": {}, "servicePolicyDemand": {},
+              "idleExitRequested": "--idle-exit" in command, "idleExitEnabled": False,
+              "idleExitRequests": 0, "idleExitReaps": [], "ignoredServiceOverrides": [],
               "timedOut": False, "disableMissingJobs": args.disable_missing_jobs, "disabledJobs": {},
               "preparedLogDirs": [], "preparedUserDirs": [], "preparedHomePrefs": False,
+              "preparedSkipSetup": False, "preparedIdroidHome": False, "skipSetupPrefs": [],
+              "ipaQueue": {"present": False, "envId": None, "pendingInstallCount": 0,
+                           "pendingUninstallCount": 0, "hasPendingIpa": False},
               "targetImagesVerified": False, "serviceReadiness": "unverified", "firstFrame": "unverified",
-              "homeScreen": "unverified", "interaction": "unverified", "phase5A": "unverified"}
+              "homeScreen": "unverified", "interaction": "unverified", "phase5A": "unverified",
+              "timing": {"clockSource": "monotonic_ns", "prepMs": None, "guestRunMs": None, "verifyMs": None,
+                         "totalMs": None, "firstWindowPaintMs": None, "firstInputMs": None,
+                         "firstGuestResponseMs": None, "operable": False}}
     if args.boot_touch_test:
         report.update(bootTouchTest=True, bootTouchTestDir=str(folder / "touch"),
                       bootTouchTestLimitation="Headless diagnostics do not verify a window first frame, "
                                               "the home screen, or interaction.")
     try:
-        report["launchdUUIDs"] = executable_uuids(root / "sbin/launchd")
-        with host.open("rb") as executable:
-            report["hostSha256"] = file_digest(executable, "sha256").hexdigest()
-        for name, field in (("iuwp_phase3.dll", "bridgeSha256"), ("phase3-sessiond.exe", "sessiondSha256")):
-            binary = host.with_name(name)
-            if binary.is_file():
-                with binary.open("rb") as stream:
-                    report[field] = file_digest(stream, "sha256").hexdigest()
-        if args.prepare_log_dirs:
-            for directory in ("db/diagnostics", "db/uuidtext", "log/com.apple.xpc.launchd", "logs"):
-                (data / directory).mkdir(parents=True)
-                report["preparedLogDirs"].append(directory)
-        if args.prepare_user_dirs:
-            # containermanagerd can start before SpringBoard creates the
-            # mobile cache parent. Let each service create its own children.
-            # cfprefsd opens root's preferences directory directly and
-            # launchd creates utmpx under run. Neither creates its parent.
-            for directory in ("root/Library/Preferences", "mobile/Library/MobileContainerManager",
-                              "mobile/Library/Caches", "boot", "keybags", "run", "tmp"):
-                (data / directory).mkdir(parents=True)
-                report["preparedUserDirs"].append(directory)
-        if args.prepare_home_prefs:
-            prefs = {
-                "mobile/Library/Preferences/com.apple.purplebuddy.plist": {
-                    "SetupDone": True,
-                    "SetupFinishedAllSteps": True,
-                    "SetupState": "SetupUsingAssistant",
-                    "SetupVersion": 11,
-                    "ForceNoBuddy": True,
-                    "SetupLastExit": datetime(2026, 12, 1, 0, 0, 0),
-                    "setupMigratorVersion": 13,
-                    "HSA2UpgradeMiniBuddy3Ran": True,
-                    "PaymentMiniBuddy4Ran": True,
-                    "Language": "en-US",
-                    "Locale": "en_US",
-                },
-                "Managed Preferences/mobile/com.apple.springboard.plist": {
-                    "SBDontLockEver": True,
-                    "SBDisallowGlassTime": True,
-                },
-                "Managed Preferences/mobile/.GlobalPreferences.plist": {
-                    "CAEnableDeepFramebuffer": False,
-                },
-            }
-            system_version = root / "System/Library/CoreServices/SystemVersion.plist"
-            if system_version.is_file():
-                with system_version.open("rb") as stream:
-                    build_version = plistlib.load(stream).get("ProductBuildVersion")
-                if isinstance(build_version, str) and build_version:
-                    prefs["mobile/Library/Preferences/com.apple.migration.plist"] = {
-                        "DMLastMigrationResults": {"buildVersion": build_version, "success": True},
-                        "DMUserDataDisposition": {
-                            "EraseIsRapidReturnToService": False,
-                            "SyntheticDidUpgrade": False,
-                            "buildVersion": build_version,
-                        },
-                        "LastSystemVersion": build_version,
+        with lock_system_data(data):
+            report["launchdUUIDs"] = executable_uuids(root / "sbin/launchd")
+            with host.open("rb") as executable:
+                report["hostSha256"] = file_digest(executable, "sha256").hexdigest()
+            for name, field in (("iuwp_phase3.dll", "bridgeSha256"), ("phase3-sessiond.exe", "sessiondSha256")):
+                binary = host.with_name(name)
+                if binary.is_file():
+                    with binary.open("rb") as stream:
+                        report[field] = file_digest(stream, "sha256").hexdigest()
+            fresh_idroid = args.service_profile == "idroid" and not reuse_data
+            report["preparedLogDirs"], report["preparedUserDirs"] = prepare_initial_directories(
+                root, data, logs=args.prepare_log_dirs or fresh_idroid, users=args.prepare_user_dirs or fresh_idroid)
+            report["preparedBGRA8"] = False
+            if args.prepare_bgra8 or args.prepare_home_prefs:
+                destination = data / "Managed Preferences/mobile/.GlobalPreferences.plist"
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                with destination.open("xb") as stream:
+                    plistlib.dump({"CAEnableDeepFramebuffer": False}, stream, fmt=plistlib.FMT_BINARY)
+                report["preparedBGRA8"] = True
+                if not args.prepare_home_prefs:
+                    note = "Diagnostic 8-bit display preference CAEnableDeepFramebuffer=false."
+                    report["limitation"] = f"{report['limitation']} {note}" if "limitation" in report else note
+            if args.boot_mode == "skip-setup" and args.service_profile == "full":
+                report["skipSetupPrefs"] = seed_skip_setup_prefs(root, data)
+                report["preparedSkipSetup"] = True
+            if args.prepare_home_prefs:
+                prefs = _setup_preferences(root, home=True)
+                prefs[_SPRINGBOARD_PREFS] = {"SBDontLockEver": True, "SBDisallowGlassTime": True}
+                for relative, payload in prefs.items():
+                    destination = data / relative
+                    destination.parent.mkdir(parents=True, exist_ok=True)
+                    destination.write_bytes(plistlib.dumps(payload, fmt=plistlib.FMT_BINARY))
+                feature_flags = {
+                    "preferences/FeatureFlags/Domain/IconServices.plist": {
+                        "EnhancedGlass": {"Enabled": False},
+                        "debug_placeholder_icons": {"Enabled": False},
+                        "interior_debug_content": {"Enabled": False},
                     }
-            for relative, payload in prefs.items():
-                destination = data / relative
-                destination.parent.mkdir(parents=True, exist_ok=True)
-                destination.write_bytes(plistlib.dumps(payload, fmt=plistlib.FMT_BINARY))
-            feature_flags = {
-                "preferences/FeatureFlags/Domain/IconServices.plist": {
-                    "EnhancedGlass": {"Enabled": False},
-                    "debug_placeholder_icons": {"Enabled": False},
-                    "interior_debug_content": {"Enabled": False},
                 }
-            }
-            for relative, payload in feature_flags.items():
-                destination = data / relative
-                destination.parent.mkdir(parents=True, exist_ok=True)
-                destination.write_bytes(plistlib.dumps(payload, fmt=plistlib.FMT_XML))
-            report["preparedHomePrefs"] = True
-            note = ("Diagnostic home preferences seeded purplebuddy completion, SBDontLockEver, "
-                    "SBDisallowGlassTime, CAEnableDeepFramebuffer=false, and IconServices EnhancedGlass=false.")
-            report["limitation"] = f"{report['limitation']} {note}" if "limitation" in report else note
-        if args.disable_missing_jobs:
-            note = ("Diagnostic subset. Only absent absolute executables in LaunchDaemons "
-                    "are disabled in this run's new /var. Job dependencies and timing may change.")
-            report["limitation"] = f"{report['limitation']} {note}" if "limitation" in report else note
-            report["disabledJobs"] = disable_missing_jobs(root, data)
-        with (folder / "startup.stdout.log").open("wb") as out, (folder / "startup.stderr.log").open("wb") as err:
+                for relative, payload in feature_flags.items():
+                    destination = data / relative
+                    destination.parent.mkdir(parents=True, exist_ok=True)
+                    destination.write_bytes(plistlib.dumps(payload, fmt=plistlib.FMT_XML))
+                report["preparedHomePrefs"] = True
+                note = ("Diagnostic home preferences seeded purplebuddy completion, SBDontLockEver, "
+                        "SBDisallowGlassTime, CAEnableDeepFramebuffer=false, and IconServices EnhancedGlass=false.")
+                report["limitation"] = f"{report['limitation']} {note}" if "limitation" in report else note
+            report["disabledJobs"] = configure_services(root, data, args.service_profile, reuse_data)
+            if args.service_profile == "idroid":
+                import idroid_services
+                report["serviceRegistration"] = {"status": "unobserved"}
+                if reuse_data:
+                    report["idroidVolumeMode"] = idroid_services.volume_mode(data)
+                else:
+                    mode = args.boot_mode or "diagnostic-home"
+                    report["idroidVolumeMode"] = mode
+                    home, persona, staged = prepare_idroid_data(root, data, mode)
+                    report["stagedSystemApps"] = staged
+                    report["preparedUserDirs"] = sorted(set(report["preparedUserDirs"]) | set(idroid_services.DATA_DIRS))
+                    report["preparedPersona"] = persona
+                    report["skipSetupPrefs"] = home
+                    report["preparedSkipSetup"] = report["preparedIdroidHome"] = bool(home)
+                    report["preparedBGRA8"] = True
+                try:
+                    report["idroidSetupFlags"] = idroid_setup_flags(data)
+                except (OSError, ValueError, plistlib.InvalidFileException):
+                    if not reuse_data:
+                        raise
+                    # An unreadable guest preference is not evidence of Setup
+                    # completion and must not block a measurement-only boot.
+                    report["idroidSetupFlags"] = None
+                report["servicePlan"] = idroid_services.compile_plan(root, folder)
+                note = ("iDroid iPhone service plan. The signed Apple cache remains intact. "
+                        "Only an applied registration report confirms pre-import changes. Excluded from full-service acceptance.")
+                if report["idroidVolumeMode"] == "manual":
+                    note += " Manual Setup uses reduced services. Use --service-profile full for complete Setup coverage."
+                report["limitation"] = f"{report['limitation']} {note}" if "limitation" in report else note
+            if args.disable_missing_jobs:
+                note = ("Diagnostic subset. Only absent absolute executables in LaunchDaemons "
+                        "are disabled in this run's new /var. Job dependencies and timing may change.")
+                report["limitation"] = f"{report['limitation']} {note}" if "limitation" in report else note
+                report["disabledJobs"] = disable_missing_jobs(root, data)
+            ipa_mod = None
+            ipa_env_id = None
+            ipa_session_id = None
+            ipa_env_file = data / "iUWP" / "ipa-queue" / "environment.json"
+            if os.path.lexists(ipa_env_file):
+                ipa_mod = _load_system_ipa()
+                report["ipaQueue"]["present"] = True
+                recovery = ipa_mod.recover_queue(data)
+                ipa_status = ipa_mod.get_status(data)
+                ipa_env_id = ipa_status.get("env_id")
+                jobs = ipa_status.get("jobs") or []
+                pending_install = sum(1 for job in jobs if job.get("status") == "pending-install")
+                pending_uninstall = sum(1 for job in jobs if job.get("status") == "pending-uninstall")
+                report["ipaQueue"].update(
+                    envId=ipa_env_id,
+                    pendingInstallCount=pending_install,
+                    pendingUninstallCount=pending_uninstall,
+                    hasPendingIpa=(pending_install > 0 or pending_uninstall > 0),
+                    recoveredCount=len(recovery.get("recovered") or []),
+                )
             try:
-                # Standalone capture parses the normal Mach trap and audit records.
-                # Detailed service delivery records change the trap line format.
-                env = os.environ.copy()
-                env.pop("IUWP_SUPERVISED", None)
-                env.pop("IUWP_BOOT_IPC_TRACE", None)
-                env["IUWP_BOOT_TRACE_DIR"] = str(workers)
-                run = subprocess.run(command, env=env, stdout=out, stderr=err, timeout=args.timeout_ms / 1000 + 10)
-                report["runtimeExitCode"] = run.returncode
-            except subprocess.TimeoutExpired as error:
-                report.update(timedOut=True, error=str(error))
-        # Host-managed touch snapshots are not panel captures or window paints.
-        report.update(inspect_boot(folder, report["launchdUUIDs"], None if args.boot_touch_test else args.display,
-                                   window=args.window,
-                                   capture_window=args.capture_window_frame))
-        report["exitClassification"] = classify_runtime_exit(report)
-        if args.capture_window_frame and report["panelOutput"]["verified"]:
-            report["firstFrame"] = "verified"
-    except (OSError, ValueError, plistlib.InvalidFileException) as error:
+                if ipa_mod is not None:
+                    started = ipa_mod.begin_session(
+                        data, env_id=ipa_env_id, pid=os.getpid(), mode=args.boot_mode or "boot"
+                    )
+                    ipa_session_id = started["session"]["session_id"]
+                    report["ipaQueue"]["sessionStarted"] = True
+                    report["ipaQueue"]["sessionId"] = ipa_session_id
+                if args.service_profile == "idroid":
+                    # Match the panel's explicit override and bridge search.
+                    # An actual device failure is only known inside the host.
+                    bridge = os.environ.get("WSM_REIMS_DLL") or (args.window and host.with_name("wsm_reims.dll").is_file())
+                    cpu = os.environ.get("IUWP_BOOT_CPU_COMPOSITOR") == "1" or bool(args.display and not bridge)
+                    report["posterCache"] = poster_cache.refresh(data, gpu_mode, cpu_compositor=cpu)
+                guest_start_ns = time.monotonic_ns()
+                report["timing"]["prepMs"] = round((guest_start_ns - request_start_ns) / 1_000_000, 3)
+                with (folder / "startup.stdout.log").open("wb") as out, (folder / "startup.stderr.log").open("wb") as err:
+                    try:
+                        # Standalone capture parses the normal Mach trap and audit records.
+                        # Detailed service delivery records change the trap line format.
+                        env = os.environ.copy()
+                        env.pop("IUWP_SUPERVISED", None)
+                        env.pop("IUWP_BOOT_IPC_TRACE", None)
+                        env.pop("IUWP_BOOT_CPU_HEADROOM", None)
+                        if args.boot_cpu_headroom:
+                            env["IUWP_BOOT_CPU_HEADROOM"] = "1"
+                        env.pop("IUWP_BOOT_METRICS", None)
+                        if args.boot_metrics:
+                            for key in ("IUWP_PROFILE_GUEST", "IUWP_BOOT_ROUTE_ID", "IUWP_BOOT_ROUTE_FILE"):
+                                env.pop(key, None)
+                            env.update(IUWP_BOOT_METRICS="1", IUWP_PROFILE_TRANSLATION="1")
+                        env["IUWP_BOOT_TRACE_DIR"] = str(workers)
+                        timeout = None if args.unlimited else args.timeout_ms / 1000 + 10
+                        run = subprocess.run(command, env=env, stdout=out, stderr=err, timeout=timeout)
+                        report["runtimeExitCode"] = run.returncode
+                    except subprocess.TimeoutExpired as error:
+                        report.update(timedOut=True, error=str(error))
+                guest_end_ns = time.monotonic_ns()
+                end_tick = host_tick()
+                report["timing"]["guestRunMs"] = round((guest_end_ns - guest_start_ns) / 1_000_000, 3)
+            finally:
+                if ipa_mod is not None and ipa_session_id is not None:
+                    try:
+                        ipa_mod.end_session(data, env_id=ipa_env_id, session_id=ipa_session_id)
+                        report["ipaQueue"]["sessionStopped"] = True
+                    except (OSError, ValueError, RuntimeError) as stop_error:
+                        report["ipaQueue"]["sessionStopError"] = str(stop_error)
+                        if "error" not in report:
+                            report["error"] = f"failed to stop IPA queue session: {stop_error}"
+            # Host-managed touch snapshots are not panel captures or window paints.
+            installed = daemon_inventory(root)[0] if args.track_installed_daemons else None
+            report.update(inspect_boot(folder, report["launchdUUIDs"], None if args.boot_touch_test else args.display,
+                                       installed=installed, data_dir=data, timing=report["timing"],
+                                       mode=args.boot_mode, start_tick=request_tick, end_tick=end_tick,
+                                       window=args.window,
+                                       capture_window=args.capture_window_frame))
+            report["exitClassification"] = classify_runtime_exit(report)
+            if args.capture_window_frame and report["panelOutput"]["verified"]:
+                report["firstFrame"] = "verified"
+            report["timing"]["verifyMs"] = round((time.monotonic_ns() - guest_end_ns) / 1_000_000, 3)
+    except (OSError, ValueError, RuntimeError, plistlib.InvalidFileException) as error:
         report["error"] = str(error)
+    report["timing"]["totalMs"] = round((time.monotonic_ns() - request_start_ns) / 1_000_000, 3)
     output = folder / "phase5a.json"
     output.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     print(f"Target images verified: {report['targetImagesVerified']}. Home screen and interaction unverified.")

@@ -13,6 +13,7 @@ import unittest
 from unittest.mock import patch
 
 import phase5a
+import idroid_services
 
 
 UUID = "ed03d231-c47d-3f71-bec8-d9a7d8a6e2bc"
@@ -209,6 +210,12 @@ class BootEvidence(unittest.TestCase):
             return inspect(launch + spawn + job, app)[0].get("firstTaskNameReply")
 
         self.assertEqual(evidence(), {"springBoardLine": 5, "live": True, "firstAppAuditLine": 6})
+        other = send.replace("b7030000", "b8030000").replace("192", "524")
+        self.assertEqual(evidence(board.replace(reply, other + reply)),
+                         {"springBoardLine": 6, "live": True, "firstAppAuditLine": 7})
+        for overlap in (send, other.replace("b8030000", "b7030000"),
+                        " ipc=recv port=b703 id=20000000 size=96 kr=0\n"):
+            self.assertIsNone(evidence(board.replace(reply, overlap + reply)))
         earlier = board.replace("1resumed thread=2", "0pc=23fd88d84 fcntl[92] 7 5a 31ecadc08")
         self.assertEqual(evidence(earlier + send + reply), {"springBoardLine": 5, "live": False, "firstAppAuditLine": 6})
         for invalid in (board.replace("size=336", "size=332") + send + reply, board.replace("sender=136", "sender=135"),
@@ -454,13 +461,57 @@ class BootEvidence(unittest.TestCase):
         paths = Path(__file__).resolve().parents[1] / "tools/firmware/phase5a.paths"
         extra = paths.read_text(encoding="utf-8").splitlines()
         self.assertEqual(len(extra), len(set(extra)))
+        for relative in ("Base.lproj/Default.storyboardc", "Metadata.appintents",
+                         "Extensions/PhoneFocus.appex/Metadata.appintents"):
+            self.assertIn("Applications/MobilePhone.app/" + relative, extra)
+        for extension in ("Extensions/PhoneFocus.appex", "PlugIns/SpotlightIndexExtension.appex",
+                          "PlugIns/VoicemailMessageNotificationExtension.appex"):
+            self.assertIn(f"Applications/MobilePhone.app/{extension}/_CodeSignature", extra)
         # The extractor does not recurse into these resource directories.
+        for bundle in ("AboutSettings", "AccessibilitySettings", "AccountSettingsUI", "AmbientSettings",
+                       "AppearanceSettings", "BatteryUsageUI", "BluetoothSettings", "ControlCenterSettings",
+                       "DateAndTime", "DisplayAndBrightness", "FocusSettings", "GameCenterSettings",
+                       "HomeScreenSettings", "InternationalSettings", "KeyboardSettings", "KeyboardSettingsBundle",
+                       "NotificationsSettings", "PasscodeAndBiometricsSettingsPref", "PrivacyAndSecuritySettings",
+                       "ScreenTimeSettings", "SoundsAndHaptics", "SpotlightSetting", "VPNPreferences",
+                       "WallpaperSettings", "WiFiSettings", "iCloudPreferences"):
+            directory = f"System/Library/PreferenceBundles/{bundle}.bundle"
+            self.assertIn(directory, extra)
+            self.assertIn(directory + "/_CodeSignature", extra)
+        for device in ("iPhone", "iPad"):
+            directory = ("System/Library/PreferenceBundles/NotificationsSettings.bundle/"
+                         f"PriorityNotifications~{device}.ca")
+            self.assertIn(directory, extra)
+            self.assertIn(directory + "/assets", extra)
+        accessibility = "System/Library/PrivateFrameworks/AccessibilitySettingsUI.framework"
+        self.assertIn(accessibility, extra)
+        self.assertIn(accessibility + "/_CodeSignature", extra)
+        for mode in ("Dark", "Light"):
+            self.assertIn(f"System/Library/PreferenceBundles/WallpaperSettings.bundle/"
+                          f"Wallpaper-Lock-Screen-Tutorial-{mode}.ca/assets", extra)
+        for framework in ("NotesEditor", "NotesUI"):
+            directory = f"System/Library/PrivateFrameworks/{framework}.framework"
+            self.assertIn(directory, extra)
+            self.assertIn(directory + "/Base.lproj", extra)
+        for framework in ("PhotosUICore", "PhotosUIPrivate", "PhotoLibraryServices", "PhoneKit"):
+            self.assertIn(f"System/Library/PrivateFrameworks/{framework}.framework", extra)
+        self.assertIn("System/Library/PrivateFrameworks/CallsDialer.framework/Assets.car", extra)
+        # linkd opens the schema database when chronod resolves the default
+        # AppIntent of the Photos widget, even with extension metadata present.
+        self.assertIn("System/Library/PrivateFrameworks/AppIntentSchemas.framework/"
+                      "AppIntentSchemas.sqlite", extra)
         for directory in ("LifecyclePolicy", "LifecyclePolicy/DomainAttributes"):
             self.assertIn("System/Library/" + directory, extra)
-        for directory in ("TextInput_en.bundle", "TextInput_mul.bundle"):
+        for directory in ("TextInput_en.bundle", "TextInput_mul.bundle", "TextInput_zh.bundle"):
             self.assertIn("System/Library/TextInput/" + directory, extra)
+        # UIContinuousPathIntroductionView creates a player item from the
+        # appearance-specific movie when the keyboard is first shown.
+        for appearance in ("Light", "Dark"):
+            self.assertIn("System/Library/PrivateFrameworks/UIKitCore.framework/Artwork.bundle/"
+                          f"UIKeyboardContinuousPathIntroduction{appearance}.mov", extra)
         for bundle in ("PassKitUIFoundation.framework", "LocalAuthenticationPrivateUI.framework",
-                       "TextInput.framework", "TextInputUI.framework", "UIKitCore.framework/Keyboard-default.plist",
+                       "TextInput.framework", "TextInputUI.framework", "Lexicon.framework",
+                       "UIKitCore.framework/Keyboard-default.plist",
                        "SpringBoardUIServices.framework", "SpringBoard.framework/en.lproj",
                        "SetupAssistantSupportUI.framework", "SetupAssistantSupportUI.framework/Hello",
                        "SetupAssistantSupportUI.framework/HelloText", "SetupAssistantSupportUI.framework/Welcome",
@@ -472,6 +523,15 @@ class BootEvidence(unittest.TestCase):
     def test_d27_setup_and_home_resources(self):
         paths = Path(__file__).resolve().parents[1] / "tools/firmware/phase5a.paths"
         extra = set(paths.read_text(encoding="utf-8").splitlines())
+        for role in ("Default", "Snapshots"):
+            renderer = f"Applications/WidgetRenderer_{role}.app"
+            self.assertIn(renderer, extra)
+            self.assertIn(renderer + "/Base.lproj/LaunchScreen.storyboardc", extra)
+            self.assertIn(renderer + "/_CodeSignature", extra)
+        for framework in ("WidgetRenderer", "ChronoKit", "ChronoUIServices"):
+            directory = f"System/Library/PrivateFrameworks/{framework}.framework"
+            self.assertIn(directory, extra)
+            self.assertIn(directory + "/_CodeSignature", extra)
         for size in ("default", "medium", "large"):
             preview = f"Applications/Setup.app/LTR-Light-{size}~iphone.ca"
             self.assertIn(preview, extra)
@@ -482,7 +542,7 @@ class BootEvidence(unittest.TestCase):
         for app in ("MobileSafari", "MobileSMS", "Music"):
             self.assertIn(f"System/Library/AppPlaceholders/{app}.app", extra)
             self.assertNotIn(f"Applications/{app}.app", extra)
-        for framework in ("OnBoardingKit", "Settings", "SettingsFoundation", "SettingsHostUI"):
+        for framework in ("OnBoardingKit", "Settings", "SettingsFoundation", "SettingsHostUI", "PhotosSwiftUICore"):
             self.assertIn(f"System/Library/PrivateFrameworks/{framework}.framework", extra)
         self.assertIn("Library/Wallpaper/DefaultWallpapers~iphone.plist", extra)
         self.assertIn("Library/Wallpaper/Collections/Collections~iphone.plist", extra)
@@ -767,8 +827,49 @@ class BootEvidence(unittest.TestCase):
                          "fsyncLine": 15, "renameLine": 16})
         self.assertEqual(saves[names[0]]["last"], {"renameLine": 30, "bytes": len(data)})
         self.assertEqual(report["preferencesInFinalIconState"], {names[0]: {"pageIndex0": 1, "iconIndex0": 2}})
+        volume = self.folder / "separate-data"
+        volume.mkdir()
+        self.assertNotIn("preferencesInFinalIconState", phase5a.inspect_boot(self.folder, [UUID], data_dir=volume))
+        alternate = volume / "mobile/Library/SpringBoard"
+        alternate.mkdir(parents=True)
+        (alternate / names[0]).write_bytes(data)
+        self.assertEqual(phase5a.inspect_boot(self.folder, [UUID], data_dir=volume)["preferencesInFinalIconState"],
+                         report["preferencesInFinalIconState"])
         self.assertNotIn("private.bundle", json.dumps(report))
         self.assertNotIn("homeScreen", report)
+
+    def test_reused_layout_requires_verified_springboard_and_complete_read(self):
+        (self.folder / "startup.stderr.log").write_text(STARTUP)
+        workers = self.folder / "workers"
+        workers.mkdir()
+        path = self.folder / phase5a.ICON_DIR / "IconState.plist"
+        path.parent.mkdir(parents=True)
+        data = plistlib.dumps({"iconLists": [["private.bundle", "com.apple.Preferences"]]},
+                              fmt=plistlib.FMT_BINARY)
+        path.write_bytes(data)
+        read = (f"pc=a open[5] ff 4 0 path=/{phase5a.ICON_DIR}/IconState.plist -> c\n"
+                "pc=b fstat64[339] c aa -> 0\n"
+                f"pc=c read[3] c bb {len(data):x} -> {len(data):x}\n"
+                "pc=d close[6] c -> 0\n")
+
+        def inspect(trace):
+            (workers / "15.stderr.log").write_text(trace)
+            return phase5a.inspect_boot(self.folder, [UUID])
+
+        trace = SPRING_IMAGE + read
+        report = inspect(trace)
+        evidence = report["services"]["com.apple.SpringBoard"]["attempts"][0]["milestones"]
+        self.assertNotIn("iconStateSaves", evidence)
+        self.assertEqual(evidence["iconStateLoad"]["bytes"], len(data))
+        self.assertEqual(report["preferencesInFinalIconState"], {
+            "IconState.plist": {"pageIndex0": 0, "iconIndex0": 1}})
+        self.assertNotIn("private.bundle", json.dumps(report))
+        for bad in (SPRING_IMAGE + STOP + read, read + SPRING_IMAGE, trace.replace("uid=501", "uid=0"),
+                    trace.replace("read[3] c", "read[3] d"), trace.replace("close[6] c", "close[6] d"),
+                    trace.replace("IconState.plist", "Other.plist"), trace.replace(f"-> {len(data):x}", "-> 1")):
+            self.assertNotIn("preferencesInFinalIconState", inspect(bad))
+        path.write_bytes(data + b"x")
+        self.assertNotIn("preferencesInFinalIconState", inspect(trace))
 
     def test_icon_saves_require_verified_directory_write_sync_and_rename(self):
         worker = self.folder / "15.stderr.log"
@@ -792,7 +893,7 @@ class BootEvidence(unittest.TestCase):
         path.parent.mkdir(parents=True)
         prefs = "com.apple.Preferences"
         def locate():
-            return phase5a.preferences_location(self.folder, path.name, path.stat().st_size)
+            return phase5a.preferences_location(self.folder / "var", path.name, path.stat().st_size)
 
         for pages in (None, [prefs], [[{"iconLists": [[prefs]]}]], [[prefs, prefs]], [[prefs], None]):
             path.write_bytes(plistlib.dumps({"iconLists": pages}, fmt=plistlib.FMT_BINARY))
@@ -802,7 +903,7 @@ class BootEvidence(unittest.TestCase):
             self.assertIsNone(locate())
         path.write_bytes(plistlib.dumps({"iconLists": [[prefs]]}, fmt=plistlib.FMT_BINARY))
         self.assertEqual(locate(), {"pageIndex0": 0, "iconIndex0": 0})
-        self.assertIsNone(phase5a.preferences_location(self.folder, path.name, path.stat().st_size - 1))
+        self.assertIsNone(phase5a.preferences_location(self.folder / "var", path.name, path.stat().st_size - 1))
         (self.folder / "alias").hardlink_to(path)
         self.assertIsNone(locate())
 
@@ -836,6 +937,45 @@ class BootEvidence(unittest.TestCase):
                       proxy + service + setup.replace("/Setup.app/", "/setup.app/"),
                       proxy + service + program.replace("/Spotlight.app/", "/Preferences.app/")):
             self.assertIsNone(inspect(trace))
+
+    def test_launch_services_scan_counts_unique_successes_only_in_verified_worker(self):
+        path = self.folder / "24.stderr.log"
+        lsd = phase5a.SERVICES["com.apple.lsd"]
+        proxy, service = image(24, phase5a.PROXY, 37), image(24, lsd, 38)
+        info = "pc=23fd89790 open[5] 31ed84206 4 0 path=/Applications/Other.app/Info.plist -> 4\n"
+        trim = "boot-idle-trim resident-mib=147 available-mib=8497\n"
+
+        def inspect(trace):
+            path.write_text(trace, encoding="utf-8")
+            return phase5a.inspect_worker(path, 24, lsd, True)
+
+        report = inspect(proxy + trim + service + trim + info * 2 +
+                         info.replace("Other", "Another App") +
+                         info.replace("Other", "Failed").replace("-> 4", "-> errno 2") +
+                         STOP + trim + info.replace("Other", "Late"))
+        self.assertEqual(report["applicationScan"], {
+            "distinctInfoPlists": 2, "firstLine": 7, "lastNewLine": 9, "idleTrims": 1})
+        self.assertNotIn("applicationOpens", report)
+        self.assertNotIn("applicationCacheMarkers", report)
+        for trace in (proxy + info + service, proxy + service + STOP + info,
+                      proxy + service.replace("platform=1", "platform=0") + info):
+            self.assertNotIn("applicationScan", inspect(trace))
+
+    def test_launch_services_tracks_system_bundles_after_application_scan(self):
+        path = self.folder / "24.stderr.log"
+        lsd = phase5a.SERVICES["com.apple.lsd"]
+        trace = image(24, phase5a.PROXY, 37) + image(24, lsd, 38)
+        root = "System/Library/ExtensionKit/Extensions"
+        for bundle in ("Applications/Demo.app", "System/Library/CoreServices/Demo.app",
+                       f"{root}/One.appex", f"{root}/One.appex", f"{root}/Wrong.app",
+                       f"{root}/Nested/Two.appex", f"{root}/Two.appex"):
+            trace += f"pc=abc open_nocancel[398] ab 4 0 path=/{bundle}/Info.plist -> 4\n"
+        path.write_text(trace, encoding="utf-8")
+        report = phase5a.inspect_worker(path, 24, lsd, True)
+        self.assertEqual(report["applicationScan"]["distinctInfoPlists"], 1)
+        self.assertEqual(report["bundleScans"][root], dict(distinctInfoPlists=2, firstLine=7, lastNewLine=11))
+        self.assertEqual(report["bundleScans"]["System/Library/CoreServices"]["firstLine"], 6)
+        self.assertNotIn("cacheRenameLines", report)
 
     def test_launch_services_cache_markers_require_paired_values_in_one_observed_store(self):
         workers = self.folder / "workers"
@@ -876,11 +1016,31 @@ class BootEvidence(unittest.TestCase):
         self.assertEqual(inspect(trace + rename(system.stem)), {
             "main": {"renameLine": 5, "apps": ["Setup"]},
             "systemDataOnly": {"renameLine": 6, "apps": ["Preferences"]}})
+        volume = self.folder / "separate-data"
+        other = volume / main.relative_to(self.folder / "var")
+        other.parent.mkdir(parents=True)
+        other.write_bytes(store(prefs, settings))
+        result = phase5a.inspect_worker(path, 24, lsd, True, data_dir=volume)
+        self.assertEqual(result["applicationCacheMarkers"], {"main": {"renameLine": 5, "apps": ["Preferences"]}})
         for invalid in (proxy + commit + service, proxy + service + STOP + commit,
                         trace.replace("uid=501", "uid=0"), trace.replace("platform=1", "platform=0"),
                         trace.replace("-> 0\n", "-> errno 2\n", 1), trace.replace("csstore -> 0", "csstore -> errno 2"),
                         trace.replace(UUID.upper(), "INVALID", 1), trace.replace(name, "Other", 1)):
             self.assertIsNone(inspect(invalid))
+        large = store(bytes(3500000), setup, buddy)
+        main.write_bytes(large)
+        for suffix in ("75e8049", "b07870ca"):
+            self.assertEqual(inspect(trace.replace("b07870ca", suffix)),
+                             {"main": {"renameLine": 5, "apps": ["Setup"]}})
+        for suffix in ("", "b07870ca1", "b07870cz"):
+            self.assertIsNone(inspect(trace.replace("b07870ca", suffix)))
+        large = store(bytes(7_030_000), setup, buddy)
+        main.write_bytes(large)
+        self.assertEqual(inspect(trace), {"main": {"renameLine": 5, "apps": ["Setup"]}})
+        main.write_bytes(large + bytes(4))
+        self.assertIsNone(inspect(trace))
+        main.write_bytes(store(bytes(8 << 20), setup, buddy))
+        self.assertIsNone(inspect(trace))
         valid = store(setup, buddy)
         for bad in (store(setup, settings), store(prefs, buddy), store(setup, buddy + b".budd"),
                     store(setup + b"Extra/", buddy), store(setup) + store(buddy), b"bad", valid[:-1],
@@ -1002,6 +1162,67 @@ class BootEvidence(unittest.TestCase):
             with self.subTest(server=bad):
                 self.assertIsNone(inspect(client, bad))
 
+    def test_installed_daemon_requires_worker_exec_and_dyld(self):
+        workers = self.folder / "workers"
+        workers.mkdir()
+        label, program = "com.apple.powerd", "/System/Library/CoreServices/powerd.bundle/powerd"
+        (self.folder / "startup.stderr.log").write_text(
+            STARTUP.replace("com.apple.backboardd", label), encoding="utf-8")
+        for target, valid in (("", False), (BACK_IMAGE, False), (image(45, program, 57), True)):
+            (workers / "45.stderr.log").write_text(PROXY_IMAGE + target, encoding="utf-8")
+            report = phase5a.inspect_boot(self.folder, [UUID], installed={label: program, "idle": "/bin/idle",
+                                                                        "com.apple.SpringBoard": "/wrong"})
+            self.assertEqual(report["services"][label]["imageVerified"], valid)
+            self.assertFalse(report["services"]["idle"]["imageVerified"])
+            self.assertEqual(report["services"]["com.apple.SpringBoard"]["path"], SPRING)
+            self.assertFalse(report["targetImagesVerified"])
+
+    def test_signal_exits_include_untracked_jobs_without_duplicate_notices(self):
+        prefix = "com.apple.xpc.launchd| (system/com.apple.untracked [93]) <Notice>: "
+        trap = prefix + "xpcproxy exited due to SIGTRAP\n"
+        duplicate = prefix + "exited due to SIGTRAP, ran for 20ms\n"
+        kill = prefix.replace("[93]", "[94]") + "service exited due to SIGKILL\n"
+        ignored = kill.replace("SIGKILL", "SIGTERM") + trap.replace(" [93]", "")
+        (self.folder / "startup.stderr.log").write_text(trap + duplicate + kill + ignored, encoding="utf-8")
+        report = phase5a.inspect_boot(self.folder, [UUID])
+        self.assertNotIn("com.apple.untracked", report["services"])
+        self.assertEqual(report["launchdSignalExits"], [
+            dict(label="com.apple.untracked", pid=93, signal="SIGTRAP", line=1),
+            dict(label="com.apple.untracked", pid=94, signal="SIGKILL", line=3),
+        ])
+
+    def test_sandbox_exits_distinguish_missing_profiles_from_other_aborts(self):
+        event = "com.apple.xpc.launchd| (user/501/com.apple.tccd [36]) <Notice>: "
+        missing = event + "xpcproxy exited due to OS_REASON_SANDBOX | com.apple.tccd: profile not found\n"
+        duplicate = missing.replace("xpcproxy ", "service ")
+        other = event.replace("[36]", "[517]") + "exited due to OS_REASON_SANDBOX | other failure\n"
+        ignored = missing.replace(" [36]", "") + other.replace("exited due to", "reported")
+        (self.folder / "startup.stderr.log").write_text(missing + duplicate + other + ignored, encoding="utf-8")
+        report = phase5a.inspect_boot(self.folder, [UUID])
+        self.assertEqual(report["launchdSignalExits"], [])
+        self.assertEqual(report["launchdSandboxExits"], [
+            dict(label="com.apple.tccd", pid=36, line=1, profileNotFound=True),
+            dict(label="com.apple.tccd", pid=517, line=3, profileNotFound=False),
+        ])
+
+    def test_launchd_crash_matches_spawned_service_once(self):
+        workers = self.folder / "workers"
+        workers.mkdir()
+        (workers / "45.stderr.log").write_text(PROXY_IMAGE + BACK_IMAGE, encoding="utf-8")
+        event = "com.apple.xpc.launchd| (user/501/com.apple.backboardd [45]) <Notice>: "
+        trap = event + "xpcproxy exited due to SIGTRAP\n"
+        wrong = trap.replace("[45]", "[46]") + trap.replace("backboardd", "SpringBoard")
+        for suffix, expected in ((wrong, False), (event + "exited due to SIGTERM\n", False),
+                                 (trap + event + "exited due to SIGTRAP, ran for 0ms\n", True)):
+            (self.folder / "startup.stderr.log").write_text(trap + STARTUP + suffix, encoding="utf-8")
+            service = phase5a.inspect_boot(self.folder, [UUID])["services"]["com.apple.backboardd"]
+            attempt, = service["attempts"]
+            self.assertTrue(attempt["imageVerified"])
+            self.assertEqual("crashSignal" in attempt, expected)
+            if expected:
+                self.assertEqual(attempt["crashSignal"]["signal"], "SIGTRAP")
+                self.assertGreater(attempt["crashSignal"]["line"], attempt["launchdLine"])
+
     def test_launchd_correlation(self):
         workers = self.folder / "workers"
         workers.mkdir()
@@ -1019,17 +1240,47 @@ class BootEvidence(unittest.TestCase):
                 (self.folder / "startup.stderr.log").write_text(startup, encoding="utf-8")
                 self.assertFalse(phase5a.inspect_boot(self.folder, [UUID])["targetImagesVerified"])
 
-    def run_collector(self, *extra, status=0, timeout=False, panel=False):
+    def run_collector(self, *extra, status=0, timeout=False, panel=False, default_profile=False):
+        # Most synthetic roots do not contain the iPhone job inventory.
+        if not default_profile and "--disable-missing-jobs" not in extra:
+            extra = (*extra, "--service-profile", "full")
         def run(command, *, env, stdout, stderr, **kwargs):
             workers = Path(env["IUWP_BOOT_TRACE_DIR"])
             self.assertEqual(workers, self.evidence / "workers")
             self.assertNotIn("IUWP_BOOT_IPC_TRACE", env)
             self.assertNotIn("IUWP_SUPERVISED", env)
-            self.assertEqual(command[command.index("--network") + 1], "off")
-            self.assertEqual(command[command.index("--system-data") + 1], self.evidence / "var")
+            expected_network = extra[extra.index("--network") + 1] if "--network" in extra else "off"
+            self.assertEqual(command[command.index("--network") + 1], expected_network)
+            if "--fresh-data-dir" in extra:
+                data = Path(extra[extra.index("--fresh-data-dir") + 1])
+            elif "--data-dir" in extra:
+                data = Path(extra[extra.index("--data-dir") + 1])
+            else:
+                data = self.evidence / "var"
+            self.assertEqual(command[command.index("--system-data") + 1], data)
             self.assertIn("--boot", command)
-            self.assertIn("--trace", command)
-            self.assertEqual(kwargs["timeout"], int(command[command.index("--timeout-ms") + 1]) / 1000 + 10)
+            self.assertEqual("--idle-exit" in command, default_profile or "--idle-exit" in extra)
+            self.assertEqual("--service-policy" in command, default_profile)
+            if default_profile:
+                self.assertEqual(command[command.index("--service-policy") + 1], self.evidence / "idroid-services.tsv")
+            self.assertEqual(env.get("IUWP_BOOT_CPU_HEADROOM"), "1" if "--boot-cpu-headroom" in extra else None)
+            if "--boot-metrics" in extra:
+                self.assertNotIn("--trace", command)
+                self.assertEqual(env["IUWP_BOOT_METRICS"], "1")
+                self.assertEqual(env["IUWP_PROFILE_TRANSLATION"], "1")
+                self.assertNotIn("IUWP_PROFILE_GUEST", env)
+                self.assertNotIn("IUWP_BOOT_ROUTE_ID", env)
+                self.assertNotIn("IUWP_BOOT_ROUTE_FILE", env)
+            else:
+                self.assertIn("--trace", command)
+                self.assertNotIn("IUWP_BOOT_METRICS", env)
+            self.assertNotIn("--unlimited", command)
+            if "--unlimited" in extra:
+                self.assertIsNone(kwargs["timeout"])
+                self.assertNotIn("--timeout-ms", command)
+                self.assertNotIn("--instruction-limit", command)
+            else:
+                self.assertEqual(kwargs["timeout"], int(command[command.index("--timeout-ms") + 1]) / 1000 + 10)
             (workers / "15.stderr.log").write_text(SPRING_IMAGE, encoding="utf-8")
             trace = PROXY_IMAGE + BACK_IMAGE
             self.assertEqual("--window" in command, "--window" in extra)
@@ -1070,8 +1321,42 @@ class BootEvidence(unittest.TestCase):
             code = phase5a.main([*self.args, *extra])
         return code, json.loads((self.evidence / "phase5a.json").read_text(encoding="utf-8"))
 
+    def test_cpu_headroom_requires_explicit_host_option(self):
+        with patch.dict(phase5a.os.environ, IUWP_BOOT_IPC_RESERVE="1"):
+            _, report = self.run_collector("--boot-cpu-headroom")
+        self.assertTrue(report["bootCpuHeadroomRequested"])
+        self.assertTrue(report["bootIpcReserveRequested"])
+        self.assertEqual(report["evidenceMode"], "trace")
+        self.assertFalse(report["systemEnv"])
+        self.assertEqual(report["bootClockDivisor"], 1)
+
+    def test_gpu_modes_reject_invalid_or_repeated_options_before_preparation(self):
+        for extra in (("--gpu-mode", "cpu"), ("--gpu-mode", "apps", "--gpu-mode", "services")):
+            with self.assertRaises(SystemExit), patch.object(subprocess, "run") as run:
+                phase5a.main([*self.args, *extra])
+            run.assert_not_called()
+            self.assertFalse(self.evidence.exists())
+
+    def test_gpu_mode_independent_from_idroid_cache_policy(self):
+        with patch.object(phase5a.poster_cache, "refresh") as cache:
+            code, report = self.run_collector("--gpu-mode", "services")
+        self.assertEqual(code, 0)
+        cache.assert_not_called()
+        self.assertIsNone(report["posterCache"])
+        self.assertEqual(report["gpuMode"], "services")
+        self.assertEqual(report["command"][report["command"].index("--gpu-mode") + 1], "services")
+
+    def test_boot_metrics_is_host_only_and_keeps_full_policy(self):
+        with patch.dict(phase5a.os.environ, IUWP_PROFILE_GUEST="1", IUWP_BOOT_ROUTE_ID="abc",
+                        IUWP_BOOT_ROUTE_FILE="test", IUWP_BOOT_CPU_HEADROOM="1"):
+            _, report = self.run_collector("--boot-metrics")
+        self.assertEqual(report["evidenceMode"], "metrics")
+        self.assertFalse(report["disableMissingJobs"])
+        self.assertFalse(report["systemEnv"])
+        self.assertEqual(report["bootClockDivisor"], 1)
+
     def test_standalone_capture_ignores_inherited_session_trace_options(self):
-        with patch.dict(phase5a.os.environ, IUWP_BOOT_IPC_TRACE="1", IUWP_SUPERVISED="1"):
+        with patch.dict(phase5a.os.environ, IUWP_BOOT_IPC_TRACE="1", IUWP_SUPERVISED="1", IUWP_BOOT_METRICS="1"):
             code, report = self.run_collector()
             self.assertEqual(code, 0)
             self.assertTrue(report["targetImagesVerified"])
@@ -1098,6 +1383,44 @@ class BootEvidence(unittest.TestCase):
                 phase5a.main([*self.args, flag, "  "])
             self.assertEqual(error.exception.code, 2)
             self.assertFalse(self.evidence.exists())
+
+    def test_unlimited_window_omits_execution_limits_and_preserves_process_limit(self):
+        code, report = self.run_collector("--window", "--display", "393x852@3", "--unlimited",
+                                          "--boot-process-limit", "192", "--boot-clock-divisor", "6")
+        self.assertEqual(code, 0)
+        self.assertTrue(report["window"] and report["unlimited"])
+        self.assertIsNone(report["timeoutMs"])
+        self.assertIsNone(report["instructionLimit"])
+        self.assertFalse(report["timedOut"])
+        self.assertEqual(report["bootProcessLimit"], 192)
+        command = report["command"]
+        self.assertEqual(command[command.index("--boot-process-limit") + 1], "192")
+
+    def test_unlimited_requires_window_and_rejects_explicit_budgets(self):
+        window = ("--window", "--display", "2x2")
+        with patch.object(subprocess, "run") as run:
+            for options in (("--unlimited",), ("--display", "2x2", "--unlimited"),
+                            ("--display", "2x2", "--boot-touch-test", "--unlimited"),
+                            (*window, "--timeout-ms", "120000", "--unlimited"),
+                            (*window, "--unlimited", "--instruction-limit=2000000000"),
+                            (*window, "--unlimited", "--timeout-ms=0"),
+                            (*window, "--unlimited", "--boot-process-limit", "225"),
+                            (*window, "--timeout-ms", "0"), (*window, "--instruction-limit", "-1")):
+                with self.subTest(options=options), self.assertRaises(SystemExit) as error:
+                    phase5a.main([*self.args, *options])
+                self.assertEqual(error.exception.code, 2)
+                self.assertFalse(self.evidence.exists())
+            run.assert_not_called()
+
+    def test_window_keeps_default_execution_limits(self):
+        code, report = self.run_collector("--window", "--display", "2x2")
+        self.assertEqual(code, 0)
+        self.assertFalse(report["unlimited"])
+        self.assertEqual(report["timeoutMs"], 120000)
+        self.assertEqual(report["instructionLimit"], 2_000_000_000)
+        command = report["command"]
+        self.assertEqual(command[command.index("--timeout-ms") + 1], "120000")
+        self.assertEqual(command[command.index("--instruction-limit") + 1], "2000000000")
 
     def test_boot_clock_divisor_is_opt_in_and_keeps_host_timeout(self):
         flag = "--boot-clock-divisor"
@@ -1160,6 +1483,16 @@ class BootEvidence(unittest.TestCase):
         del report["bootTouchTest"]
         self.assertFalse(phase5a.classify_runtime_exit(report)["clean"])
 
+    def test_bgra8_preserves_first_boot(self):
+        code, report = self.run_collector("--prepare-bgra8")
+        self.assertEqual(code, 0)
+        self.assertTrue(report["preparedBGRA8"])
+        self.assertFalse(report["preparedHomePrefs"])
+        data = self.evidence / "var"
+        pref = data / "Managed Preferences/mobile/.GlobalPreferences.plist"
+        self.assertEqual(plistlib.loads(pref.read_bytes()), {"CAEnableDeepFramebuffer": False})
+        self.assertEqual(list(data.rglob("*.plist")), [pref])
+
     def test_prepare_home_prefs_is_opt_in_and_writes_binary_plists(self):
         sys_ver = self.root / "System/Library/CoreServices/SystemVersion.plist"
         sys_ver.parent.mkdir(parents=True, exist_ok=True)
@@ -1174,6 +1507,7 @@ class BootEvidence(unittest.TestCase):
         code, default_report = self.run_collector()
         self.assertEqual(code, 0)
         self.assertFalse(default_report["preparedHomePrefs"])
+        self.assertFalse(default_report["preparedBGRA8"])
         expected_paths = (
             "mobile/Library/Preferences/com.apple.purplebuddy.plist",
             "Managed Preferences/mobile/com.apple.springboard.plist",
@@ -1526,6 +1860,358 @@ class BootEvidence(unittest.TestCase):
             panel.write_bytes(pixels)
             self.assertFalse(inspect()["verified"])
 
+    def test_idle_exit_diagnostics(self):
+        _, report = self.run_collector("--idle-exit")
+        self.assertEqual(report["serviceProfile"], "full")
+        self.assertTrue(report["idleExitRequested"])
+        self.assertFalse(report["idleExitEnabled"])
+        with (self.evidence / "startup.stderr.log").open("a", encoding="utf-8") as log:
+            log.write("\nidle-exit-policy enabled=1\nidle-exit-request pid=44 live=101 clean_ms=240001\n"
+                      "idle-exit-reaped pid=44 status=9\n"
+                      "service-policy enabled=1\nservice-policy activations=24C69\n"
+                      "service-registration ready\n"
+                      "service-registration applied definitions=523 removed=163 deletions=638 device-tree=1 seymour=1\n"
+                      "service-policy unresolved=com.apple.client\n"
+                      "service-policy unresolved=com.apple.client\n"
+                      "service-policy demand=com.apple.liveactivitiesd\n"
+                      "service-policy label=com.apple.pfd removed=1 deferred=0\n"
+                      "service-policy label=com.apple.other removed=0 deferred=8\n"
+                      "com.apple.xpc.launchd|boot (user/501/com.apple.spaceattributiond) <Error>: "
+                      "Could not import service from caller: path = /jobs/storage.plist, "
+                      "caller = launchd[1], error = 138: Service cannot be loaded on this hardware\n"
+                      "Ignoring disabled state because DisableAllowed=false: com.apple.DumpPanic\n")
+        checked = phase5a.inspect_boot(self.evidence, [UUID])
+        self.assertTrue(checked["servicePolicyEnabled"])
+        self.assertEqual(checked["servicePolicyActivations"], "24C69")
+        self.assertEqual(checked["serviceRegistration"], {
+            "status": "applied", "definitions": 523, "removed": 163, "deletions": 638, "deviceTree": 1, "seymour": 1})
+        self.assertEqual(checked["servicePolicyUnresolved"], {"com.apple.client": 2})
+        self.assertEqual(checked["servicePolicyDemand"], {"com.apple.liveactivitiesd": 1})
+        self.assertEqual(checked["servicePolicyRemoved"], {"com.apple.pfd": 1})
+        self.assertEqual(checked["servicePolicyDeferred"], {"com.apple.other": 1})
+        self.assertEqual(list(checked["hardwareRejectedServices"]), ["com.apple.spaceattributiond"])
+        self.assertTrue(checked["idleExitEnabled"])
+        self.assertEqual(checked["idleExitRequests"], 1)
+        self.assertEqual(checked["idleExitReaps"][0]["pid"], 44)
+        self.assertEqual(checked["ignoredServiceOverrides"], ["com.apple.DumpPanic"])
+
+    def test_idroid_defaults_to_home_without_diagnostic_overrides(self):
+        config = self.root / "System/Library/xpc/launchd.plist"
+        config.parent.mkdir(parents=True)
+        config.write_bytes(plistlib.dumps({"LaunchDaemons": {
+            "pfd": {"Label": "com.apple.pfd", "Program": "/usr/libexec/pfd"},
+        }}))
+        version = self.root / "System/Library/CoreServices/SystemVersion.plist"
+        version.parent.mkdir(parents=True, exist_ok=True)
+        version.write_bytes(plistlib.dumps({"ProductBuildVersion": "24C69"}))
+        code, report = self.run_collector(default_profile=True)
+        self.assertEqual(code, 0)
+        self.assertEqual(report["gpuMode"], "full")
+        self.assertNotIn("--gpu-mode", report["command"])
+        self.assertEqual(report["posterCache"], {"policy": "empty", "moved": [], "warnings": []})
+        self.assertEqual(report["bootMode"], "skip-setup")
+        self.assertTrue(report["preparedSkipSetup"] and report["preparedIdroidHome"])
+        self.assertTrue(report["preparedBGRA8"])
+        self.assertFalse(report["preparedHomePrefs"])
+        data = self.evidence / "var"
+        prefs = data / "mobile/Library/Preferences"
+        buddy = plistlib.loads((prefs / "com.apple.purplebuddy.plist").read_bytes())
+        for key in ("SetupDone", "SetupFinishedAllSteps", "ForceNoBuddy",
+                    "HSA2UpgradeMiniBuddy3Ran", "PaymentMiniBuddy4Ran"):
+            self.assertIs(buddy[key], True)
+        self.assertEqual((buddy["Language"], buddy["Locale"]), ("en-US", "en_US"))
+        self.assertEqual(buddy["setupMigratorVersion"], 13)
+        migration = plistlib.loads((prefs / "com.apple.migration.plist").read_bytes())
+        self.assertEqual(migration["LastSystemVersion"], "24C69")
+        springboard = data / "Managed Preferences/mobile/com.apple.springboard.plist"
+        self.assertEqual(plistlib.loads(springboard.read_bytes()),
+                         {"SBDontLockEver": True, "SBDisableHomeButtonDoublePress": True})
+        icons = data / "preferences/FeatureFlags/Domain/IconServices.plist"
+        self.assertEqual(plistlib.loads(icons.read_bytes()), {"EnhancedGlass": {"Enabled": False}})
+        direct = self.folder / "daily"
+        idroid_services.prepare_session(self.root, direct, self.folder / "daily.tsv")
+        self.assertTrue(report["preparedPersona"])
+        self.assertEqual(report["serviceRegistration"], {"status": "unobserved"})
+        self.assertEqual(report["idroidVolumeMode"], "skip-setup")
+        self.assertEqual(report["idroidSetupFlags"], {
+            "SetupDone": True, "SetupFinishedAllSteps": True, "ForceNoBuddy": True})
+        self.assertEqual(plistlib.loads((data / "keybags/persona.kb").read_bytes()), {
+            "UsePersonaManifestVersion": 1, "UsePersonaGenerationID": 1, "UserPersonaDictionary": {},
+        })
+        for path in ("containers/Bundle/Application", "containers/Shared/SystemGroup",
+                     "db/timezone", "run/lockdown", "logs/CrashReporter", "installd/Library/Caches"):
+            self.assertTrue((data / path).is_dir() and (direct / path).is_dir())
+        def manifest(volume):
+            return {p.relative_to(volume): p.read_bytes() for p in volume.rglob("*") if p.is_file()}
+        self.assertEqual(manifest(data), manifest(direct))
+
+    def test_idroid_explicit_manual_and_reuse_preserve_setup_and_signed_registry(self):
+        config = self.root / "System/Library/xpc/launchd.plist"
+        config.parent.mkdir(parents=True)
+        raw = plistlib.dumps({"LaunchDaemons": {
+            name: {"Label": "com.apple." + name, "Program": "/usr/libexec/" + name}
+            for name in ("pfd", "wifip2pd", "lsd", "notifyd", "SpringBoard", "purplebuddy.budd", "other")
+        }}, fmt=plistlib.FMT_BINARY)
+        config.write_bytes(raw)
+        code, report = self.run_collector("--boot-mode", "manual", default_profile=True)
+        self.assertEqual(code, 0)
+        self.assertEqual(report["serviceProfile"], "idroid")
+        self.assertFalse(report["preparedSkipSetup"] or report["preparedHomePrefs"])
+        self.assertFalse(report["preparedIdroidHome"])
+        self.assertEqual(report["idroidVolumeMode"], "manual")
+        self.assertEqual(set(report["disabledJobs"]), {"com.apple.pfd", "com.apple.wifip2pd"})
+        data = self.evidence / "var"
+        self.assertTrue(report["preparedBGRA8"])
+        display = data / "Managed Preferences/mobile/.GlobalPreferences.plist"
+        self.assertEqual(plistlib.loads(display.read_bytes()), {
+            "CAEnableDeepFramebuffer": False, "com.apple.arkit.planeEstimation.mlOnANEDevices": False})
+        overrides = data / "db/com.apple.xpc.launchd/disabled.plist"
+        original = overrides.read_bytes()
+        self.assertEqual(plistlib.loads(original), dict.fromkeys(idroid_services.DISABLED, True))
+        self.assertTrue(overrides.with_name("disabled.migrated").is_file())
+        self.assertEqual(report["servicePlan"]["retainedEntries"], 5)
+        self.assertNotIn("pfd", plistlib.loads((self.evidence / "idroid-jobs.plist").read_bytes()))
+        self.assertIn("1\tcom.apple.pfd\t/usr/libexec/pfd\n", (self.evidence / "idroid-services.tsv").read_text())
+        self.assertEqual(phase5a.configure_services(self.root, data, "idroid", True), report["disabledJobs"])
+        with self.assertRaises(ValueError):
+            phase5a.configure_services(self.root, data, "full", True)
+        self.assertEqual(overrides.read_bytes(), original)
+        # A historical iDroid volume may predate the display preference.
+        # The measurement-only reuse path must not migrate it.
+        old = plistlib.dumps({"custom": "keep"})
+        display.write_bytes(old)
+        pc = phase5a.poster_cache
+        cache = data / pc.EXTENSIONS / pc.MERCURY / "configurations/id/versions/0/scratch/SnapshotCache.cachedb"
+        image = cache / pc.BUNDLES / "test" / pc.COMPOSITE
+        image.parent.mkdir(parents=True)
+        image.write_bytes(b"AAPL")
+        self.evidence = self.folder / "idroid-reuse"
+        self.args[-1] = str(self.evidence)
+        code, reused = self.run_collector("--boot-mode", "reuse-data", "--data-dir", str(data),
+                                          "--gpu-mode", "apps", default_profile=True)
+        self.assertEqual(code, 0)
+        self.assertEqual(reused["command"][reused["command"].index("--gpu-mode") + 1], "apps")
+        self.assertEqual(reused["posterCache"]["policy"], "before-png")
+        self.assertEqual(len(reused["posterCache"]["moved"]), 1)
+        self.assertTrue(cache.with_name("SnapshotCache.before-png").is_dir())
+        self.assertFalse(cache.exists())
+        self.assertFalse(reused["preparedBGRA8"])
+        self.assertFalse(reused["preparedIdroidHome"])
+        self.assertEqual(reused["idroidVolumeMode"], "manual")
+        self.assertEqual(reused["idroidSetupFlags"], {})
+        self.assertFalse((data / "mobile/Library/Preferences/com.apple.purplebuddy.plist").exists())
+        self.assertFalse((data / "Managed Preferences/mobile/com.apple.springboard.plist").exists())
+        self.assertEqual(display.read_bytes(), old)
+        idroid_services.prepare_session(self.root, data, self.folder / "manual-daily.tsv")
+        self.assertFalse((data / "mobile/Library/Preferences/com.apple.purplebuddy.plist").exists())
+        self.assertFalse((data / "Managed Preferences/mobile/com.apple.springboard.plist").exists())
+        (data / idroid_services.BOOT_MODE).write_text("unknown", encoding="ascii")
+        with self.assertRaisesRegex(ValueError, "boot mode marker"):
+            idroid_services.prepare_session(self.root, data, self.folder / "invalid.tsv")
+        overrides.write_bytes(plistlib.dumps({}))
+        with self.assertRaises(ValueError):
+            phase5a.configure_services(self.root, data, "idroid", True)
+        self.assertEqual(config.read_bytes(), raw)
+
+    def test_idroid_removable_apps_only_on_new_skip_volume(self):
+        version = self.root / "System/Library/CoreServices/SystemVersion.plist"
+        version.parent.mkdir(parents=True, exist_ok=True)
+        version.write_bytes(plistlib.dumps({"ProductBuildVersion": "24C69"}))
+        app = self.root / "private/var/staged_system_apps/MobileNotes.app"
+        (app / "_CodeSignature").mkdir(parents=True)
+        (app / "_CodeSignature/CodeResources").write_bytes(b"resources")
+        (app / "Assets.car").write_bytes(b"icons")
+        identifier = "com.apple.mobilenotes"
+        (app / "Info.plist").write_bytes(plistlib.dumps(dict(CFBundleIdentifier=identifier,
+                                                             CFBundleExecutable="MobileNotes")))
+        (app / "MobileNotes").write_bytes(b"fixture")
+        (app.parent / "EmojiPoster.app").mkdir()
+        data = self.folder / "new"
+        bundles = data / "containers/Bundle/Application"
+        idroid_services.seed_data_volume(data)
+        (data / "iUWP").mkdir()
+        with self.assertRaises(ValueError):
+            idroid_services.stage_system_apps(self.root, data)
+        self.assertEqual(list(bundles.iterdir()), [])
+        with patch.dict(idroid_services.STAGED_APPS, MobileNotes=(identifier, sha256(b"fixture").hexdigest())):
+            self.assertEqual(phase5a.prepare_idroid_data(self.root, data, "skip-setup")[2], [identifier])
+            container, = bundles.iterdir()
+            meta = plistlib.loads((container / ".com.apple.mobile_container_manager.metadata.plist").read_bytes())
+            self.assertEqual(meta["MCMMetadataIdentifier"], identifier)
+            self.assertEqual(meta["MCMMetadataUUID"], container.name)
+            self.assertEqual(meta["MCMMetadataContentClass"], 1)
+            installed = container / app.name / "MobileNotes"
+            self.assertEqual(installed.read_bytes(), b"fixture")
+            installed.unlink()
+            self.assertEqual(phase5a.prepare_idroid_data(self.root, data, "skip-setup", reuse=True)[2], [])
+            self.assertFalse(installed.exists())
+            self.assertEqual((app / "MobileNotes").read_bytes(), b"fixture")
+            manual = self.folder / "manual"
+            (manual / "iUWP").mkdir(parents=True)
+            self.assertEqual(phase5a.prepare_idroid_data(self.root, manual, "manual")[2], [])
+
+    def test_idroid_direct_preparation_isolated_and_repeatable(self):
+        version = self.root / "System/Library/CoreServices/SystemVersion.plist"
+        version.parent.mkdir(parents=True, exist_ok=True)
+        version.write_bytes(plistlib.dumps({"ProductBuildVersion": "24C69"}))
+        config = self.root / "System/Library/xpc/launchd.plist"
+        config.parent.mkdir(parents=True)
+        config.write_bytes(plistlib.dumps(dict(LaunchDaemons={
+            "pfd": dict(Label="com.apple.pfd", Program="/usr/libexec/pfd"),
+            "time": dict(Label="com.apple.mobiletimerd", Program="/usr/libexec/mobiletimerd",
+                         RunAtLoad=True, KeepAlive=True, LaunchEvents={"timer": {}})})))
+        prepare = idroid_services.prepare_session
+        data = self.folder / "data"
+        policy = self.folder / "policy.tsv"
+        with self.assertRaises(ValueError):
+            prepare(self.root, self.root / "unsafe", policy)
+        with self.assertRaises(ValueError):
+            prepare(self.root, data, self.root / "unsafe.tsv")
+        data.mkdir()
+        other = data / "original"
+        other.write_bytes(b"present")
+        with self.assertRaises(ValueError):
+            prepare(self.root, data, policy)
+        self.assertEqual(list(data.iterdir()), [other])
+        data = self.folder / "separate"
+        prepare(self.root, data, policy)
+        self.assertIn("12\tcom.apple.mobiletimerd\t", policy.read_text())
+        display = data / "Managed Preferences/mobile/.GlobalPreferences.plist"
+        self.assertEqual(plistlib.loads(display.read_bytes()), {
+            "CAEnableDeepFramebuffer": False, "com.apple.arkit.planeEstimation.mlOnANEDevices": False})
+        animation = display.with_name("com.apple.coreanimation.plist")
+        self.assertEqual(plistlib.loads(animation.read_bytes()), {"CAEnableMedina": False})
+        animation.write_bytes(plistlib.dumps({"CAEnableMedina": True, "custom": 7}))
+        persona = data / "keybags/persona.kb"
+        existing = plistlib.dumps({"UsePersonaGenerationID": 9, "UserPersonaDictionary": {"existing": True}})
+        persona.write_bytes(existing)
+        display.write_bytes(plistlib.dumps({"custom": "value"}))
+        buddy = data / "mobile/Library/Preferences/com.apple.purplebuddy.plist"
+        buddy.write_bytes(plistlib.dumps({"SetupDone": False, "Language": "zh-Hans", "Locale": "zh_CN"}))
+        springboard = data / "Managed Preferences/mobile/com.apple.springboard.plist"
+        springboard.write_bytes(plistlib.dumps({"custom": "keep", "SBDisallowGlassTime": True,
+                                               "SBAlwaysRenderSystemApertureFillOnGPU": True}))
+        migration = buddy.with_name("com.apple.migration.plist")
+        previous = plistlib.dumps({"LastSystemVersion": "prior"})
+        migration.write_bytes(previous)
+        db = data / "db/com.apple.xpc.launchd/disabled.plist"
+        before = plistlib.loads(db.read_bytes())
+        db.write_bytes(plistlib.dumps({**before, "com.apple.pfd": False, "com.apple.cloudd": True, "custom": True}))
+        with self.assertRaisesRegex(ValueError, "incomplete"):
+            phase5a.configure_services(self.root, data, "idroid", True)
+        second = self.folder / "next.tsv"
+        prepare(self.root, data, second)
+        updated = plistlib.loads(buddy.read_bytes())
+        self.assertTrue(updated["SetupDone"] and updated["ForceNoBuddy"])
+        self.assertEqual((updated["Language"], updated["Locale"]), ("zh-Hans", "zh_CN"))
+        managed = plistlib.loads(springboard.read_bytes())
+        self.assertIs(managed["SBDontLockEver"], True)
+        self.assertEqual(managed["custom"], "keep")
+        self.assertNotIn("SBDisallowGlassTime", managed)
+        self.assertNotIn("SBAlwaysRenderSystemApertureFillOnGPU", managed)
+        self.assertEqual(persona.read_bytes(), existing)
+        self.assertEqual(plistlib.loads(animation.read_bytes()), {"CAEnableMedina": False, "custom": 7})
+        self.assertEqual(migration.read_bytes(), previous)
+        self.assertEqual(plistlib.loads(display.read_bytes()), {
+            "custom": "value", "CAEnableDeepFramebuffer": False,
+            "com.apple.arkit.planeEstimation.mlOnANEDevices": False})
+        self.assertTrue(display.read_bytes().startswith(b"<?xml"))
+        self.assertEqual(policy.read_bytes(), second.read_bytes())
+        self.assertEqual(plistlib.loads(db.read_bytes()), {**before, "custom": True})
+        db.unlink()
+        db.with_name("disabled.migrated").unlink()
+        (data / idroid_services.BOOT_MODE).unlink()
+        self.assertIsNone(idroid_services.volume_mode(data))
+        prepare(self.root, data, self.folder / "legacy.tsv")
+        self.assertEqual(plistlib.loads(db.read_bytes()), before)
+        self.assertTrue(db.read_bytes().startswith(b"<?xml"))
+        self.assertTrue(db.with_name("disabled.migrated").is_file())
+        self.assertTrue(phase5a.idroid_setup_flags(data)["ForceNoBuddy"])
+        (data / "iUWP/ios-service-profile").write_bytes(b"other")
+        with self.assertRaises(ValueError):
+            prepare(self.root, data, self.folder / "reject.tsv")
+
+    def test_idroid_display_preserves_existing_choice_and_rejects_invalid_data(self):
+        data = self.folder / "old-volume"
+        display = data / "Managed Preferences/mobile/.GlobalPreferences.plist"
+        display.parent.mkdir(parents=True)
+        original = plistlib.dumps({"CAEnableDeepFramebuffer": True, "custom": 1,
+                                  "com.apple.arkit.planeEstimation.mlOnANEDevices": True}, fmt=plistlib.FMT_BINARY)
+        display.write_bytes(original)
+        icons = data / "preferences/FeatureFlags/Domain/IconServices.plist"
+        icons.parent.mkdir(parents=True)
+        custom = plistlib.dumps({"EnhancedGlass": {"Enabled": True}, "unrelated": 1})
+        icons.write_bytes(custom)
+        self.assertTrue(idroid_services.seed_display_preferences(data))
+        self.assertFalse(idroid_services.seed_display_preferences(data))
+        self.assertEqual(display.read_bytes(), original)
+        self.assertEqual(icons.read_bytes(), custom)
+        original = plistlib.dumps(["bad"])
+        display.write_bytes(original)
+        with self.assertRaises(ValueError):
+            idroid_services.seed_display_preferences(data)
+        self.assertEqual(display.read_bytes(), original)
+
+    def test_idroid_home_requires_build_unless_already_migrated(self):
+        data = self.folder / "data"
+        data.mkdir()
+        with self.assertRaisesRegex(ValueError, "ProductBuildVersion"):
+            phase5a.seed_idroid_home(self.root, data)
+        self.assertEqual(list(data.iterdir()), [])
+        migration = data / "mobile/Library/Preferences/com.apple.migration.plist"
+        migration.parent.mkdir(parents=True)
+        migration.write_bytes(plistlib.dumps({"LastSystemVersion": "previous"}))
+        phase5a.seed_idroid_home(self.root, data)
+        self.assertEqual(plistlib.loads(migration.read_bytes()), {"LastSystemVersion": "previous"})
+
+    def test_idroid_iphone_launch_rules(self):
+        self.assertEqual(len(idroid_services.DISABLED), 163)
+        self.assertEqual(len(idroid_services.RULES["core"]), 40)
+        self.assertFalse(idroid_services.DISABLED & idroid_services.PRESERVE)
+        common = dict(RunAtLoad=True, KeepAlive={"SuccessfulExit": False}, LaunchEvents={"x": {}},
+                      MachServices={"com.apple.aps.seymour": True, "other": True}, _LimitLoadToDeviceTree="a")
+        jobs = {label: dict(common, Label="com.apple." + label) for label in
+                ("pfd", "analyticsd", "lsd", "chronod", "remindd", "mobiletimerd", "fitcore",
+                 "spaceattributiond", "cloudd", "weatherd", "osanalytics.osanalyticshelper")}
+        jobs["cryptex"] = dict(Label="demo", ProgramArguments=["/System/Cryptexes/App/foo"])
+        jobs["invalid"] = "untouched"
+        jobs["analyticsd"]["DisableAllowed"] = False
+        config = self.root / "System/Library/xpc/launchd.plist"
+        config.parent.mkdir(parents=True)
+        manifest = {f"/System/Library/LaunchDaemons/com.apple.{name}.plist": job for name, job in jobs.items()}
+        manifest["/System/Library/LaunchDaemons/com.apple.pfd-alt.plist"] = jobs["pfd"]
+        config.write_bytes(plistlib.dumps({"LaunchDaemons": manifest}))
+        summary = idroid_services.compile_plan(self.root, self.folder)
+        self.assertTrue(summary["registrationPlan"]["encoded"])
+        self.assertEqual(summary["registrationPlan"]["deviceTree"], 1)
+        self.assertEqual(summary["registrationPlan"]["seymour"], 1)
+        tsv = (self.folder / "idroid-services.tsv").read_text()
+        self.assertTrue(tsv.startswith("iNT-iPhone-2\n"))
+        rules = tsv.split("@registration\t")[1].splitlines()
+        self.assertEqual(int(rules[0]), len(rules) - 1)
+        self.assertEqual(sum("\tcom.apple.pfd\t" in row for row in rules), 2)
+        self.assertIn("30\tcom.apple.spaceattributiond\t/System/Library/LaunchDaemons/com.apple.spaceattributiond.plist", rules)
+        self.assertIn("46\tcom.apple.fitcore\t/System/Library/LaunchDaemons/com.apple.fitcore.plist", rules)
+        self.assertFalse(any("\tcom.apple.lsd\t" in row for row in rules))
+        plan = idroid_services.prune_jobs(jobs, False)
+        self.assertNotIn("pfd", plan)
+        self.assertNotIn("analyticsd", plan)
+        self.assertNotIn("cryptex", plan)
+        self.assertIn("cryptex", idroid_services.prune_jobs(jobs, True))
+        self.assertEqual(plan["invalid"], "untouched")
+        for keep in ("lsd", "chronod"):
+            self.assertEqual(plan[keep], jobs[keep])
+        for label in ("remindd", "mobiletimerd", "cloudd", "weatherd", "osanalytics.osanalyticshelper"):
+            self.assertEqual("RunAtLoad" in plan[label], label in ("remindd", "mobiletimerd"))
+            self.assertNotIn("KeepAlive", plan[label])
+            self.assertEqual("LaunchEvents" in plan[label], label in ("weatherd", "osanalytics.osanalyticshelper"))
+            self.assertEqual(plan[label]["MachServices"], common["MachServices"])
+        self.assertNotIn("_LimitLoadToDeviceTree", plan["spaceattributiond"])
+        self.assertEqual(plan["fitcore"]["MachServices"], {"other": True})
+        self.assertIn("com.apple.aps.seymour", jobs["fitcore"]["MachServices"])
+        previous = {"com.apple.cloudd": True, "com.apple.fitcore": True, "com.apple.pfd": False, "other": True}
+        self.assertEqual(idroid_services.disabled_database(previous), dict.fromkeys(idroid_services.DISABLED | {"other"}, True))
+
     def test_configd_override_tracks_extracted_program(self):
         label, program = "com.apple.configd", "/usr/libexec/configd"
         self.assertEqual(phase5a.SERVICES[label], program)
@@ -1553,6 +2239,30 @@ class BootEvidence(unittest.TestCase):
                 self.assertEqual(plistlib.loads(overrides.read_bytes()), {} if present else {label: True})
                 self.assertFalse(report["services"][label]["imageVerified"])
                 self.assertEqual(config.read_bytes(), original)
+
+    def test_service_volume_rejects_changed_account_seed(self):
+        store = self.root / "private/var/db/DarwinDirectory/local/recordStore.data"
+        store.parent.mkdir(parents=True)
+        store.write_bytes(bytes(43016))
+        version = self.root / "System/Library/CoreServices/SystemVersion.plist"
+        version.parent.mkdir(parents=True)
+        version.write_bytes(plistlib.dumps({"ProductBuildVersion": "other"}))
+        self.assertFalse(phase5a.seed_service_data(self.root, self.evidence))
+        version.write_bytes(plistlib.dumps({"ProductBuildVersion": "24C69"}))
+        with self.assertRaisesRegex(ValueError, "DarwinDirectory seed"):
+            phase5a.seed_service_data(self.root, self.evidence)
+        self.assertFalse((self.evidence / "db").exists())
+
+    def test_timezone_parents_in_fresh_volume(self):
+        version = self.root / "usr/share/zoneinfo.default/+VERSION"
+        version.parent.mkdir(parents=True)
+        version.write_text("2026b")
+        code, report = self.run_collector("--prepare-log-dirs", "--prepare-user-dirs")
+        self.assertEqual(code, 0)
+        for directory in ("db/timezone/tz", "mobile/tmp"):
+            self.assertIn(directory, report["preparedUserDirs"])
+            self.assertTrue((self.evidence / "var" / directory).is_dir())
+        self.assertFalse((self.root / "var").exists())
 
     def test_diagnostic_subset_only_changes_new_volume(self):
         config = self.root / "System/Library/xpc/launchd.plist"
@@ -1627,6 +2337,20 @@ class BootEvidence(unittest.TestCase):
         self.assertTrue(report["timedOut"])
         self.assertIsNone(report["runtimeExitCode"])
         self.assertTrue(report["targetImagesVerified"])
+
+    def test_fresh_data_volume_is_independent(self):
+        data = self.folder / "guest"
+        with patch.object(subprocess, "run") as run:
+            for invalid in (self.folder, self.root / "guest", self.evidence, self.evidence / "var"):
+                with self.assertRaises(SystemExit):
+                    phase5a.main([*self.args, "--fresh-data-dir", str(invalid)])
+            run.assert_not_called()
+        self.assertFalse(self.evidence.exists())
+        code, report = self.run_collector("--fresh-data-dir", str(data))
+        self.assertEqual(code, 0)
+        self.assertEqual(report["systemData"], str(data))
+        self.assertTrue(data.is_dir())
+        self.assertFalse((self.evidence / "var").exists())
 
     def test_requires_new_directory_outside_firmware(self):
         self.evidence.mkdir()
@@ -1803,6 +2527,31 @@ class BootEvidence(unittest.TestCase):
                                           rx_resumed + rx_72_w6)
         self.assertNotIn("quartzCore9c42", bad_ev or {})
 
+    def check_action_ticks(self, mode, action):
+        path = self.folder / "startup.stderr.log"
+        original = path.read_text(encoding="utf-8")
+        stamp = "window-scanout pid=45 version=57 token=1 surface=42"
+        timed = original.replace("system-paint ", f"{stamp} sequence=1 tick=1500\nsystem-paint ").replace(
+            "window-hid swipe-up sequence=2\n",
+            f"{stamp} sequence=2 tick=1900\nwindow-hid swipe-up sequence=2 tick=2000\n"
+            f"{stamp} sequence=3 tick=2300\n")
+
+        def measure(log):
+            path.write_text(log, encoding="utf-8")
+            timing = {}
+            phase5a.inspect_boot(self.folder, [UUID], "2x2", window=True, timing=timing,
+                                 mode=mode, start_tick=1000, end_tick=3000)
+            return timing
+
+        self.assertEqual(measure(timed), dict(windowClockSource="GetTickCount64", firstWindowPaintMs=500,
+                                              firstInputMs=1000, firstGuestResponseMs=1300,
+                                              action=action, operable=True))
+        for bad in (original, timed.replace("tick=2000", "tick=1800"), timed.replace("tick=2300", "tick=1999"),
+                    timed.replace("tick=2300", "tick=3100"), timed + f"{stamp} sequence=3 tick=2400\n",
+                    timed.replace(f"{stamp} sequence=3", f"{stamp.replace('version=57', 'version=58')} sequence=3")):
+            self.assertNotIn("firstGuestResponseMs", measure(bad))
+        path.write_text(original, encoding="utf-8")
+
     def test_setup_resume_with_inline_foreground_identity(self):
         for pid, version, result, requested, succeeded in (
             (38, 61, "0", True, True), (38, 61, "errno 3", True, False),
@@ -1900,6 +2649,7 @@ class BootEvidence(unittest.TestCase):
         self.assertEqual(fbr_s["screenState"], "setup-onboarding")
         self.assertTrue(fbr_s["setupLifecycle"]["detached9d0b"])
         self.assertTrue(fbr_s["setupLifecycle"]["postSwipeReactivated"])
+        self.check_action_ticks("manual", "setup-swipe")
         self.assertTrue(fbr_s["setupLifecycle"]["suspendSucceeded"])
         self.assertTrue(fbr_s["setupLifecycle"]["resumeSucceeded"])
         setup_bb = rep_setup["applications"]["com.apple.purplebuddy"]["attempts"][0]["backboardd"]
@@ -1988,6 +2738,8 @@ class BootEvidence(unittest.TestCase):
             self.assertTrue(srt["reactivated"])
             self.assertEqual(srt["reactivationKind"], "warm")
             self.assertTrue(srt["roundTripVerified"])
+            self.check_action_ticks("skip-setup", "settings-to-home")
+            self.check_action_ticks("reuse-data", "settings-to-home")
             self.assertFalse(srt["terminatedUnexpectedly"])
             self.assertEqual(srt["verifiedAttemptCount"], 1)
 
@@ -2156,6 +2908,7 @@ class BootEvidence(unittest.TestCase):
             ({"runtimeExitCode": None, "timedOut": True}, "collector-timeout", False),
             ({"runtimeExitCode": 125, "runtimeDiagnostic": {"text": "iuwp: no system display frame submitted"}}, "no-frame", False),
             ({"runtimeExitCode": 125, "runtimeDiagnostic": {"text": "iuwp: guest exceeded execution budget"}}, "instruction-budget", False),
+            ({"runtimeExitCode": 125, "runtimeDiagnostic": {"text": "iuwp: guest reached execution deadline"}}, "budget-timeout", False),
             ({"runtimeExitCode": 125, "runtimeDiagnostic": {"text": "iuwp: guest abort (namespace 7, code 1)"}}, "guest-abort", False),
             ({"runtimeExitCode": 125, "runtimeDiagnostic": {"text": "iuwp: unexpected error"}}, "runtime-error-125", False),
         ]
@@ -2168,6 +2921,255 @@ class BootEvidence(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertEqual(report["exitClassification"]["category"], "instruction-budget")
         self.assertFalse(report["exitClassification"]["clean"])
+
+    def test_boot_modes_isolation_locking_and_timing(self):
+        # 1. manual mode keeps Setup preferences absent and records monotonic timing.
+        manual_ev = self.folder / "ev-manual"
+        self.args[-1] = str(manual_ev)
+        self.evidence = manual_ev
+        code, report = self.run_collector("--boot-mode", "manual")
+        self.assertEqual(code, 0)
+        self.assertEqual(report["bootMode"], "manual")
+        self.assertFalse(report["preparedHomePrefs"])
+        self.assertFalse(report["preparedSkipSetup"])
+        self.assertFalse((manual_ev / "var/mobile/Library/Preferences/com.apple.purplebuddy.plist").exists())
+        timing = report["timing"]
+        self.assertEqual(timing["clockSource"], "monotonic_ns")
+        self.assertGreaterEqual(timing["prepMs"], 0)
+        self.assertGreaterEqual(timing["guestRunMs"], 0)
+        self.assertGreaterEqual(timing["verifyMs"], 0)
+        self.assertGreaterEqual(timing["totalMs"], timing["guestRunMs"])
+        self.assertFalse(timing["operable"])
+        self.assertIsNone(timing["firstGuestResponseMs"])
+
+        # 2. skip-setup seeds ONLY Setup completion + migration, never lock screen/display/language overrides.
+        ver_file = self.root / "System/Library/CoreServices/SystemVersion.plist"
+        ver_file.parent.mkdir(parents=True, exist_ok=True)
+        ver_file.write_bytes(plistlib.dumps({"ProductBuildVersion": "24C69"}, fmt=plistlib.FMT_XML))
+        skip_var = self.folder / "skip-var"
+        skip_ev = self.folder / "ev-skip"
+        self.args[-1] = str(skip_ev)
+        self.evidence = skip_ev
+        code, report = self.run_collector("--boot-mode", "skip-setup", "--fresh-data-dir", str(skip_var))
+        self.assertEqual(code, 0)
+        self.assertEqual(report["bootMode"], "skip-setup")
+        self.assertTrue(report["preparedSkipSetup"])
+        self.assertFalse(report["preparedHomePrefs"])
+        self.assertFalse(report["preparedBGRA8"])
+        pb = plistlib.loads((skip_var / "mobile/Library/Preferences/com.apple.purplebuddy.plist").read_bytes())
+        self.assertTrue(pb["SetupDone"])
+        self.assertTrue(pb["SetupFinishedAllSteps"])
+        self.assertNotIn("Language", pb)
+        self.assertNotIn("ForceNoBuddy", pb)
+        self.assertFalse((skip_var / "Managed Preferences/mobile/com.apple.springboard.plist").exists())
+        self.assertFalse((skip_var / "Managed Preferences/mobile/.GlobalPreferences.plist").exists())
+        self.assertFalse((skip_var / "preferences/FeatureFlags/Domain/IconServices.plist").exists())
+        mig = plistlib.loads((skip_var / "mobile/Library/Preferences/com.apple.migration.plist").read_bytes())
+        self.assertEqual(mig["LastSystemVersion"], "24C69")
+
+        # 3. reuse-data preserves existing preferences and refuses re-seeding options.
+        sentinel = skip_var / "mobile/Library/Preferences/custom.plist"
+        sentinel.write_bytes(b"keep-me")
+        reuse_ev = self.folder / "ev-reuse"
+        self.args[-1] = str(reuse_ev)
+        self.evidence = reuse_ev
+        code, report = self.run_collector("--boot-mode", "reuse-data", "--data-dir", str(skip_var))
+        self.assertEqual(code, 0)
+        self.assertEqual(report["bootMode"], "reuse-data")
+        self.assertEqual(report["systemData"], str(skip_var))
+        self.assertEqual(sentinel.read_bytes(), b"keep-me")
+        self.assertFalse(report["preparedSkipSetup"])
+        self.assertFalse(report["preparedHomePrefs"])
+
+        # 4. Concurrent session lock on the same data volume is rejected.
+        locked_ev = self.folder / "ev-locked"
+        self.args[-1] = str(locked_ev)
+        self.evidence = locked_ev
+        with phase5a.lock_system_data(skip_var):
+            code, report = self.run_collector("--boot-mode", "reuse-data", "--data-dir", str(skip_var))
+            self.assertEqual(code, 1)
+            self.assertIn("already locked", report["error"])
+
+        # 5. Argument validation: scaled clock rejects network, reuse-data forbids seeding/fresh-data-dir.
+        bad_cases = [
+            ("--boot-clock-divisor", "4", "--network", "client"),
+            ("--boot-mode", "reuse-data"),
+            ("--boot-mode", "reuse-data", "--data-dir", str(skip_var), "--prepare-user-dirs"),
+            ("--boot-mode", "reuse-data", "--data-dir", str(skip_var), "--prepare-home-prefs"),
+            ("--boot-mode", "reuse-data", "--data-dir", str(skip_var), "--fresh-data-dir", str(self.folder / "x")),
+            ("--boot-mode", "manual", "--prepare-home-prefs"),
+            ("--boot-mode", "skip-setup", "--prepare-home-prefs"),
+            ("--data-dir", str(skip_var)),
+        ]
+        with patch.object(subprocess, "run") as run:
+            for extra in bad_cases:
+                with self.subTest(extra=extra), self.assertRaises(SystemExit) as error:
+                    ev = self.folder / "ev-bad"
+                    phase5a.main([str(self.root), "--host", str(self.host), "--evidence-dir", str(ev), *extra])
+                self.assertEqual(error.exception.code, 2)
+            run.assert_not_called()
+
+    def test_network_mode_passed_to_host(self):
+        ev = self.folder / "ev-net"
+        self.args[-1] = str(ev)
+        self.evidence = ev
+        code, report = self.run_collector("--network", "client")
+        self.assertEqual(code, 0)
+        self.assertEqual(report["network"], "client")
+        self.assertEqual(report["command"][report["command"].index("--network") + 1], "client")
+
+    def _write_synthetic_ipa(self, path: Path, bundle_id: str = "com.example.synth", exe_name: str = "Synth") -> Path:
+        import zipfile
+
+        macho = struct.pack("<8I", 0xFEEDFACF, 0x0100000C, 0, 2, 0, 0, 0, 0) + b"\x00" * 16
+        info = plistlib.dumps(
+            {
+                "CFBundleIdentifier": bundle_id,
+                "CFBundleExecutable": exe_name,
+                "CFBundleShortVersionString": "1.0",
+                "CFBundleVersion": "1",
+                "MinimumOSVersion": "15.0",
+            },
+            fmt=plistlib.FMT_XML,
+        )
+        with zipfile.ZipFile(path, "w") as archive:
+            archive.writestr(f"Payload/{exe_name}.app/Info.plist", info)
+            archive.writestr(f"Payload/{exe_name}.app/{exe_name}", macho)
+        return path
+
+    def test_ipa_queue_clean_volume_stays_untouched(self):
+        clean_var = self.folder / "clean-var"
+        clean_ev = self.folder / "ev-clean-ipa"
+        self.args[-1] = str(clean_ev)
+        self.evidence = clean_ev
+        code, report = self.run_collector("--boot-mode", "manual", "--fresh-data-dir", str(clean_var))
+        self.assertEqual(code, 0)
+        self.assertFalse((clean_var / "iUWP").exists())
+        self.assertEqual(
+            report["ipaQueue"],
+            {
+                "present": False,
+                "envId": None,
+                "pendingInstallCount": 0,
+                "pendingUninstallCount": 0,
+                "hasPendingIpa": False,
+            },
+        )
+
+    def test_ipa_queue_offline_pending_recovers_and_manages_session_lifecycle(self):
+        import os
+        import sys
+
+        repo_int = str(Path(__file__).resolve().parents[1])
+        if repo_int not in sys.path:
+            sys.path.insert(0, repo_int)
+        from tools import system_ipa
+
+        data_dir = self.folder / "ipa-var"
+        data_dir.mkdir()
+        ipa_path = self._write_synthetic_ipa(self.folder / "synth.ipa")
+        queued = system_ipa.enqueue_install(data_dir, ipa_path)
+        self.assertEqual(queued["delivery_mode"], "offline-import")
+        req_id = queued["job"]["request_id"]
+        env_id = queued["job"]["env_id"]
+
+        # Simulate an interrupted in-flight install from a dead worker with an orphaned temp dir.
+        claimed = system_ipa.process_next(data_dir, worker_pid=999_999_937, session_id="sess-dead")
+        self.assertEqual(claimed["job"]["status"], "installing")
+        orphan_tmp = system_ipa.queue_dir(data_dir) / system_ipa.STAGING_DIR / f"tmp-{req_id}-orphan"
+        orphan_tmp.mkdir()
+        self.assertFalse((system_ipa.queue_dir(data_dir) / system_ipa.SESSION_FILE).exists())
+
+        ev_dir = self.folder / "ev-pending-ipa"
+        self.args[-1] = str(ev_dir)
+        self.evidence = ev_dir
+        observed = {}
+
+        def fake_run(command, *, env, stdout, stderr, **kwargs):
+            # Inside iuwp.exe execution, recovery must have completed and session.json must be active.
+            status = system_ipa.get_status(data_dir)
+            observed["session_active"] = status["session"]["session_marker_active"]
+            observed["delivery_mode"] = status["session"]["delivery_mode"]
+            observed["session_pid"] = status["session"].get("session_pid")
+            observed["job_status"] = status["jobs"][0]["status"]
+            observed["orphan_exists"] = orphan_tmp.exists()
+            (Path(env["IUWP_BOOT_TRACE_DIR"]) / "15.stderr.log").write_text(SPRING_IMAGE, encoding="utf-8")
+            (Path(env["IUWP_BOOT_TRACE_DIR"]) / "45.stderr.log").write_text(PROXY_IMAGE + BACK_IMAGE, encoding="utf-8")
+            stderr.write(STARTUP.encode("utf-8"))
+            return subprocess.CompletedProcess(command, 0)
+
+        with patch.object(phase5a, "executable_uuids", return_value=[UUID]), patch.object(subprocess, "run", side_effect=fake_run):
+            code = phase5a.main([*self.args, "--service-profile", "full", "--boot-mode", "reuse-data",
+                                 "--data-dir", str(data_dir)])
+        report = json.loads((ev_dir / "phase5a.json").read_text(encoding="utf-8"))
+        self.assertEqual(code, 0)
+        self.assertTrue(observed["session_active"])
+        self.assertEqual(observed["delivery_mode"], "hot-install")
+        self.assertEqual(observed["session_pid"], os.getpid())
+        self.assertEqual(observed["job_status"], "pending-install")
+        self.assertFalse(observed["orphan_exists"])
+
+        # After phase5a exits, session.json must be cleared.
+        self.assertFalse((system_ipa.queue_dir(data_dir) / system_ipa.SESSION_FILE).exists())
+        self.assertFalse(system_ipa.session_status(data_dir)["session_marker_active"])
+        ipa_q = report["ipaQueue"]
+        self.assertTrue(ipa_q["present"])
+        self.assertEqual(ipa_q["envId"], env_id)
+        self.assertEqual(ipa_q["pendingInstallCount"], 1)
+        self.assertEqual(ipa_q["pendingUninstallCount"], 0)
+        self.assertTrue(ipa_q["hasPendingIpa"])
+        self.assertGreaterEqual(ipa_q["recoveredCount"], 1)
+        self.assertTrue(ipa_q["sessionStarted"])
+        self.assertTrue(ipa_q["sessionStopped"])
+
+    def test_ipa_queue_session_stopped_on_timeout_and_mismatch_fails_closed(self):
+        import sys
+
+        repo_int = str(Path(__file__).resolve().parents[1])
+        if repo_int not in sys.path:
+            sys.path.insert(0, repo_int)
+        from tools import system_ipa
+
+        data_dir = self.folder / "ipa-timeout-var"
+        data_dir.mkdir()
+        ipa_path = self._write_synthetic_ipa(self.folder / "timeout.ipa", bundle_id="com.example.timeout", exe_name="TO")
+        system_ipa.enqueue_install(data_dir, ipa_path)
+
+        ev_timeout = self.folder / "ev-timeout-ipa"
+        self.args[-1] = str(ev_timeout)
+        self.evidence = ev_timeout
+
+        def timeout_run(command, **kwargs):
+            self.assertTrue((system_ipa.queue_dir(data_dir) / system_ipa.SESSION_FILE).exists())
+            raise subprocess.TimeoutExpired(command, kwargs["timeout"])
+
+        with patch.object(phase5a, "executable_uuids", return_value=[UUID]), patch.object(subprocess, "run", side_effect=timeout_run):
+            code = phase5a.main([*self.args, "--service-profile", "full", "--boot-mode", "reuse-data",
+                                 "--data-dir", str(data_dir)])
+        report = json.loads((ev_timeout / "phase5a.json").read_text(encoding="utf-8"))
+        self.assertEqual(code, 1)
+        self.assertTrue(report["timedOut"])
+        self.assertFalse((system_ipa.queue_dir(data_dir) / system_ipa.SESSION_FILE).exists())
+        self.assertTrue(report["ipaQueue"]["sessionStopped"])
+        self.assertTrue(report["ipaQueue"]["hasPendingIpa"])
+
+        # Cross-environment mismatch (data_root pointing at a different directory) must fail closed.
+        env_file = system_ipa.queue_dir(data_dir) / system_ipa.ENVIRONMENT_FILE
+        env_data = json.loads(env_file.read_text(encoding="utf-8"))
+        env_data["data_root"] = str(self.folder / "other-volume")
+        env_file.write_text(json.dumps(env_data), encoding="utf-8")
+
+        ev_bad = self.folder / "ev-bad-env"
+        self.args[-1] = str(ev_bad)
+        self.evidence = ev_bad
+        with patch.object(phase5a, "executable_uuids", return_value=[UUID]), patch.object(subprocess, "run") as run_mock:
+            code = phase5a.main([*self.args, "--service-profile", "full", "--boot-mode", "reuse-data",
+                                 "--data-dir", str(data_dir)])
+            run_mock.assert_not_called()
+        bad_report = json.loads((ev_bad / "phase5a.json").read_text(encoding="utf-8"))
+        self.assertEqual(code, 1)
+        self.assertIn("cross-environment", bad_report["error"])
+        self.assertTrue(bad_report["ipaQueue"]["present"])
 
 
 if __name__ == "__main__":

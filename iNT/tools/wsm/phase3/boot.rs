@@ -1,11 +1,120 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Capability handoff for a freshly created System Mode child.
 use super::{Client, Task, staging};
-use crate::ipc::{BOOT_IMAGE_LIMIT, BOOT_STATUS_LIMIT, BootAudit, Kernel};
+use crate::ipc::{BOOT_IMAGE_LIMIT, BOOT_STATUS_LIMIT, BOOT_POLL_LIMIT, BootAudit, Kernel};
 use crate::private::Pipe;
 use std::os::windows::io::RawHandle;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+
+/// # Safety
+/// The supervisor transfers a PROCESS_DUP_HANDLE | SYNCHRONIZE reference to its
+/// suspended child. Consume the reference even when binding is rejected.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn phase3_boot_file_worker_v1(
+    root: &mut Task, pid: u32, version: u32, process: RawHandle,
+) -> u32 {
+    use std::os::windows::io::{FromRawHandle, OwnedHandle};
+    if process.is_null() { return 0; }
+    let worker = unsafe { OwnedHandle::from_raw_handle(process) };
+    let Some((kernel, parent)) = root.0.local_task() else { return 0 };
+    u32::from(kernel.bind_boot_file_worker(parent, pid, version, worker).is_ok())
+}
+
+/// # Safety
+/// The host exclusively borrows its task and retains ownership of the
+/// validated unlinked read/write data file for the duration of the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn phase3_boot_make_temp_v1(task: &mut Task, raw: RawHandle) -> u32 {
+    use std::os::windows::io::FromRawHandle;
+    if raw.is_null() { return 0; }
+    let file = std::mem::ManuallyDrop::new(unsafe { std::fs::File::from_raw_handle(raw) });
+    let info = crate::ipc::FdSnapshot { path: String::new(), flags: 2, offset: 0 };
+    task.0.make_fileport(info, Some(&file)).unwrap_or(0)
+}
+
+/// The caller owns the returned file. Never reopen a path or seek the
+/// duplicate, which shares its position with the original description.
+#[unsafe(no_mangle)]
+pub extern "C" fn phase3_boot_open_temp_v1(task: &mut Task, name: u32) -> RawHandle {
+    use std::os::windows::io::IntoRawHandle;
+    match task.0.open_fileport(name) {
+        Ok((info, Some(file))) if info.path.is_empty() && info.flags == 2 && info.offset == 0 =>
+            file.into_raw_handle(),
+        _ => std::ptr::null_mut(),
+    }
+}
+
+/// # Safety
+/// The host borrows a validated read-only system data handle and len
+/// readable bytes of its guest name for this call. No host paths.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn phase3_boot_make_reader_v1(
+    task: &mut Task, raw: RawHandle, path: *const u8, len: usize,
+) -> u32 {
+    unsafe { make_named(task, raw, path, len, 0) }
+}
+
+/// # Safety
+/// Caller borrows an O_WRONLY guest scratch file and len bytes of guest path.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn phase3_boot_make_writer_v1(
+    task: &mut Task, raw: RawHandle, path: *const u8, len: usize,
+) -> u32 {
+    unsafe { make_named(task, raw, path, len, 1) }
+}
+
+fn valid_named(path: &str, flags: u32) -> bool {
+    let root = match flags {
+        0 => "/private/var/",
+        1 => "/private/var/mobile/tmp/",
+        _ => return false,
+    };
+    path.len() < 1024 && !path.contains('\0') && path.strip_prefix(root)
+        .is_some_and(|tail| tail.split('/').all(|s| !matches!(s, "" | "." | "..")))
+}
+
+unsafe fn make_named(task: &mut Task, raw: RawHandle, path: *const u8, len: usize, flags: u32) -> u32 {
+    use std::os::windows::io::FromRawHandle;
+    if raw.is_null() || path.is_null() || !(1..1024).contains(&len) { return 0; }
+    let Ok(path) = std::str::from_utf8(unsafe { std::slice::from_raw_parts(path, len) }) else { return 0; };
+    if !valid_named(path, flags) { return 0; }
+    let file = std::mem::ManuallyDrop::new(unsafe { std::fs::File::from_raw_handle(raw) });
+    let info = crate::ipc::FdSnapshot { path: path.to_owned(), flags, offset: 0 };
+    task.0.make_fileport(info, Some(&file)).unwrap_or(0)
+}
+
+/// # Safety
+/// The host supplies a 1024-byte output buffer and takes ownership of
+/// the returned handle. The recorded name is metadata only.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn phase3_boot_open_reader_v1(
+    task: &mut Task, name: u32, path: *mut u8,
+) -> RawHandle {
+    unsafe { open_named(task, name, path, 0) }
+}
+
+/// # Safety
+/// Caller supplies a 1024-byte output buffer and owns the returned handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn phase3_boot_open_writer_v1(
+    task: &mut Task, name: u32, path: *mut u8,
+) -> RawHandle {
+    unsafe { open_named(task, name, path, 1) }
+}
+
+unsafe fn open_named(task: &mut Task, name: u32, path: *mut u8, flags: u32) -> RawHandle {
+    use std::os::windows::io::IntoRawHandle;
+    let Ok((info, Some(file))) = task.0.open_fileport(name) else { return std::ptr::null_mut(); };
+    if path.is_null() || info.flags != flags || info.offset != 0 || !valid_named(&info.path, flags) {
+        return std::ptr::null_mut();
+    }
+    unsafe {
+        std::ptr::copy_nonoverlapping(info.path.as_ptr(), path, info.path.len());
+        *path.add(info.path.len()) = 0;
+    }
+    file.into_raw_handle()
+}
 
 pub struct ServiceLease {
     kernel: Arc<Kernel>,
@@ -17,6 +126,50 @@ impl Drop for ServiceLease {
     fn drop(&mut self) {
         self.kernel.revoke_task(self.task);
         self.revoked.store(true, Ordering::Release);
+    }
+}
+
+// A thread advertises itself only after Windows has finished thread startup.
+// No task, audit identity, or handle is assigned until bootstrap_child succeeds.
+// Each thread serves exactly one private pipe. Dropping the root disconnects
+// pending registrations and all unused receivers.
+use std::sync::mpsc::{self, Receiver, Sender};
+type Job = Box<dyn FnOnce() + Send>;
+pub(super) struct ServerReserve {
+    register: Sender<Sender<Job>>,
+    ready: Receiver<Sender<Job>>,
+}
+
+impl ServerReserve {
+    fn new(count: usize) -> Self {
+        let (register, ready) = mpsc::channel();
+        let pool = Self { register, ready };
+        for _ in 0..count {
+            pool.refill();
+        }
+        pool
+    }
+
+    fn refill(&self) {
+        let register = self.register.clone();
+        let _ = std::thread::Builder::new().spawn(move || {
+            let (send, recv) = mpsc::channel();
+            if register.send(send).is_ok() && let Ok(job) = recv.recv() {
+                job();
+            }
+        });
+    }
+
+    fn dispatch(pool: Option<&mut Self>, work: impl FnOnce() + Send + 'static) -> bool {
+        if let Some(pool) = pool && let Ok(thread) = pool.ready.try_recv() {
+            let sent = thread.send(Box::new(work));
+            pool.refill();
+            return match sent {
+                Ok(()) => true,
+                Err(error) => std::thread::Builder::new().spawn(error.0).is_ok(),
+            };
+        }
+        std::thread::Builder::new().spawn(work).is_ok()
     }
 }
 
@@ -33,11 +186,20 @@ fn serve_child(root: &mut Task, name: u32, second: u32, pipe: Pipe, audit: BootA
     let system = !matches!(role, ChildRole::Service(_));
     let (child, granted, extra) = kernel.bootstrap_child(parent, name, second, audit, proxy, system).ok()?;
     let server = kernel.clone();
-    if std::thread::Builder::new().spawn(move || {
+    let serve = move || {
+        // Match BootThreadPriority on PID 1's I/O-bound IPC server threads so
+        // ABOVE_NORMAL worker entry threads cannot starve BootAttach/Mach RPCs.
+        unsafe {
+            use windows_sys::Win32::System::Threading::{
+                GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
+            };
+            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+        }
         pipe.serve_task(&server, child, || {
             matches!(&role, ChildRole::Service(revoked) if revoked.load(Ordering::Acquire))
         });
-    }).is_err() {
+    };
+    if !ServerReserve::dispatch(root.2.as_mut(), serve) {
         kernel.detach(child);
         return None;
     }
@@ -62,7 +224,9 @@ pub extern "C" fn phase3_boot_root_v3(pid: u32, uid: u32, gid: u32, version: u32
             return std::ptr::null_mut();
         }
     }
-    Box::into_raw(Box::new(Task(client, vm)))
+    let reserve = (pid == 1 && std::env::var("IUWP_BOOT_IPC_RESERVE").as_deref() == Ok("1"))
+        .then(|| ServerReserve::new(8));
+    Box::into_raw(Box::new(Task(client, vm, reserve)))
 }
 
 /// Optional auto-reset event for a newly created system task. The supervisor
@@ -209,13 +373,16 @@ pub unsafe extern "C" fn phase3_boot_attach(
     name: u32,
 ) -> *mut Task {
     let pipe = unsafe { Pipe::from_handles(input, output) };
-    let (Some(mut client), Ok(vm)) = (Client::private(pipe), staging()) else {
+    let Some((client, kind)) = Client::private_attach(pipe, name) else {
         return std::ptr::null_mut();
     };
-    if client.port_type(name) != Ok(1 << 16) {
+    if kind != 1 << 16 {
         return std::ptr::null_mut();
     }
-    Box::into_raw(Box::new(Task(client, vm)))
+    let Ok(vm) = staging() else {
+        return std::ptr::null_mut();
+    };
+    Box::into_raw(Box::new(Task(client, vm, None)))
 }
 
 /// # Safety
@@ -248,6 +415,42 @@ pub extern "C" fn phase3_boot_mark_foreground_v1(
 ) -> u32 {
     let Some((kernel, parent)) = root.0.local_task() else { return super::INVALID; };
     kernel.mark_foreground(parent, BootAudit { pid, uid, gid, version }).err().unwrap_or(0)
+}
+
+/// # Safety
+/// The local supervisor supplies the verified image and the exact audit
+/// identity while the worker is suspended. Both buffers are host memory.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn phase3_boot_seed_image_v1(
+    root: &Task, audit: *const BootAudit, data: *const u8, len: u32,
+) -> u32 {
+    let Some((kernel, parent)) = root.0.local_task() else { return super::INVALID; };
+    if audit.is_null() || data.is_null() || !(1..=BOOT_IMAGE_LIMIT).contains(&(len as usize)) {
+        return super::INVALID;
+    }
+    let (audit, image) = unsafe { (*audit, std::slice::from_raw_parts(data, len as usize)) };
+    kernel.seed_launch_image(parent, audit, image).err().unwrap_or(0)
+}
+
+/// # Safety
+/// Audit and length are writable and disjoint. A nonzero version requests
+/// the image in a disjoint host buffer of at least capacity bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn phase3_boot_launch_task_v1(
+    child: &mut Task, pid: u32, version: u32, audit: *mut BootAudit,
+    out: *mut u8, capacity: u32, length: *mut u32,
+) -> u32 {
+    if audit.is_null() || length.is_null() { return 0; }
+    unsafe { audit.write(BootAudit::default()); length.write(0); }
+    if version != 0 && (out.is_null() || capacity == 0) { return 0; }
+    let Ok((id, identity, bytes)) = child.0.launch_task(pid, version) else { return 0; };
+    if bytes.len() > capacity as usize { return 0; }
+    unsafe {
+        if !bytes.is_empty() { std::ptr::copy_nonoverlapping(bytes.as_ptr(), out, bytes.len()); }
+        audit.write(identity);
+        length.write(bytes.len() as u32);
+    }
+    id
 }
 
 /// The host must verify runningboardd and publish the current image first.
@@ -327,7 +530,8 @@ pub unsafe extern "C" fn phase3_boot_statuses(
 }
 
 /// Snapshot task-local rights without receiving a message. Each flag selects
-/// [queue, 0] (0), [queue, has_sender] (1) or [type, 0] (2). Errors write nothing.
+/// [queue, 0] (0), [queue, has_sender] (1), [type, 0] (2) or
+/// [type, send_possible] (3). Errors write nothing.
 ///
 /// # Safety
 /// The host owns the task exclusively. Names and flags each point to count
@@ -336,8 +540,33 @@ pub unsafe extern "C" fn phase3_boot_statuses(
 pub unsafe extern "C" fn phase3_boot_poll(
     task: *mut Task, names: *const u32, flags: *const u32, results: *mut u32, count: u32,
 ) -> u32 {
+    // Reject oversize requests before dereferencing any legacy caller buffers.
+    if count as usize > BOOT_STATUS_LIMIT { return super::INVALID; }
+    unsafe { phase3_boot_poll_1024_v1(task, names, flags, results, count) }
+}
+
+/// Mixed readiness snapshot for up to 1024 names on the same boot task.
+///
+/// # Safety
+/// The task and input/output buffers must satisfy phase3_boot_poll's contract.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn phase3_boot_poll_1024_v1(
+    task: *mut Task, names: *const u32, flags: *const u32, results: *mut u32, count: u32,
+) -> u32 {
+    if count > 1024 { return super::INVALID; }
+    unsafe { phase3_boot_poll_2048_v1(task, names, flags, results, count) }
+}
+
+/// Mixed readiness snapshot for up to 2048 names on the same boot task.
+///
+/// # Safety
+/// The task and input/output buffers must satisfy phase3_boot_poll's contract.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn phase3_boot_poll_2048_v1(
+    task: *mut Task, names: *const u32, flags: *const u32, results: *mut u32, count: u32,
+) -> u32 {
     if task.is_null() || names.is_null() || flags.is_null() || results.is_null() ||
-        !(1..=BOOT_STATUS_LIMIT).contains(&(count as usize)) {
+        !(1..=BOOT_POLL_LIMIT).contains(&(count as usize)) {
         return super::INVALID;
     }
     let names = unsafe { std::slice::from_raw_parts(names, count as usize) };
@@ -345,6 +574,12 @@ pub unsafe extern "C" fn phase3_boot_poll(
     let rows = unsafe { &mut *task }.0.boot_poll(names, flags);
     unsafe { copy_status_rows(rows, names.len(), results) }
 }
+
+#[unsafe(no_mangle)]
+pub extern "C" fn phase3_boot_send_watch_v1() -> u32 { 0x103 }
+
+#[unsafe(no_mangle)]
+pub extern "C" fn phase3_boot_depth_watch_v1() -> u32 { 0x100 }
 
 /// Publish an opaque snapshot for the current verified platform image.
 ///
@@ -655,6 +890,13 @@ mod tests {
         check_fixed_proxy_role(241);
     }
 
+    #[test]
+    fn boot_proxy_network_accessory_and_sensor_audit() {
+        for role in [24, 25, 65, 278, 300] {
+            check_fixed_proxy_role(role);
+        }
+    }
+
     fn check_fixed_proxy_role(role: u32) {
         let mut root = unsafe { Box::from_raw(phase3_boot_root_v3(1, 0, 0, 1)) };
         let service = root.0.allocate(1).unwrap();
@@ -677,7 +919,7 @@ mod tests {
                            (role, 501), (role, 272), (501, 501), (272, 272), (0, 0)] {
             assert_ne!(phase3_boot_drop_ids_v1(&mut child, uid, gid), 0);
         }
-        for other in [33, 241, 266, 64, 276, 263, 282].into_iter().filter(|&id| id != role) {
+        for other in [33, 241, 266, 64, 276, 263, 282, 24, 25, 65, 278, 300].into_iter().filter(|&id| id != role) {
             for (uid, gid) in [(0, other), (other, role), (role, other), (other, other)] {
                 assert_ne!(phase3_boot_drop_ids_v1(&mut child, uid, gid), 0);
             }
@@ -781,6 +1023,9 @@ mod tests {
             assert_ne!(phase3_boot_drop_ids_v1(&mut child, 0, 64), 0);
             assert_ne!(phase3_boot_drop_ids_v1(&mut child, 0, 276), 0);
             assert_ne!(phase3_boot_drop_ids_v1(&mut child, 0, 263), 0);
+            for role in [24, 25, 65, 278, 300] {
+                assert_ne!(phase3_boot_drop_ids_v1(&mut child, 0, role), 0);
+            }
             let conn = child.0.allocate(1).unwrap();
             let bound = phase3_boot_service_port_v1(&mut child, 2, conn, alias);
             assert_eq!(bound == 0, lease.is_null(), "Hybrid has no service-port authority");
@@ -965,6 +1210,84 @@ mod tests {
     }
 
     #[test]
+    fn boot_attach_rejects_invalid_and_receive_names_and_handles_concurrency() {
+        let mut root = unsafe { Box::from_raw(phase3_boot_root_v3(1, 0, 0, 1)) };
+        let service = root.0.allocate(1).unwrap();
+        assert_eq!(root.0.insert(service, service, 20), 0);
+
+        // Invalid alias must be rejected without returning a Task.
+        let (parent_read, child_write) = std::io::pipe().unwrap();
+        let (child_read, parent_write) = std::io::pipe().unwrap();
+        let alias = unsafe {
+            phase3_boot_copy_send_v3(
+                &mut root, service, parent_read.into_raw_handle(), parent_write.into_raw_handle(),
+                2, 501, 501, 2,
+            )
+        };
+        assert_ne!(alias, 0);
+        let rejected = unsafe {
+            phase3_boot_attach(child_read.into_raw_handle(), child_write.into_raw_handle(), alias + 0x100)
+        };
+        assert!(rejected.is_null(), "boot_attach must reject ungranted port names");
+
+        // Concurrent attach under background boot_poll contention must succeed quickly.
+        let mut bg = Vec::new();
+        let mut root_ports = Vec::with_capacity(64);
+        for _ in 0..64 {
+            root_ports.push(root.0.allocate(1).unwrap());
+        }
+        for i in 0..64u32 {
+            let pid = 10 + i;
+            let (child, _) = worker(&mut root, service, pid);
+            bg.push(child);
+        }
+        let mut pending = Vec::new();
+        for i in 0..16u32 {
+            let pid = 100 + i;
+            let (parent_read, child_write) = std::io::pipe().unwrap();
+            let (child_read, parent_write) = std::io::pipe().unwrap();
+            let granted = unsafe {
+                phase3_boot_copy_send_v3(
+                    &mut root, service, parent_read.into_raw_handle(), parent_write.into_raw_handle(),
+                    pid, 501, 501, pid,
+                )
+            };
+            assert_ne!(granted, 0);
+            pending.push((child_read.into_raw_handle() as usize, child_write.into_raw_handle() as usize, granted));
+        }
+        let done = Arc::new(AtomicBool::new(false));
+        let stop = done.clone();
+        let (kernel, root_id) = root.0.local_task().unwrap();
+        let flags = vec![1u32; root_ports.len()];
+        let poller = std::thread::spawn(move || {
+            while !stop.load(Ordering::Relaxed) {
+                let _ = kernel.boot_poll(root_id, &root_ports, &flags);
+            }
+        });
+        let started = Instant::now();
+        let mut handles = Vec::new();
+        for (r, w, name) in pending {
+            handles.push(std::thread::spawn(move || {
+                let t0 = Instant::now();
+                let task = unsafe { phase3_boot_attach(r as RawHandle, w as RawHandle, name) };
+                assert!(!task.is_null());
+                let dt = t0.elapsed();
+                unsafe { crate::phase3_close(task) };
+                dt
+            }));
+        }
+        let mut max_dt = Duration::ZERO;
+        for h in handles {
+            max_dt = max_dt.max(h.join().unwrap());
+        }
+        let total = started.elapsed();
+        done.store(true, Ordering::Relaxed);
+        poller.join().unwrap();
+        assert!(total < Duration::from_secs(5), "concurrent boot_attach took {total:?} (max {max_dt:?})");
+        drop(bg);
+    }
+
+    #[test]
     fn boot_bootstrap_default_task_has_no_audit_identity() {
         let mut client = Client::default();
         assert_ne!(client.advance_boot_audit(2), 0);
@@ -980,5 +1303,51 @@ mod tests {
         assert_eq!(client.mach_msg(&mut vm, 0, 0, BUF, 64, receive, 0x102, 0), 0);
         assert_eq!(client.last_sender(), client.pid());
         assert_eq!(client.last_boot_audit(), None);
+    }
+}
+
+#[cfg(test)]
+mod reserve_tests {
+    use super::ServerReserve;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    #[test]
+    fn no_worker_falls_back_to_direct_launch() {
+        let mut empty = ServerReserve::new(0);
+        let (tx, rx) = mpsc::channel();
+        assert!(ServerReserve::dispatch(Some(&mut empty), move || tx.send(7).unwrap()));
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), 7);
+        assert!(rx.recv().is_err());
+    }
+
+    #[test]
+    fn ready_and_disconnected_slots_each_dispatch_once() {
+        let mut pool = ServerReserve::new(0);
+        let (dead, unused) = mpsc::channel();
+        drop(unused);
+        pool.register.send(dead).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let wake = tx.clone();
+        assert!(ServerReserve::dispatch(Some(&mut pool), move || wake.send(1).unwrap()));
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), 1);
+        // The failed slot was replenished. Wait for readiness without
+        // depending on host scheduling or assigning a task before dispatch.
+        let ready = pool.ready.recv_timeout(Duration::from_secs(5)).unwrap();
+        pool.register.send(ready).unwrap();
+        assert!(ServerReserve::dispatch(Some(&mut pool), move || tx.send(2).unwrap()));
+        drop(pool);
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), 2);
+        assert!(rx.recv().is_err());
+    }
+
+    #[test]
+    fn dropping_root_cancels_idle_jobs() {
+        let pool = ServerReserve::new(0);
+        let (send, recv) = mpsc::channel();
+        pool.register.send(send).unwrap();
+        drop(pool);
+        assert!(matches!(recv.recv_timeout(Duration::from_secs(5)),
+                         Err(mpsc::RecvTimeoutError::Disconnected)));
     }
 }

@@ -1,0 +1,145 @@
+<Window x:Class="Launcher.MainWindow" Title="WSUAP · iOS 启动器"
+ xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+ xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+ <Grid x:Name="Root" Loaded="Ready" SizeChanged="ResizeLayout">
+  <Grid.RowDefinitions>
+   <RowDefinition Height="*"/>
+   <RowDefinition Height="Auto"/>
+  </Grid.RowDefinitions>
+  <ScrollViewer x:Name="Scroller">
+   <StackPanel x:Name="Body" Padding="32" Spacing="24">
+    <Grid ColumnSpacing="16">
+     <Grid.ColumnDefinitions>
+      <ColumnDefinition Width="Auto"/>
+      <ColumnDefinition Width="*"/>
+      <ColumnDefinition Width="Auto"/>
+     </Grid.ColumnDefinitions>
+     <Button Padding="0" CornerRadius="12" AutomationProperties.Name="更换 Logo" ToolTipService.ToolTip="更换 Logo">
+      <Button.Flyout>
+       <Flyout x:Name="LogoMenu" Placement="BottomEdgeAlignedLeft">
+        <StackPanel Spacing="12">
+         <TextBlock Text="选择 WSUAP 标志" Style="{ThemeResource BodyStrongTextBlockStyle}"/>
+         <Grid x:Name="LogoChoices" RowSpacing="8" ColumnSpacing="8">
+          <Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition/></Grid.ColumnDefinitions>
+          <Grid.RowDefinitions><RowDefinition/><RowDefinition/></Grid.RowDefinitions>
+         </Grid>
+        </StackPanel>
+       </Flyout>
+      </Button.Flyout>
+      <Image x:Name="Brand" Width="96" Height="96"/>
+     </Button>
+     <StackPanel Grid.Column="1" VerticalAlignment="Center" Spacing="4">
+      <TextBlock x:Name="Heading" Style="{ThemeResource TitleTextBlockStyle}" TextWrapping="Wrap" AutomationProperties.HeadingLevel="Level1"/>
+      <TextBlock x:Name="Summary" Style="{StaticResource Detail}"/>
+     </StackPanel>
+     <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="4">
+      <Button x:Name="Back" AutomationProperties.Name="返回启动器" ToolTipService.ToolTip="返回启动器" Click="Home" Visibility="Collapsed">
+       <FontIcon Glyph="&#xE72B;" FontSize="16"/>
+      </Button>
+      <Button x:Name="Settings" AutomationProperties.Name="系统设置" ToolTipService.ToolTip="系统设置" Click="Configure" Visibility="Collapsed">
+       <FontIcon Glyph="&#xE713;" FontSize="16"/>
+      </Button>
+     </StackPanel>
+    </Grid>
+    <StackPanel x:Name="Setup" Spacing="16" Visibility="Collapsed">
+     <Grid x:Name="Steps">
+      <Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="0"/></Grid.ColumnDefinitions>
+      <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+      <Border Style="{StaticResource Card}">
+       <Grid RowSpacing="16">
+        <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="*"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+        <StackPanel Orientation="Horizontal" Spacing="12">
+         <FontIcon Glyph="&#xE896;" Style="{StaticResource AccentIcon}"/>
+         <TextBlock Text="1. 获取固件" Style="{StaticResource Section}"/>
+        </StackPanel>
+        <StackPanel Grid.Row="1" Spacing="8">
+         <TextBlock Text="iPhone 14  ·  iOS 27.3  ·  24C69" TextWrapping="Wrap" Style="{ThemeResource BodyStrongTextBlockStyle}"/>
+         <TextBlock Text="从 Apple CDN 下载 10.84 GiB 的 IPSW，完成后自动校验 SHA-256。也可以选择同版本的本地固件。" Style="{StaticResource Detail}"/>
+        </StackPanel>
+        <StackPanel x:Name="DownloadActions" Grid.Row="2" Orientation="Horizontal" Spacing="8">
+         <Button x:Name="Fetch" Content="下载 IPSW" Style="{StaticResource AccentButtonStyle}" Click="Download"/>
+         <Button Content="选择本地 IPSW" Click="PickImage"/>
+        </StackPanel>
+       </Grid>
+      </Border>
+      <Border Grid.Row="1" Style="{StaticResource Card}">
+       <Grid RowSpacing="16">
+        <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="*"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+        <StackPanel Orientation="Horizontal" Spacing="12">
+         <FontIcon Glyph="&#xE73E;" Style="{StaticResource AccentIcon}"/>
+         <TextBlock Text="2. 安装并验证" Style="{StaticResource Section}"/>
+        </StackPanel>
+        <StackPanel Grid.Row="1" Spacing="8">
+         <TextBlock x:Name="ImageState" Text="等待选择固件" Style="{ThemeResource BodyStrongTextBlockStyle}"/>
+         <TextBlock x:Name="ImagePath" Text="安装程序将提取系统文件和共享缓存。验证通过后，即可选择启动模式。" Style="{StaticResource Detail}" IsTextSelectionEnabled="True"/>
+        </StackPanel>
+        <Button Grid.Row="2" x:Name="Install" Content="开始安装" IsEnabled="False" Click="InstallImage" Style="{StaticResource AccentButtonStyle}"/>
+       </Grid>
+      </Border>
+     </Grid>
+     <Border Style="{StaticResource Card}">
+      <StackPanel Spacing="8">
+       <TextBlock Text="下载和安装位置" Style="{ThemeResource BodyStrongTextBlockStyle}"/>
+       <TextBlock x:Name="Target" Style="{StaticResource Detail}" IsTextSelectionEnabled="True"/>
+       <TextBlock Text="建议预留 25 GiB 可用空间。" Style="{StaticResource Detail}"/>
+       <Button Content="更改位置" Click="PickStorage" AutomationProperties.Name="更改下载和安装位置"/>
+      </StackPanel>
+     </Border>
+     <HyperlinkButton Content="使用已有系统目录" Click="PickSystem"/>
+    </StackPanel>
+    <StackPanel x:Name="Modes" Spacing="16" Visibility="Collapsed">
+     <Grid x:Name="ModeGrid">
+      <Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="0"/></Grid.ColumnDefinitions>
+      <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+      <Border Style="{StaticResource Card}">
+       <StackPanel Spacing="12">
+        <StackPanel Orientation="Horizontal" Spacing="12">
+         <FontIcon Glyph="&#xE8EA;" Style="{StaticResource AccentIcon}"/>
+         <TextBlock Text="系统模式" Style="{StaticResource Section}"/>
+        </StackPanel>
+        <TextBlock Text="System Mode" Style="{ThemeResource BodyStrongTextBlockStyle}"/>
+        <TextBlock MinHeight="40" Text="在独立窗口中启动 iOS。系统数据单独保存，主屏幕交互仍在实验中。" Style="{StaticResource Detail}"/>
+        <Button x:Name="Boot" Content="启动系统" Click="StartSystem" Style="{StaticResource AccentButtonStyle}"/>
+        <TextBlock x:Name="BootState" TextWrapping="Wrap" Visibility="Collapsed"/>
+       </StackPanel>
+      </Border>
+      <Border Grid.Row="1" Style="{StaticResource Card}">
+       <StackPanel Spacing="12">
+        <StackPanel Orientation="Horizontal" Spacing="12">
+         <FontIcon Glyph="&#xECAA;" Style="{StaticResource AccentIcon}"/>
+         <TextBlock Text="应用模式" Style="{StaticResource Section}"/>
+        </StackPanel>
+        <TextBlock Text="Application Mode" Style="{ThemeResource BodyStrongTextBlockStyle}"/>
+        <TextBlock MinHeight="40" Text="安装和管理 IPA，在独立的 Windows 窗口中运行应用。" Style="{StaticResource Detail}"/>
+        <Button Content="打开应用库" Click="OpenApps" Style="{StaticResource AccentButtonStyle}"/>
+       </StackPanel>
+      </Border>
+     </Grid>
+     <TextBlock Text="当前系统目录" Style="{ThemeResource BodyStrongTextBlockStyle}"/>
+     <TextBlock x:Name="SystemPath" Style="{StaticResource Detail}" IsTextSelectionEnabled="True"/>
+    </StackPanel>
+    <StackPanel x:Name="Apps" Spacing="16" Visibility="Collapsed">
+     <Grid x:Name="Tools">
+      <Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+      <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+      <TextBox x:Name="Search" PlaceholderText="搜索应用名称或标识符" TextChanged="Filter" AutomationProperties.Name="搜索应用"/>
+      <StackPanel Grid.Row="1" Orientation="Horizontal" Spacing="8">
+       <Button Content="安装或更新 IPA" Style="{StaticResource AccentButtonStyle}" Click="AddApp"/>
+       <Button Click="OpenApps" ToolTipService.ToolTip="刷新" AutomationProperties.Name="刷新"><FontIcon Glyph="&#xE72C;" FontSize="16"/></Button>
+      </StackPanel>
+     </Grid>
+     <TextBlock x:Name="Empty" Text="还没有应用。选择可信的 IPA 开始安装。" HorizontalAlignment="Center" Margin="0,32" Style="{StaticResource Detail}"/>
+     <StackPanel x:Name="Rows" Spacing="4"/>
+     <TextBlock x:Name="LibraryPath" Style="{StaticResource Detail}" IsTextSelectionEnabled="True"/>
+    </StackPanel>
+   </StackPanel>
+  </ScrollViewer>
+  <StackPanel Grid.Row="1" Padding="16,0,16,16" Spacing="8" MaxWidth="1056">
+   <ScrollViewer MaxHeight="160">
+    <InfoBar x:Name="Notice" IsClosable="True" IsOpen="False" AutomationProperties.LiveSetting="Polite"/>
+   </ScrollViewer>
+   <ProgressBar x:Name="Progress" Visibility="Collapsed" AutomationProperties.Name="操作进度"/>
+   <Button x:Name="Cancel" Visibility="Collapsed" Click="StopDownload" Content="暂停下载"/>
+  </StackPanel>
+ </Grid>
+</Window>

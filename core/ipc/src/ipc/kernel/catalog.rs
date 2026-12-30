@@ -114,11 +114,18 @@ impl State {
                     return Err(INVALID_RIGHT);
                 }
                 self.parked.remove(&id);
+                let wake = self.tasks[&t].wake.as_ref().map(Arc::downgrade).unwrap_or_default();
+                let port = self.ports.get_mut(&id).unwrap();
+                port.set_wake(wake);
+                if !port.queue.is_empty() {
+                    port.signal_receiver();
+                }
                 id
             }
             Some(_) => return Err(13),
             None => {
-                let id = self.port(Port::default());
+                let wake = self.tasks[&t].wake.as_ref().map(Arc::downgrade).unwrap_or_default();
+                let id = self.port(Port { wake, ..Port::default() });
                 self.services.insert(key, id);
                 id
             }
@@ -146,6 +153,7 @@ impl State {
             self.parked.insert(id);
             // Context and guards belong to the previous worker.
             let port = self.ports.get_mut(&id).unwrap();
+            port.set_wake(Default::default());
             port.context = 0;
             port.guarded = false;
             port.strict_guard = false;

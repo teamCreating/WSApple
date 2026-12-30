@@ -1,7 +1,9 @@
-// The shared boot table is value-initialized and locked by its owner.
+// The owner zero-initializes the shared boot table and serializes insertions.
 #pragma once
 
 #include <array>
+#include <atomic>
+#include <span>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -21,12 +23,19 @@ static_assert(sizeof(Info) == 348 && offsetof(Info, name) == 88 && offsetof(Info
 struct Table {
     static constexpr uint32_t capacity = 64;
     std::array<Info, capacity> records;
-    uint32_t count;
+    alignas(std::atomic_ref<uint32_t>::required_alignment) mutable uint32_t count;
+    static_assert(std::atomic_ref<uint32_t>::is_always_lock_free);
+
+    // Records are immutable until the entire boot mapping is released.
+    // Publish a complete prefix, never a slot that is still being written.
+    std::span<const Info> published() const {
+        auto n = std::atomic_ref(count).load(std::memory_order_acquire);
+        return {records.data(), n <= capacity ? n : 0u};
+    }
 
     const Info* find(uint32_t id) const {
-        if (count > capacity) return nullptr;
-        for (uint32_t i = 0; i < count; ++i)
-            if (records[i].id == id) return &records[i];
+        for (const auto& record : published())
+            if (record.id == id) return &record;
         return nullptr;
     }
 
@@ -36,9 +45,10 @@ struct Table {
         const char* name = request.name.data();
         auto end = static_cast<const char*>(std::memchr(name, 0, request.name.size()));
         if (!end || end == name) return invalid;
-        if (count >= capacity) return full;
+        auto next = std::atomic_ref(count).load(std::memory_order_acquire);
+        if (next >= capacity) return full;
         auto length = size_t(end - name);
-        for (uint32_t i = 0; i < count; ++i)
+        for (uint32_t i = 0; i < next; ++i)
             if (!std::memcmp(records[i].name.data(), name, length + 1)) return exists;
 
         auto id = request.id;
@@ -56,7 +66,8 @@ struct Table {
         info.type = request.type;
         std::memcpy(info.name.data(), name, length);
         info.uid = request.uid;
-        records[count++] = info;
+        records[next] = info;
+        std::atomic_ref(count).store(next + 1, std::memory_order_release);
         request = info;
         return 0;
     }

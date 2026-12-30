@@ -155,7 +155,8 @@ struct ProbeMemory final : Memory {
 // PAC and register-only FP/SIMD operations.
 std::shared_ptr<PointerAuth> makeAuth(bool abi) { return std::make_shared<UnicornAuth>(abi); }
 
-int run(const Image& image, Bytes file, std::span<const std::string> args, const Mounts& paths) {
+int run(const Image& image, Bytes file, std::span<const std::string> args, const Mounts& paths,
+        std::vector<uint8_t>*) {
     ProbeMemory engine(paths, file, bool(image.cache));
     auto cpu = engine.guest;
     if (!paths.executable.empty()) engine.open(paths.executable);
@@ -200,6 +201,7 @@ int run(const Image& image, Bytes file, std::span<const std::string> args, const
             synchronization[current] = process.synchronization();
             requeue = !process.waiting();
         }
+        process.endWorkSlice();
         slice = quantum;
         for (;;) {
             auto wake = process.pollWaits([&](size_t id, Result result) {
@@ -218,17 +220,22 @@ int run(const Image& image, Bytes file, std::span<const std::string> args, const
                 if (!pthread) idle.erase(workerSlot);
                 auto worker = pthread ? process.startPthread() : process.startWorker();
                 probe_worker(cpu, worker.pc, worker.sp, worker.args.data());
+                process.beginWorkSlice();
                 if (image.trace && pthread)
                     std::fprintf(stderr, "pthread=%zu port=%llx\n", current, worker.args[1]);
                 if (image.trace && !pthread)
                     std::fprintf(stderr, "worker=%zu flags=%llx events=%llu\n", current, worker.args[4], worker.args[5]);
                 return;
             }
-            if (auto it = runnable(ready); it != ready.end()) {
+            auto it = std::find_if(ready.begin(), ready.end(), [&](size_t id) {
+                return process.canResume(id, wake);
+            });
+            if (it != ready.end()) {
                 select(*it);
                 ready.erase(it);
                 if (synchronization[current] != process.synchronization())
                     probe_pc(cpu, process.restartPC(probe_pc(cpu, 0)));
+                process.beginWorkSlice();
                 return;
             }
             if (workerSlot != idle.end()) wake = std::min(wake, process.nextTimer());

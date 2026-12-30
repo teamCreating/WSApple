@@ -1,0 +1,13 @@
+--- a/uc.c
++++ b/uc.c
+@@ -1776,6 +1776,10 @@
+             // will this remove EXEC permission?
+             if (((mr->perms & UC_PROT_EXEC) != 0) &&
+                 ((perms & UC_PROT_EXEC) == 0)) {
++                /* Invalidate while address translation can still read the old
++                 * executable mapping. Stopping the current PC alone leaves
++                 * other entry points reachable through cached branches. */
++                uc->uc_invalidate_tb(uc, addr, len);
+                 remove_exec = true;
+             }
+             mr->perms = perms;

@@ -4,6 +4,7 @@
 #pragma once
 #include "../vfs/files.hpp"
 #include "dnssd.hpp"
+#include "policy_session.hpp"
 #include <array>
 #include <bcrypt.h>
 #include <winsock2.h>
@@ -21,6 +22,9 @@ public:
                family == 30 && !std::memcmp(address + 8, loop6, sizeof loop6);
     }
 private:
+    // Policy sessions have their own syscall ABI. Keep the state on the
+    // open file description so dup() cannot shed a process lock.
+    PolicySession policy;
     struct Route {
         uint32_t index, flags, mtu;
     };
@@ -155,6 +159,113 @@ private:
         return out;
     }
 public:
+    static std::shared_ptr<Necp> policySession(PolicySession storage) {
+        auto session = std::make_shared<Necp>();
+        session->policy = std::move(storage);
+        return session;
+    }
+    const PolicySession& policyStorage() const { return policy; }
+
+    template<class P>
+    Result sessionAction(P& p, const std::array<uint64_t, 8>& a) {
+        using namespace idroid::darwin;
+        if (!policy.state) return {EINVAL_, true};
+        auto& state = *policy.state;
+        std::atomic_ref busy(state.busy);
+        static_assert(decltype(busy)::is_always_lock_free);
+        if (busy.exchange(1)) return {EAGAIN_, true};
+        struct Unlock {
+            std::atomic_ref<uint32_t> lock;
+            ~Unlock() { lock.store(0); }
+        } unlock{busy};
+        if (state.ownerPid && (state.ownerPid != p.ports.selfPid ||
+            state.ownerVersion != p.ports.kernel.auditVersion)) return {EPERM_, true};
+        auto& table = state.pending;
+        auto action = uint32_t(a[1]);
+        switch (action) {
+        case 1: { // POLICY_ADD
+            if (!a[3] || a[3] > PolicyTable::bytes || a[5] != 4) return {EINVAL_, true};
+            if (!state.nextId || table.count >= PolicyTable::capacity ||
+                table.used > PolicyTable::bytes - a[3]) return {ENOSPC_, true};
+            std::vector<uint8_t> input(a[3]);
+            if (!p.copyIn(a[2], input.data(), input.size())) return {EFAULT_, true};
+            auto length = uint32_t(input.size());
+            if (!validPolicyEnvelope(input.data(), length)) return {EINVAL_, true};
+            auto id = state.nextId;
+            if (!p.copyOut(a[4], &id, 4)) return {EFAULT_, true};
+            std::memcpy(table.payload + table.used, input.data(), length);
+            table.entries[table.count++] = {id, length};
+            table.used += length;
+            ++state.nextId;
+            return {0};
+        }
+        case 2: // POLICY_GET
+        case 3: { // POLICY_DELETE
+            if (a[3] != 4 || (action == 3 && (a[4] || a[5]))) return {EINVAL_, true};
+            uint32_t id;
+            if (!p.copyIn(a[2], &id, 4)) return {EFAULT_, true};
+            uint32_t offset = 0;
+            for (uint32_t i = 0; i < table.count; ++i) {
+                auto entry = table.entries[i];
+                if (entry.id != id) {
+                    offset += entry.length;
+                    continue;
+                }
+                auto data = table.payload + offset;
+                if (action == 2) {
+                    if (a[5] < entry.length) return {ERANGE_, true};
+                    if (!p.copyOut(a[4], data, entry.length)) return {EFAULT_, true};
+                } else {
+                    table.used -= entry.length;
+                    std::memmove(data, data + entry.length, table.used - offset);
+                    --table.count;
+                    for (; i < table.count; ++i) table.entries[i] = table.entries[i + 1];
+                }
+                return {0};
+            }
+            return {ENOENT_, true};
+        }
+        case 4: // POLICY_APPLY_ALL commits the guest snapshot only.
+            if (a[2] || a[3] || a[4] || a[5]) return {EINVAL_, true};
+            state.applied = table;
+            state.appliedPriority = state.priority;
+            return {0};
+        case 5: { // POLICY_LIST_ALL
+            if (a[2] || a[3]) return {EINVAL_, true};
+            if (a[5] < table.count * 9) return {ERANGE_, true};
+            uint8_t ids[PolicyTable::capacity * 9];
+            for (uint32_t i = 0; i < table.count; ++i) {
+                auto tlv = ids + i * 9;
+                tlv[0] = 5;
+                uint32_t length = 4;
+                std::memcpy(tlv + 1, &length, 4);
+                std::memcpy(tlv + 5, &table.entries[i].id, 4);
+            }
+            if (table.count && !p.copyOut(a[4], ids, table.count * 9)) return {EFAULT_, true};
+            return {0};
+        }
+        case 6: // POLICY_DELETE_ALL
+            if (a[2] || a[3] || a[4] || a[5]) return {EINVAL_, true};
+            table.count = table.used = 0;
+            return {0};
+        case 7: { // NECP_SESSION_ACTION_SET_SESSION_PRIORITY
+            uint32_t priority;
+            if (a[3] != sizeof priority || a[4] || a[5]) return {EINVAL_, true};
+            if (!p.copyIn(a[2], &priority, sizeof priority)) return {EFAULT_, true};
+            if (!priority || priority > 10) return {EINVAL_, true};
+            state.priority = priority;
+            return {0};
+        }
+        case 8: // NECP_SESSION_ACTION_LOCK_SESSION_TO_PROC
+            if (a[2] || a[3] || a[4] || a[5]) return {EINVAL_, true};
+            state.ownerPid = p.ports.selfPid;
+            state.ownerVersion = p.ports.kernel.auditVersion;
+            return {0};
+        default:
+            return {ENOTSUP_, true};
+        }
+    }
+
     bool unread() const {
         return std::any_of(clients.begin(), clients.end(), [](auto& item) { return item.second.unread; });
     }
@@ -163,6 +274,7 @@ public:
     template<class P>
     Result action(P& p, const std::array<uint64_t, 8>& a) {
         using namespace idroid::darwin;
+        if (policy.state) return {EINVAL_, true};
         auto op = uint32_t(a[1]);
         auto address = a[2], length = a[3], buf = a[4], size = a[5];
         if (op == copyInterface) {

@@ -5,6 +5,7 @@ typedef struct { double r, g, b, a; } Color;
 typedef struct { UInt x, y, z, width, height, depth; } Region;
 typedef struct { UInt x, y, z; } Origin;
 typedef struct { UInt width, height, depth; } Size;
+typedef struct { UInt size, align; } SizeAndAlign;
 typedef struct { UInt location, length; } ByteRange;
 typedef struct { double width, height; } LayerSize;
 typedef struct { double x, y, width, height, nearZ, farZ; } Viewport;
@@ -51,7 +52,7 @@ extern id dispatch_data_create(const void *, UInt, void *, void (^)(void));
 @property(copy) id frontFaceStencil, backFaceStencil;
 @end
 @interface MTLRenderPipelineDescriptor
-@property UInt depthAttachmentPixelFormat, stencilAttachmentPixelFormat;
+@property UInt depthAttachmentPixelFormat, stencilAttachmentPixelFormat, rasterSampleCount;
 + (instancetype)new;
 @property(readonly) id vertexDescriptor;
 @property(retain) id vertexFunction, fragmentFunction;
@@ -69,13 +70,13 @@ extern id dispatch_data_create(const void *, UInt, void *, void (^)(void));
 @end
 @interface MTLTextureDescriptor
 + (instancetype)texture2DDescriptorWithPixelFormat:(UInt)format width:(UInt)w height:(UInt)h mipmapped:(_Bool)m;
-@property UInt storageMode, usage, pixelFormat, textureType, arrayLength, depth, mipmapLevelCount;
+@property UInt storageMode, usage, pixelFormat, textureType, arrayLength, depth, mipmapLevelCount, sampleCount;
 @end
 @interface ColorAttachment
 @property UInt format, stride, offset, bufferIndex, writeMask, destinationRGBBlendFactor;
 @property(getter=isBlendingEnabled) _Bool blendingEnabled;
 @property UInt pixelFormat;
-@property(retain) id texture;
+@property(retain) id texture, resolveTexture;
 @property UInt loadAction, storeAction;
 @property Color clearColor;
 @property double clearDepth;
@@ -98,6 +99,14 @@ extern id dispatch_data_create(const void *, UInt, void *, void (^)(void));
 - (id)newFunctionWithName:(id)name;
 - (id)newFunctionWithName:(id)name constantValues:(id)values error:(id *)error;
 - (UInt)functionType;
+- (id)newComputePipelineStateWithFunction:(id)f error:(id *)error;
+- (id)computeCommandEncoder;
+- (void)setComputePipelineState:(id)state;
+- (void)setBuffer:(id)b offset:(UInt)o atIndex:(UInt)i;
+- (void)setBytes:(const void *)p length:(UInt)n atIndex:(UInt)i;
+- (void)setTexture:(id)t atIndex:(UInt)i;
+- (void)dispatchThreads:(Size)grid threadsPerThreadgroup:(Size)threads;
+- (void)dispatchThreadgroups:(Size)grid threadsPerThreadgroup:(Size)threads;
 - (id)newRenderPipelineStateWithDescriptor:(id)desc error:(id *)error;
 - (id)newDepthStencilStateWithDescriptor:(id)d;
 - (void)setDepthStencilState:(id)d;
@@ -111,6 +120,7 @@ extern id dispatch_data_create(const void *, UInt, void *, void (^)(void));
 - (void)setFragmentBytes:(const void *)bytes length:(UInt)length atIndex:(UInt)index;
 - (void)drawPrimitives:(UInt)type vertexStart:(UInt)start vertexCount:(UInt)count;
 - (UInt)registryID;
+- (_Bool)supportsTextureSampleCount:(UInt)n;
 - (id)newCommandQueue;
 - (id)newCommandQueueWithMaxCommandBufferCount:(UInt)count;
 - (id)newTextureWithDescriptor:(MTLTextureDescriptor *)desc;
@@ -120,6 +130,10 @@ extern id dispatch_data_create(const void *, UInt, void *, void (^)(void));
 - (id)newBufferWithBytes:(const void *)bytes length:(UInt)length options:(UInt)options;
 - (id)newBufferWithLength:(UInt)length options:(UInt)options;
 - (id)newHeapWithDescriptor:(MTLHeapDescriptor *)desc;
+- (id)newTextureLayoutWithDescriptor:(MTLTextureDescriptor *)desc isHeapOrBufferBacked:(_Bool)backed;
+- (SizeAndAlign)heapTextureSizeAndAlignWithDescriptor:(MTLTextureDescriptor *)desc;
+- (UInt)alignment;
+- (Size)copyGranularity;
 - (UInt)usedSize;
 - (UInt)heapOffset;
 - (id)heap;
@@ -157,6 +171,9 @@ extern id dispatch_data_create(const void *, UInt, void *, void (^)(void));
 - (_Bool)allowGPUOptimizedContents;
 - (_Bool)isSparse;
 - (id)parentTexture;
+- (UInt)parentRelativeLevel;
+- (id)newTextureViewWithPixelFormat:(UInt)format textureType:(UInt)type
+                             levels:(ByteRange)levels slices:(ByteRange)slices;
 - (UInt)resourceOptions;
 - (void)replaceRegion:(Region)r mipmapLevel:(UInt)level withBytes:(const void *)src bytesPerRow:(UInt)row;
 - (void)getBytes:(void *)dst bytesPerRow:(UInt)row bytesPerImage:(UInt)image fromRegion:(Region)r
@@ -193,6 +210,23 @@ static int buffers(id device) {
     [a release];
     [b release];
     if ([heap usedSize]) return 14;
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:10
+        width:4 height:4 mipmapped:1];
+    td.storageMode = 0;
+    td.usage = 1;
+    id layout = [device newTextureLayoutWithDescriptor:td isHeapOrBufferBacked:1];
+    id linear = [device newTextureLayoutWithDescriptor:td isHeapOrBufferBacked:0];
+    SizeAndAlign need = [device heapTextureSizeAndAlignWithDescriptor:td];
+    id texture = [heap newTextureWithDescriptor:td];
+    td.mipmapLevelCount = 1;
+    Size unit = [layout copyGranularity];
+    if (!texture || need.size != 32 || need.align != 16 || [heap usedSize] != need.size ||
+        [layout size] != need.size || [layout alignment] != need.align || [linear size] != 21 ||
+        unit.width != 1 || unit.height != 1 || unit.depth != 1) return 15;
+    [texture release];
+    [layout release];
+    [linear release];
+    if ([heap usedSize] || [device newTextureLayoutWithDescriptor:0 isHeapOrBufferBacked:1]) return 16;
     [heap release];
     return 0;
 }
@@ -407,6 +441,224 @@ static id shader(id device, const char *path, id name) {
     return function;
 }
 
+static int halfFloatTarget(id device, id queue) {
+    // Exercise the compositor's private 494x494 offscreen target, including
+    // the unaligned final row. Values outside [0,1] must survive the blit.
+    enum { side = 494, pitch = 8 * side, bytes = pitch * side };
+    MTLHeapDescriptor *hd = [MTLHeapDescriptor new];
+    hd.storageMode = 2;
+    hd.size = bytes;
+    id heap = [device newHeapWithDescriptor:hd];
+    [(id)hd release];
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:115
+        width:side height:side mipmapped:0];
+    td.storageMode = 2;
+    td.usage = 5;
+    id image = [heap newTextureWithDescriptor:td];
+    [heap release];
+    id out = [device newBufferWithLength:bytes options:0];
+    if (!image || !out) return 113;
+    MTLRenderPipelineDescriptor *desc = [MTLRenderPipelineDescriptor new];
+    id v = shader(device, "/App/render_small.metallib", @"render_small");
+    id f = shader(device, "/App/render_flat.metallib", @"render_flat");
+    desc.vertexFunction = v;
+    desc.fragmentFunction = f;
+    [v release];
+    [f release];
+    ColorAttachment *format = [[desc colorAttachments] objectAtIndexedSubscript:0];
+    format.pixelFormat = 115;
+    id pipeline = [device newRenderPipelineStateWithDescriptor:desc error:0];
+    [(id)desc release];
+    if (!pipeline) return 114;
+    MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
+    ColorAttachment *c = [[pass colorAttachments] objectAtIndexedSubscript:0];
+    c.texture = image;
+    c.loadAction = 2;
+    c.storeAction = 1;
+    id cmd = [queue commandBuffer];
+    id enc = [cmd renderCommandEncoderWithDescriptor:pass];
+    if (!enc) return 115;
+    float pos[] = {-1, -1, 4, 4}, color[] = {1.5f, -0.25f, 0.125f, 0.5f};
+    [enc setRenderPipelineState:pipeline];
+    [enc setVertexBytes:pos length:sizeof pos atIndex:0];
+    [enc setFragmentBytes:color length:sizeof color atIndex:0];
+    [enc drawPrimitives:3 vertexStart:0 vertexCount:3];
+    [enc endEncoding];
+    id copy = [cmd blitCommandEncoder];
+    [copy copyFromTexture:image sourceSlice:0 sourceLevel:0 sourceOrigin:(Origin){0}
+        sourceSize:(Size){side,side,1} toBuffer:out destinationOffset:0
+        destinationBytesPerRow:pitch destinationBytesPerImage:bytes];
+    [copy endEncoding];
+    [cmd commit];
+    [cmd waitUntilCompleted];
+    if ([cmd status] != 4) return 116;
+    uint64_t *data = [out contents];
+    for (unsigned i = 0; i < side * side; ++i)
+        if (data[i] != 0x38003000b4003e00ULL) return 117;
+    [out release];
+    [image release];
+    [pipeline release];
+    return 0;
+}
+
+static int resolvePass(id device, id queue, UInt samples) {
+    if (![device supportsTextureSampleCount:samples] || [device supportsTextureSampleCount:3]) return 121;
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:81
+        width:8 height:8 mipmapped:0];
+    td.storageMode = 0;
+    td.usage = 5;
+    id image = [device newTextureWithDescriptor:td];
+    td.textureType = 4;
+    td.storageMode = 3;
+    td.sampleCount = samples;
+    td.usage = 4;
+    id color = [device newTextureWithDescriptor:td];
+    td.pixelFormat = 250;
+    id depth = [device newTextureWithDescriptor:td];
+    if (!image || !color || !depth || [color sampleCount] != samples) return 122;
+    MTLRenderPipelineDescriptor *desc = [MTLRenderPipelineDescriptor new];
+    desc.rasterSampleCount = samples;
+    desc.depthAttachmentPixelFormat = 250;
+    ColorAttachment *format = [[desc colorAttachments] objectAtIndexedSubscript:0];
+    format.pixelFormat = 81;
+    id v = shader(device, "/App/render_small.metallib", @"render_small");
+    id f = shader(device, "/App/render_flat.metallib", @"render_flat");
+    desc.vertexFunction = v;
+    desc.fragmentFunction = f;
+    [v release];
+    [f release];
+    id pipeline = [device newRenderPipelineStateWithDescriptor:desc error:0];
+    [(id)desc release];
+    if (!pipeline) return 123;
+    MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
+    ColorAttachment *c = [[pass colorAttachments] objectAtIndexedSubscript:0];
+    c.texture = color;
+    c.loadAction = c.storeAction = 2;
+    c.clearColor = (Color){0,0,0,1};
+    pass.depthAttachment.texture = depth;
+    pass.depthAttachment.loadAction = 2;
+    pass.depthAttachment.storeAction = 0;
+    pass.depthAttachment.clearDepth = 1;
+    id cmd = [queue commandBuffer];
+    if ([cmd renderCommandEncoderWithDescriptor:pass]) return 124;
+    c.resolveTexture = image;
+    id enc = [cmd renderCommandEncoderWithDescriptor:pass];
+    if (!enc) return 125;
+    float pos[] = {-.375f, -1, 4, 4}, red[] = {.5f, 0, 0, 1};
+    [enc setRenderPipelineState:pipeline];
+    [enc setVertexBytes:pos length:sizeof pos atIndex:0];
+    [enc setFragmentBytes:red length:sizeof red atIndex:0];
+    [enc drawPrimitives:3 vertexStart:0 vertexCount:3];
+    [enc endEncoding];
+    [cmd commit];
+    [cmd waitUntilCompleted];
+    if ([cmd status] != 4) return 126;
+    uint8_t pixels[64][4] = {0};
+    [image getBytes:pixels bytesPerRow:32 fromRegion:(Region){0,0,0,8,8,1} mipmapLevel:0];
+    for (int i = 0; i < 64; ++i) {
+        int expected = i % 8 < 2 ? 0 : i % 8 == 2 ? 137 : 188;
+        int delta = pixels[i][2] - expected;
+        if (pixels[i][0] || pixels[i][1] || pixels[i][3] != 255 || delta < -2 || delta > 2) return 127;
+    }
+    [pipeline release];
+    [depth release];
+    [color release];
+    [image release];
+    return 0;
+}
+
+static int compute(id device, id queue) {
+    id add = shader(device, "/App/compute_add.metallib", @"add_one");
+    id write = shader(device, "/App/compute_texwrite.metallib", @"tex_write");
+    id first = [device newComputePipelineStateWithFunction:add error:0];
+    id second = [device newComputePipelineStateWithFunction:write error:0];
+    [add release];
+    [write release];
+    if (!first || !second) return 101;
+    id tmp = [device newBufferWithLength:20 options:0];
+    id out = [device newBufferWithLength:16 options:0];
+    MTLTextureDescriptor *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:70
+        width:3 height:2 mipmapped:0];
+    desc.usage = 3;
+    desc.storageMode = 0;
+    id image = [device newTextureWithDescriptor:desc];
+    if (!tmp || !out || !image) return 102;
+    id commands = [queue commandBuffer];
+    id enc = [commands computeCommandEncoder];
+    if (!enc) return 103;
+    uint32_t input[] = {7, 8, 9, 10};
+    [enc setComputePipelineState:first];
+    [enc setBuffer:tmp offset:4 atIndex:0];
+    [enc setBytes:input length:sizeof input atIndex:1];
+    input[0] = 0;
+    [enc dispatchThreads:(Size){4,1,1} threadsPerThreadgroup:(Size){4,1,1}];
+    [enc setBuffer:out offset:0 atIndex:0];
+    [enc setBuffer:tmp offset:4 atIndex:1];
+    [enc dispatchThreadgroups:(Size){1,1,1} threadsPerThreadgroup:(Size){4,1,1}];
+    [enc setComputePipelineState:second];
+    [enc setTexture:image atIndex:0];
+    [enc dispatchThreads:(Size){3,2,1} threadsPerThreadgroup:(Size){2,1,1}];
+    [enc endEncoding];
+    [second release];
+    uint32_t *scratch = [tmp contents];
+    scratch[0] = 42;
+    [commands commit];
+    [commands waitUntilCompleted];
+    if ([commands status] != 4 || scratch[0] != 42) return 104;
+    for (unsigned i = 0; i < 4; ++i)
+        if (scratch[i+1] != 8+i || ((uint32_t *)[out contents])[i] != 9+i) return 105;
+    uint32_t pixels[6] = {0};
+    [image getBytes:pixels bytesPerRow:12 fromRegion:(Region){0,0,0,3,2,1} mipmapLevel:0];
+    for (unsigned i = 0; i < 6; ++i)
+        if (pixels[i] != (0xff800000u | (i/3 << 8) | i%3)) return 106;
+    // An incomplete binding must fail without touching the destination.
+    id bad = [queue commandBufferWithUnretainedReferences];
+    id incomplete = [bad computeCommandEncoder];
+    [incomplete setComputePipelineState:first];
+    [incomplete setBuffer:out offset:0 atIndex:0];
+    [incomplete dispatchThreads:(Size){4,1,1} threadsPerThreadgroup:(Size){4,1,1}];
+    [incomplete endEncoding];
+    [bad commit];
+    if ([bad status] != 5 || ((uint32_t *)[out contents])[0] != 9) return 107;
+    id suballocated = [queue commandBuffer];
+    id next = [suballocated computeCommandEncoder];
+    id shared = [device newBufferWithLength:32 options:0];
+    [next setComputePipelineState:first];
+    [next setBuffer:shared offset:16 atIndex:0];
+    [next setBuffer:shared offset:0 atIndex:1];
+    [next dispatchThreads:(Size){4,1,1} threadsPerThreadgroup:(Size){4,1,1}];
+    [next endEncoding];
+    uint32_t *data = [shared contents];
+    if (!data) return 108;
+    for (unsigned i = 0; i < 4; ++i) data[i] = 40+i;
+    [suballocated commit];
+    [suballocated waitUntilCompleted];
+    if ([suballocated status] != 4) return 109;
+    for (unsigned i = 0; i < 4; ++i)
+        if (data[i] != 40+i || data[i+4] != 41+i) return 110;
+    [shared release];
+    desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:70 width:2 height:2 mipmapped:1];
+    desc.usage = 1;
+    desc.storageMode = 0;
+    id chain = [device newTextureWithDescriptor:desc];
+    id view = [chain newTextureViewWithPixelFormat:70 textureType:2
+        levels:(ByteRange){1,1} slices:(ByteRange){0,1}];
+    if (!chain || [view parentTexture] != chain || [view parentRelativeLevel] != 1 ||
+        [chain newTextureViewWithPixelFormat:70 textureType:2 levels:(ByteRange){2,1} slices:(ByteRange){0,1}])
+        return 111;
+    uint32_t pixel = 0xff554433, readback = 0;
+    [chain replaceRegion:(Region){0,0,0,1,1,1} mipmapLevel:1 withBytes:&pixel bytesPerRow:4];
+    [chain release];
+    [view getBytes:&readback bytesPerRow:4 fromRegion:(Region){0,0,0,1,1,1} mipmapLevel:0];
+    if (pixel != readback) return 112;
+    [view release];
+    [first release];
+    [tmp release];
+    [out release];
+    [image release];
+    return 0;
+}
+
 static int indexedDepth(id device, id queue, MTLRenderPipelineDescriptor *desc) {
     desc.depthAttachmentPixelFormat = desc.stencilAttachmentPixelFormat = 260;
     id pipeline = [device newRenderPipelineStateWithDescriptor:desc error:0];
@@ -574,6 +826,10 @@ static int compileShaders(id device, id *result) {
              " texture2d<float> b [[texture(3)]], sampler t [[sampler(3)]]) {"
              " float2 uv=float2(1.25f,0.5f); float4 v=a.sample(s,uv);"
              " return float4(v.r,v.g,b.sample(t,uv).b,v.a); }\n"
+             "fragment float4 sparseSample(texture2d<float> a [[texture(0)]], sampler s [[sampler(0)]],"
+             " texture2d<float> b [[texture(11)]]) {"
+             " float2 uv=float2(0.5f); float4 v=a.sample(s,uv);"
+             " return float4(v.r,v.g,b.sample(s,uv).b,v.a); }\n"
              "fragment half4 sampleHalf(texture2d<half> tex [[texture(0)]], sampler s [[sampler(0)]])"
              " { return tex.sample(s, float2(0.25f)); }\n\0"
             options:options error:0];
@@ -783,6 +1039,73 @@ static int draw(id device, id queue, int variant, id library) {
         if (out[y][x] != expected) return 57;
     }
     [texture release];
+    return 0;
+}
+
+// Keep the sampler and texture 0 live throughout. The middle draw must still
+// run, with a zero blue channel from the backend's null texture descriptor.
+static int sparseSamples(id device, id queue, id library) {
+    MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
+    id vertex = [library newFunctionWithName:@"triangle"];
+    id fragment = [library newFunctionWithName:@"sparseSample"];
+    pd.vertexFunction = vertex;
+    pd.fragmentFunction = fragment;
+    ColorAttachment *format = [[pd colorAttachments] objectAtIndexedSubscript:0];
+    format.pixelFormat = 80;
+    id pipeline = [device newRenderPipelineStateWithDescriptor:pd error:0];
+    [vertex release];
+    [fragment release];
+    [(id)pd release];
+    MTLSamplerDescriptor *sd = [MTLSamplerDescriptor new];
+    id sampler = [device newSamplerStateWithDescriptor:sd];
+    [(id)sd release];
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:80
+        width:1 height:1 mipmapped:0];
+    td.storageMode = 0;
+    td.usage = 1;
+    id sources[3];
+    uint32_t colors[] = {0xffff0000, 0xff0000ff, 0xff00007f};
+    for (int i = 0; i < 3; ++i) {
+        sources[i] = [device newTextureWithDescriptor:td];
+        if (!sources[i]) return 130;
+        [sources[i] replaceRegion:(Region){0,0,0,1,1,1} mipmapLevel:0 withBytes:&colors[i] bytesPerRow:4];
+    }
+    td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:80 width:3 height:1 mipmapped:0];
+    td.storageMode = 0;
+    td.usage = 4;
+    id target = [device newTextureWithDescriptor:td];
+    MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
+    ColorAttachment *color = [[pass colorAttachments] objectAtIndexedSubscript:0];
+    color.texture = target;
+    color.loadAction = 2;
+    color.storeAction = 1;
+    color.clearColor = (Color){0,1,0,1};
+    id cmd = [queue commandBuffer];
+    id enc = [cmd renderCommandEncoderWithDescriptor:pass];
+    if (!pipeline || !sampler || !target || !enc) return 131;
+    [enc setRenderPipelineState:pipeline];
+    float shape[] = {-1,-1,4,4};
+    [enc setVertexBytes:shape length:sizeof shape atIndex:0];
+    [enc setFragmentTexture:sources[0] atIndex:0];
+    [enc setFragmentSamplerState:sampler atIndex:0];
+    id sequence[] = {sources[1], 0, sources[2]};
+    for (UInt i = 0; i < 3; ++i) {
+        [enc setScissorRect:(Scissor){i,0,1,1}];
+        [enc setFragmentTexture:sequence[i] atIndex:11];
+        [enc drawPrimitives:3 vertexStart:0 vertexCount:3];
+    }
+    [enc endEncoding];
+    [cmd commit];
+    if ([cmd status] != 4) return 132;
+    uint32_t pixels[3] = {};
+    [target getBytes:pixels bytesPerRow:sizeof pixels fromRegion:(Region){0,0,0,3,1,1} mipmapLevel:0];
+    [target release];
+    for (int i = 0; i < 3; ++i) [sources[i] release];
+    [sampler release];
+    [pipeline release];
+    if (pixels[0] != 0xffff00ff || pixels[1] != 0xffff0000 || pixels[2] != 0xffff007f) return 133;
+    const char result[] = "Sparse texture bind, nil and rebind passed\n";
+    write(1, result, sizeof result - 1);
     return 0;
 }
 
@@ -1117,6 +1440,13 @@ int main(void) {
         id device = MTLCreateSystemDefaultDevice();
         if (!device || ![device registryID]) return 1;
         if (getenv("IUWP_BENCH_DRAWABLE")) return measureDrawable(device);
+        if (getenv("IUWP_TEST_OFFSCREEN")) {
+            id queue = [device newCommandQueue];
+            int status = compute(device, queue);
+            if (!status) status = resolvePass(device, queue, 2);
+            if (!status) status = resolvePass(device, queue, 4);
+            return status ? status : halfFloatTarget(device, queue);
+        }
         int error = buffers(device);
         if (error) return error;
         id queue = [device newCommandQueueWithMaxCommandBufferCount:8];
@@ -1220,6 +1550,7 @@ int main(void) {
         if (error) return error;
         for (int variant = 0; variant <= 6 && !error; ++variant)
             error = draw(device, queue, variant, library);
+        if (!error) error = sparseSamples(device, queue, library);
         if (!error) error = residentColor(device, queue, library);
         if (!error) error = stageReuse(device, queue, library);
         [library release];

@@ -1,10 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 #include "inbox.hpp"
+#include "boot_memory.hpp"
+#include <optional>
 #include "kernel/darwin.h"
 #include "kernel/path.h"
 #include <bcrypt.h>
+#include <chrono>
 #include <cstring>
+#include <functional>
 #include <map>
 #include <winioctl.h>
 
@@ -65,7 +69,7 @@ inline int inspect(HANDLE handle, BY_HANDLE_FILE_INFORMATION& info, bool require
 // object. Callers can truncate or rename the validated handle afterwards.
 inline int open(HANDLE parent, std::wstring_view name, DWORD access, ULONG disposition,
                 ULONG options, DWORD share, HANDLE& result, BY_HANDLE_FILE_INFORMATION& info,
-                bool* created = nullptr, bool requireUnique = false) {
+                bool* created = nullptr, bool requireUnique = false, bool writeThrough = false) {
     if (!parent || !inbox::component(name) || device(name)) return EACCES_;
     if (disposition != FILE_OPEN && disposition != FILE_OPEN_IF && disposition != FILE_CREATE) return EINVAL_;
     if (options && options != FILE_DIRECTORY_FILE && options != FILE_NON_DIRECTORY_FILE) return EINVAL_;
@@ -77,7 +81,7 @@ inline int open(HANDLE parent, std::wstring_view name, DWORD access, ULONG dispo
     HANDLE handle = nullptr;
     auto rc = NtCreateFile(&handle, access | FILE_READ_ATTRIBUTES | SYNCHRONIZE, &attrs, &status, nullptr,
         FILE_ATTRIBUTE_NORMAL, share, disposition, options | FILE_OPEN_REPARSE_POINT |
-        FILE_SYNCHRONOUS_IO_NONALERT, nullptr, 0);
+        FILE_SYNCHRONOUS_IO_NONALERT | (writeThrough ? FILE_WRITE_THROUGH : 0), nullptr, 0);
     // RtlNtStatusToDosError collapses STATUS_FILE_IS_A_DIRECTORY into
     // ERROR_ACCESS_DENIED, losing Darwin's distinction between the two.
     if (rc == NTSTATUS(0xC00000BA)) return EISDIR_;
@@ -101,6 +105,7 @@ class MountRoots {
         // Do not pin individual frameworks, app resources or failed lookups.
         inbox::Entry system, library, frameworks, privateFrameworks, featureFlags, cryptexes;
         inbox::Entry os, osSystem, osLibrary;
+        inbox::Entry applications, coreServices, extensionKit, extensions;
     };
     std::map<std::filesystem::path, Root> roots;
 public:
@@ -112,7 +117,7 @@ public:
             roots.erase(it);
             return EACCES_;
         }
-        if (!firmware || !path.starts_with("System/")) return 0;
+        if (!firmware) return 0;
         auto descend = [&](inbox::Entry& entry, std::wstring_view name) {
             if (!entry.handle) {
                 BY_HANDLE_FILE_INFORMATION info{};
@@ -123,6 +128,8 @@ public:
             path.remove_prefix(name.size() + 1);
             return 0;
         };
+        if (path.starts_with("Applications/")) return descend(root.applications, L"Applications");
+        if (!path.starts_with("System/")) return 0;
         if (int e = descend(root.system, L"System")) return e;
         if (path.starts_with("Cryptexes/")) {
             if (int e = descend(root.cryptexes, L"Cryptexes")) return e;
@@ -138,6 +145,13 @@ public:
         if (path.starts_with("PrivateFrameworks/")) return descend(root.privateFrameworks, L"PrivateFrameworks");
         if (path.starts_with("Frameworks/")) return descend(root.frameworks, L"Frameworks");
         if (path.starts_with("FeatureFlags/")) return descend(root.featureFlags, L"FeatureFlags");
+        // LaunchServices repeatedly probes each bundle during a cold scan.
+        // Stop at the collection so bundle changes and misses remain visible.
+        if (path.starts_with("CoreServices/")) return descend(root.coreServices, L"CoreServices");
+        if (path.starts_with("ExtensionKit/Extensions/")) {
+            if (int e = descend(root.extensionKit, L"ExtensionKit")) return e;
+            return descend(root.extensions, L"Extensions");
+        }
         return 0;
     }
     void clear() { roots.clear(); }
@@ -154,15 +168,85 @@ inline bool sceneName(std::wstring_view name, wchar_t separator) {
            id.find_first_not_of(L"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-") == id.npos;
 }
 
-inline bool sceneAlias(std::wstring_view name) {
-    // Windows may assign SCENEI~1.APP or a shorter hashed stem. Do not
-    // accept an 8.3 alias as a second name for a mapped component.
+// These are guest leaf names, never NT streams. Keep the host spelling
+// inaccessible to direct guest lookup, just like SplashBoard snapshots.
+inline constexpr std::string_view photoCaches = "mobile/Media/PhotoData/Caches";
+inline constexpr std::string_view chronoIcons = "mobile/Library/chronod/icons";
+inline bool databaseMarker(std::wstring_view leaf, wchar_t separator) {
+    constexpr std::wstring_view prefix = L"CreateDatabase_";
+    if (!leaf.starts_with(prefix)) return false;
+    auto stamp = leaf.substr(prefix.size());
+    // yyyyMMdd-HHmmss±HH:mm
+    if (stamp.size() != 21 || stamp[8] != L'-' || (stamp[15] != L'+' && stamp[15] != L'-') ||
+        stamp[18] != separator) return false;
+    for (size_t i = 0; i < stamp.size(); ++i)
+        if (i != 8 && i != 15 && i != 18 && (stamp[i] < L'0' || stamp[i] > L'9')) return false;
+    return true;
+}
+
+// The Chrono identifier is a tagged, length-prefixed bundle ID, also
+// used in the hidden sibling written by the atomic-save path.
+inline size_t chronoIconLength(std::wstring_view leaf, bool host) {
+    const bool temporary = leaf.starts_with(L'.');
+    if (temporary) leaf.remove_prefix(1);
+    if (leaf.size() < 10) return 0;
+    if (host) {
+        if (!leaf.starts_with(L"SC\uf03aIC")) return 0;
+    } else if (!leaf.starts_with(L"\u01ac\1") || leaf.substr(3, 2) != L"::") return 0;
+    if (temporary) {
+        auto suffix = leaf.substr(leaf.size() - 7);
+        if (suffix.front() != L'-' ||
+            suffix.find_first_not_of(L"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz", 1) != suffix.npos)
+            return 0;
+        leaf.remove_suffix(7);
+    }
+    if (leaf.size() <= 10 || !leaf.ends_with(L".heic")) return 0;
+    auto id = leaf.substr(5, leaf.size() - 10);
+    return id.size() < 32 && (host || leaf[2] == id.size()) && id.starts_with(L"com.apple.") &&
+           id.back() != L'.' && id.find(L"..") == id.npos &&
+           id.find_first_not_of(L"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-") == id.npos ? id.size() : 0;
+}
+
+inline bool decodeCacheName(std::string_view directory, std::wstring_view leaf, std::wstring& out) {
+    if (directory == photoCaches && leaf.starts_with(L"SC\uf03a") && databaseMarker(leaf.substr(3), sceneSeparator)) {
+        out = leaf.substr(3);
+        out[out.size() - 3] = L':';
+        return true;
+    }
+    if (directory != chronoIcons) return false;
+    auto length = chronoIconLength(leaf, true);
+    if (!length) return false;
+    out = leaf;
+    size_t i = leaf.front() == L'.';
+    out.replace(i, 5, L"\u01ac\1?::");
+    out[i + 2] = wchar_t(length);
+    return true;
+}
+
+inline bool mappedAlias(std::wstring_view name) {
+    // Every mapped name uses the same SC prefix (after any leading dot).
+    // Block both SCENEI~1.APP and shorter hashed 8.3 aliases.
     auto stem = name.substr(0, name.find(L'.'));
     auto tilde = stem.find(L'~');
     return stem.size() <= 8 && tilde != stem.npos && tilde >= 2 && tilde + 1 < stem.size() &&
            CompareStringOrdinal(stem.data(), 2, L"SC", 2, TRUE) == CSTR_EQUAL &&
            stem.find_first_not_of(L"0123456789", tilde + 1) == stem.npos;
 }
+
+using DirectoryCheck = std::function<int(HANDLE, const BY_HANDLE_FILE_INFORMATION&, bool)>;
+
+// One synchronous file operation on the guest execution thread. The
+// caller owns the record and emits it after the syscall trace is complete.
+struct RenameTiming {
+    using Clock = std::chrono::steady_clock;
+    Clock::time_point last{};
+    unsigned long long source = 0, target = 0, commit = 0, cleanup = 0;
+    void mark(unsigned long long& stage) {
+        auto now = Clock::now();
+        stage = std::chrono::duration_cast<std::chrono::microseconds>(now - last).count();
+        last = now;
+    }
+};
 
 struct Path {
     std::deque<inbox::Entry> chain;
@@ -173,9 +257,10 @@ struct Path {
     explicit Path(bool systemData = false) : systemData(systemData) {}
 
     int resolve(const std::filesystem::path& home, std::string_view relative,
-                MountRoots* pinned = nullptr, bool firmware = false) {
+                MountRoots* pinned = nullptr, bool firmware = false, const DirectoryCheck& check = {}) {
         if (home.empty() || home.relative_path().empty() || relative.empty()) return EACCES_;
         if (relative.size() >= idroid::path::kMax) return ENAMETOOLONG_;
+        const auto directory = relative.substr(0, relative.rfind('/'));
         if (pinned) {
             if (int e = pinned->acquire(home, firmware, relative, parent)) return e;
         } else {
@@ -191,8 +276,13 @@ struct Path {
             if (!n) return GetLastError() == ERROR_INSUFFICIENT_BUFFER ? ENAMETOOLONG_ : EINVAL_;
             leaf.assign(wide, n);
             if (systemData) {
-                if (leaf.find(sceneSeparator) != leaf.npos || sceneAlias(leaf)) return EACCES_;
+                if (leaf.find(sceneSeparator) != leaf.npos || mappedAlias(leaf)) return EACCES_;
                 if (sceneName(leaf, L':')) leaf[7] = sceneSeparator;
+                else if (sep == relative.npos && directory == photoCaches && databaseMarker(leaf, L':')) {
+                    leaf[leaf.size() - 3] = sceneSeparator;
+                    leaf.insert(0, L"SC\uf03a");
+                } else if (sep == relative.npos && directory == chronoIcons && chronoIconLength(leaf, false))
+                    leaf.replace(leaf.front() == L'.' ? 1 : 0, 5, L"SC\uf03aIC");
             }
             if (!inbox::component(leaf) || device(leaf)) return EACCES_;
             if (sep == relative.npos) return 0;
@@ -202,6 +292,10 @@ struct Path {
             BY_HANDLE_FILE_INFORMATION info{};
             if (int e = open(parent, leaf, FILE_TRAVERSE, FILE_OPEN, FILE_DIRECTORY_FILE,
                              FILE_SHARE_READ | FILE_SHARE_WRITE, child.handle, info)) return e;
+            if (check) {
+                const bool last = relative.find('/', sep + 1) == relative.npos;
+                if (int e = check(child.handle, info, last)) return e;
+            }
             parent = child.handle;
             relative.remove_prefix(sep + 1);
         }
@@ -210,16 +304,18 @@ struct Path {
 
 struct Item : inbox::Entry {
     BY_HANDLE_FILE_INFORMATION info{};
-    int lookup(const Path& path, bool probe = false) {
-        return mutations::open(path.parent, path.leaf, probe ? 0 : DELETE, FILE_OPEN, 0,
+    int lookup(const Path& path, bool probe = false, bool preserveBirth = false) {
+        DWORD access = probe ? 0 : DELETE | (preserveBirth ? FILE_WRITE_ATTRIBUTES : 0);
+        return mutations::open(path.parent, path.leaf, access, FILE_OPEN, 0,
                                FILE_SHARE_READ | FILE_SHARE_WRITE | (probe ? FILE_SHARE_DELETE : 0), handle, info);
     }
     bool directory() const { return info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY; }
 };
 
-inline int remove(const std::filesystem::path& home, std::string_view path, bool directory, bool systemData) {
+inline int remove(const std::filesystem::path& home, std::string_view path, bool directory, bool systemData,
+                  const DirectoryCheck& check = {}, MountRoots* roots = nullptr) {
     Path p(systemData);
-    if (int e = p.resolve(home, path)) return e;
+    if (int e = p.resolve(home, path, roots, false, check)) return e;
     Item item;
     if (int e = item.lookup(p)) return e;
     if (item.directory() != directory) return directory ? ENOTDIR_ : EISDIR_;
@@ -248,16 +344,24 @@ inline int dataRmdir(const std::filesystem::path& home, std::string_view path, b
 }
 
 inline int dataRename(const std::filesystem::path& home, std::string_view from,
-                      std::string_view to, bool exclusive = false, bool swap = false, bool systemData = false) {
+                      std::string_view to, bool exclusive = false, bool swap = false, bool systemData = false,
+                      const mutations::DirectoryCheck& check = {},
+                      const mutations::DirectoryCheck& addFile = {},
+                      const mutations::DirectoryCheck& addDirectory = {}, mutations::MountRoots* roots = nullptr,
+                      mutations::RenameTiming* timing = nullptr,
+                      BootMemory* metadata = nullptr) {
     using namespace idroid::darwin;
+    if (timing) timing->last = mutations::RenameTiming::Clock::now();
     mutations::Path oldPath(systemData), newPath(systemData);
-    if (int e = oldPath.resolve(home, from)) return e;
+    if (int e = oldPath.resolve(home, from, roots, false, check)) return e;
     mutations::Item source, target;
-    if (int e = source.lookup(oldPath)) return e;
+    if (int e = source.lookup(oldPath, false, metadata != nullptr)) return e;
     if (from == to) return 0;
     if (source.directory() && to.starts_with(from) && to.size() > from.size() && to[from.size()] == '/')
         return EINVAL_;
-    if (int e = newPath.resolve(home, to)) return e;
+    if (timing) timing->mark(timing->source);
+    const auto& add = source.directory() ? addDirectory : addFile;
+    if (int e = newPath.resolve(home, to, roots, false, add ? add : check)) return e;
     int probe = target.lookup(newPath, true);
     if (probe && probe != ENOENT_) return probe;
     // Darwin checks for a missing swap target before exchanging names.
@@ -270,6 +374,11 @@ inline int dataRename(const std::filesystem::path& home, std::string_view from,
                     source.info.nFileIndexLow == target.info.nFileIndexLow;
         if (exclusive && !same) return EEXIST_;
         if (source.directory() != target.directory()) return source.directory() ? ENOTDIR_ : EISDIR_;
+        if (check && add && !same) {
+            BY_HANDLE_FILE_INFORMATION info{};
+            if (!GetFileInformationByHandle(newPath.parent, &info)) return mutations::error();
+            if (int e = check(newPath.parent, info, true)) return e;
+        }
     }
     // The destination is a single leaf relative to a pinned handle. Replace
     // atomically, preserving open descriptors on the old destination.
@@ -283,8 +392,25 @@ inline int dataRename(const std::filesystem::path& home, std::string_view from,
     // The Win32 wrapper rejects a non-null RootDirectory. Pass the
     // directory handle to the NT API and keep the entire lookup relative.
     IO_STATUS_BLOCK status{};
+    if (timing) timing->mark(timing->target);
+    // All directory checks above may acquire the metadata lock themselves.
+    // Serialize just the rename and birth-time correction with guest opens.
+    std::optional<BootMemory::FileLock> lock;
+    if (metadata && !source.directory()) {
+        lock.emplace(*metadata);
+        if (!lock->owner) return EAGAIN_;
+    }
     auto rc = mutations::setFileInformation(source.handle, &status, rename,
         sizeof(FILE_RENAME_INFO) + rename->FileNameLength, mutations::renameInformationEx);
+    if (NT_SUCCESS(rc) && lock) {
+        // Even a currently absent target may still be in NTFS's tunnel cache.
+        // Never reopen by name or transfer the old destination's permissions.
+        BY_HANDLE_FILE_INFORMATION actual{};
+        if (!GetFileInformationByHandle(source.handle, &actual)) return EIO_;
+        if (CompareFileTime(&source.info.ftCreationTime, &actual.ftCreationTime) &&
+            !mutations::txswap::preserveOwnerKey(source.handle, source.info)) return EIO_;
+    }
+    if (timing) timing->mark(timing->commit);
     return NT_SUCCESS(rc) ? 0 : mutations::error(RtlNtStatusToDosError(rc));
 }
 } // namespace iuwp

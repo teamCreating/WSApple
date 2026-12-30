@@ -2,6 +2,8 @@
 package main
 
 import (
+	"bytes"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -18,12 +20,53 @@ type pathSample struct {
 func (s *pathSample) Lookup(path string) (apfs.Entry, error) {
 	s.lookedUp = true
 	switch path {
+	case "missing":
+		return apfs.Entry{}, errors.New("APFS path component missing: missing")
+	case "Phone.app/General.loctable", "Phone.app/Second.loctable":
+		return regular(filepath.Base(path), 3), nil
 	case "System/version.plist":
 		return regular("version.plist", 2), nil
 	case "alias":
 		return apfs.Entry{Type: uint16(types.DT_LNK)}, nil
 	}
 	return s.sampleDir.Lookup(path)
+}
+
+func TestExplicitLocalizationTables(t *testing.T) {
+	src := &pathSample{sampleDir: sampleDir{
+		{Name: "zh_CN.lproj", Type: uint16(types.DT_DIR)},
+		regular("unrequested", 2),
+	}}
+	dest := t.TempDir()
+	if err := extractPaths(src, []string{"Phone.app/General.loctable", "Phone.app/Second.loctable"}, dest); err != nil {
+		t.Fatal(err)
+	}
+	app := filepath.Join(dest, "Phone.app")
+	if info, err := os.Stat(filepath.Join(app, "zh_CN.lproj")); err != nil || !info.IsDir() {
+		t.Fatal(info, err)
+	}
+	if _, err := os.Stat(filepath.Join(app, "unrequested")); !os.IsNotExist(err) {
+		t.Fatal("extracted an unrequested file")
+	}
+}
+
+func TestAvailablePaths(t *testing.T) {
+	src := new(pathSample)
+	dest := t.TempDir()
+	var absent bytes.Buffer
+	paths := []string{"missing", "System/version.plist"}
+	if extractPaths(src, paths, dest) == nil {
+		t.Fatal("strict extraction accepted a missing path")
+	}
+	if err := extractAvailable(src, paths, dest, &absent); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(dest, "System/version.plist")); err != nil || absent.String() != "missing\n" {
+		t.Fatal(err, absent.String())
+	}
+	if extractAvailable(src, []string{"alias"}, dest, &absent) == nil {
+		t.Fatal("accepted a symlink")
+	}
 }
 
 func TestExtractPaths(t *testing.T) {

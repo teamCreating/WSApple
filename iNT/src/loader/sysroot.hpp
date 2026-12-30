@@ -38,6 +38,57 @@ inline std::filesystem::path systemCache(const std::filesystem::path& root, std:
     }
     throw std::runtime_error("no ARM64 dyld shared cache in system directory");
 }
+inline std::shared_ptr<const std::vector<uint8_t>> readSystemInterpreterCached(const std::filesystem::path& path) {
+    struct CachedInterpreter {
+        std::filesystem::path path;
+        SharedCache::FileIdentity identity{};
+        std::shared_ptr<const std::vector<uint8_t>> bytes;
+    };
+    thread_local std::optional<CachedInterpreter> cached;
+    auto handle = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                              nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (handle == INVALID_HANDLE_VALUE)
+        return std::make_shared<std::vector<uint8_t>>(readImage(path));
+    std::unique_ptr<void, decltype(&CloseHandle)> guard(handle, CloseHandle);
+    BY_HANDLE_FILE_INFORMATION info{};
+    if (GetFileType(handle) != FILE_TYPE_DISK || !GetFileInformationByHandle(handle, &info))
+        return std::make_shared<std::vector<uint8_t>>(readImage(path));
+    if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) {
+        guard.reset();
+        return std::make_shared<std::vector<uint8_t>>(readImage(path));
+    }
+    SharedCache::FileIdentity actual{info.dwVolumeSerialNumber, info.nFileIndexHigh, info.nFileIndexLow,
+                                     info.nFileSizeHigh, info.nFileSizeLow, info.ftLastWriteTime};
+    if (cached && cached->path == path && cached->identity == actual) return cached->bytes;
+    uint64_t size = (uint64_t(info.nFileSizeHigh) << 32) | info.nFileSizeLow;
+    if (size > maxMapped) throw std::runtime_error("cannot open image or file exceeds memory budget");
+    auto bytes = std::make_shared<std::vector<uint8_t>>(static_cast<size_t>(size));
+    DWORD read = 0;
+    if (size && (!ReadFile(handle, bytes->data(), DWORD(bytes->size()), &read, nullptr) || read != bytes->size()))
+        throw std::runtime_error("cannot read image");
+    *bytes = selectImage(std::move(*bytes));
+    cached = CachedInterpreter{path, actual, bytes};
+    return bytes;
+}
+
+inline std::vector<uint8_t> readSystemInterpreter(const std::filesystem::path& path) {
+    return *readSystemInterpreterCached(path);
+}
+
+inline std::shared_ptr<SharedCache> openSystemCache(const std::filesystem::path& path, bool reuse) {
+    if (!reuse) return std::make_shared<SharedCache>(path);
+    struct CachedSharedCache {
+        std::filesystem::path path;
+        std::shared_ptr<SharedCache> cache;
+    };
+    thread_local std::optional<CachedSharedCache> cached;
+    if (cached && cached->path == path && cached->cache->matchesMainFile(path))
+        return cached->cache->clone();
+    auto created = std::make_shared<SharedCache>(path);
+    cached = CachedSharedCache{path, created};
+    return created->clone();
+}
+
 // Windowed and headless launches share the same read-only system directory.
 inline void prepareSystem(Image& image, std::vector<uint8_t>& bytes, Mounts& paths) {
     if (!paths.sysroot.empty()) {
@@ -47,8 +98,15 @@ inline void prepareSystem(Image& image, std::vector<uint8_t>& bytes, Mounts& pat
             paths.interpreter = systemInterpreter(paths.sysroot, image.interpreter);
         if (paths.cache.empty()) paths.cache = systemCache(paths.sysroot, paths.cacheName);
     }
-    if (!paths.cache.empty()) image.cache = std::make_shared<SharedCache>(paths.cache);
-    if (!paths.interpreter.empty()) loadInterpreter(image, bytes, readImage(paths.interpreter));
+    const bool reuse = paths.systemMode();
+    if (!paths.cache.empty()) image.cache = openSystemCache(paths.cache, reuse);
+    if (!paths.interpreter.empty()) {
+        if (reuse) {
+            loadSystemInterpreter(image, readSystemInterpreterCached(paths.interpreter));
+        } else {
+            loadInterpreter(image, bytes, readImage(paths.interpreter));
+        }
+    }
     if (image.arm64e || image.interpreterArm64e || image.cache)
         image.auth = makeAuth(!image.viaDyld || image.arm64e);
     if (image.cache) image.cache->auth = image.auth;

@@ -16,8 +16,10 @@ extern void setQueue(void *, void *, void *) __asm__("_objc_msgSend");
 extern void setPriority(void *, void *, unsigned long) __asm__("_objc_msgSend");
 extern unsigned long priority(void *, void *) __asm__("_objc_msgSend");
 extern unsigned long alignment(void *, void *, unsigned long) __asm__("_objc_msgSend");
+extern _Bool supportsCount(void *, void *, unsigned long) __asm__("_objc_msgSend");
 extern void *createArchive(void *, void *, void *, void **) __asm__("_objc_msgSend");
 extern void *newTexture(void *, void *, void *) __asm__("_objc_msgSend");
+extern void *newLayout(void *, void *, void *, _Bool) __asm__("_objc_msgSend");
 extern void *stringWithUTF8(void *, void *, const char *) __asm__("_objc_msgSend");
 extern void setConstant(void *, void *, const void *, unsigned long, void *) __asm__("_objc_msgSend");
 extern void *objectAt(void *, void *, unsigned long) __asm__("_objc_msgSend");
@@ -43,6 +45,11 @@ extern void sendVoid(void *, void *) __asm__("_objc_msgSend");
 extern void addHandler(void *, void *, void *) __asm__("_objc_msgSend");
 typedef void (^ReleaseBytes)(void *, unsigned long);
 extern void *borrow(void *, void *, void *, unsigned long, unsigned long, ReleaseBytes) __asm__("_objc_msgSend");
+extern void *importTexture(void *, void *, void *, unsigned long, void *, ReleaseBytes) __asm__("_objc_msgSend");
+extern void layoutWrite(void *, void *, const void *, uint64_t, uint64_t, uint64_t, void *,
+                        uint64_t, uint64_t, Region) __asm__("_objc_msgSend");
+extern void layoutRead(void *, void *, const void *, uint64_t, uint64_t, Region, void *,
+                       uint64_t, uint64_t, uint64_t) __asm__("_objc_msgSend");
 extern void *view(void *, void *, void *, unsigned long, unsigned long) __asm__("_objc_msgSend");
 extern void *linearView(void *, void *, void *, unsigned long, unsigned long, unsigned long) __asm__("_objc_msgSend");
 
@@ -71,6 +78,72 @@ static void releaseMapped(void *context, void *p, unsigned long n) {
     (void)context;
     releases += p == mapped && n == sizeof mapped ? 1 : 10;
 }
+struct ReleaseBlock {
+    void *isa;
+    unsigned flags, reserved;
+    void (*invoke)(void *, void *, unsigned long);
+    const unsigned long *descriptor;
+};
+static ReleaseBytes releaseBlock(struct ReleaseBlock *block) {
+    static const unsigned long descriptor[] = {0, sizeof(struct ReleaseBlock)};
+    *block = (struct ReleaseBlock){&_NSConcreteStackBlock, 0, 0, releaseMapped, descriptor};
+    block->invoke = ptrauth_auth_and_resign(block->invoke, ptrauth_key_function_pointer, 0,
+                                            ptrauth_key_asia, (uintptr_t)&block->invoke);
+    return (ReleaseBytes)block;
+}
+
+static int checkATX(void *device) {
+    static uint8_t page[16385] __attribute__((aligned(16384)));
+    void *desc = objc_msgSend(objc_getClass("MTLTextureDescriptor"), sel_registerName("new"));
+    setPriority(desc, sel_registerName("setWidth:"), 7);
+    setPriority(desc, sel_registerName("setHeight:"), 5);
+    setPriority(desc, sel_registerName("setPixelFormat:"), 204);
+    setPriority(desc, sel_registerName("setUsage:"), 1);
+    void *layout = newLayout(device, sel_registerName("newTextureLayoutWithDescriptor:isHeapOrBufferBacked:"), desc, 0);
+    if (!layout || priority(layout, sel_registerName("size")) != 16384 ||
+        priority(layout, sel_registerName("alignment")) != 16384) return 0;
+    __builtin_memset(page, 0xff, sizeof page);
+    setQueue(layout, sel_registerName("initializeTextureMemory:"), page);
+    if (page[0] || page[16383] || page[16384] != 0xff) return 0;
+    // A cropped ASTC edge, two rows of two blocks, with padding and offsets.
+    Region r = {0, 0, 0, 7, 5, 1};
+    void *put = sel_registerName("copyFromLinearBytes:linearOffset:linearBytesPerRow:linearBytesPerImage:"
+                                 "toTextureMemory:textureSlice:textureLevel:textureRegion:");
+    void *get = sel_registerName("copyFromTextureMemory:textureSlice:textureLevel:textureRegion:"
+                                 "toLinearBytes:linearOffset:linearBytesPerRow:linearBytesPerImage:");
+    uint8_t input[80], out[80] = {};
+    for (unsigned i = 0; i < sizeof input; ++i) input[i] = i + 1;
+    layoutWrite(layout, put, input, 4, 40, 0, page, 0, 0, r);
+    if (page[0] != 5 || page[31] != 36 || page[32] != 45 || page[63] != 76 || page[64]) return 0;
+    layoutWrite(layout, put, input, 0, 31, 0, page, 0, 0, r);
+    layoutWrite(layout, put, input, UINT64_MAX, 40, 0, page, 0, 0, r);
+    layoutWrite(layout, put, input, 0, 40, 0, page, 1, 0, r);
+    layoutWrite(layout, put, input, 0, 40, 0, page, 0, 1, r);
+    layoutWrite(layout, put, input, 0, 40, 0, page, 0, 0, (Region){1,0,0,6,5,1});
+    setQueue(layout, sel_registerName("finalizeTextureMemory:"), page);
+    layoutRead(layout, get, page, 0, 0, r, out, 2, 40, 0);
+    if (out[1] || out[2] != 5 || out[33] != 36 || out[34] || out[42] != 45 ||
+        out[73] != 76 || out[74] || page[64] || page[16384] != 0xff) return 0;
+    objc_release(layout);
+
+    // Failure leaves ownership with the caller. A successful import aliases
+    // the supplied mapping, survives purge requests and releases exactly once.
+    struct ReleaseBlock block;
+    ReleaseBytes release = releaseBlock(&block);
+    int before = releases;
+    void *create = sel_registerName("newTextureWithBytesNoCopy:length:descriptor:deallocator:");
+    if (importTexture(device, create, mapped, 63, desc, release)) return 0;
+    void *texture = importTexture(device, create, mapped, 64, desc, release);
+    objc_release(desc);
+    if (!texture || releases != before) return 0;
+    mapped[0] = 17;
+    mapped[63] = 49;
+    alignment(texture, sel_registerName("setPurgeableState:"), 4);
+    replace(texture, sel_registerName("replaceRegion:mipmapLevel:withBytes:bytesPerRow:"), r, 0, input, 32);
+    readBytes(texture, sel_registerName("getBytes:bytesPerRow:fromRegion:mipmapLevel:"), out, 32, r, 0);
+    objc_release(texture);
+    return out[0] == 17 && out[63] == 49 && mapped[0] == 17 && releases == before + 1;
+}
 static int checkHeapTexture(void *device) {
     void *hd = objc_msgSend(objc_getClass("MTLHeapDescriptor"), sel_registerName("new"));
     setPriority(hd, sel_registerName("setStorageMode:"), 0);
@@ -85,6 +158,11 @@ static int checkHeapTexture(void *device) {
     setPriority(desc, sel_registerName("setUsage:"), 1);
     setPriority(desc, sel_registerName("setStorageMode:"), 0);
     void *allocate = sel_registerName("newTextureWithDescriptor:");
+    void *layout = newLayout(device, sel_registerName("newTextureLayoutWithDescriptor:isHeapOrBufferBacked:"),
+                             desc, 1);
+    if (!layout || priority(layout, sel_registerName("size")) != 2048 ||
+        priority(layout, sel_registerName("alignment")) != 16) return 0;
+    objc_release(layout);
     void *first = newTexture(heap, allocate, desc);
     void *second = newTexture(heap, allocate, desc);
     if (!first || !second || newTexture(heap, allocate, desc) ||
@@ -120,18 +198,9 @@ static int checkBufferView(void *device) {
         alignment(owned, purge, 4) != 3 || contents[63] || alignment(owned, purge, 2) != 4) return 0;
     objc_release(owned);
     // Exercise copying a caller-owned stack block, as in IconServices.
-    struct Block {
-        void *isa;
-        unsigned flags, reserved;
-        void (*invoke)(void *, void *, unsigned long);
-        const unsigned long *descriptor;
-    };
-    static const unsigned long descriptor[] = {0, sizeof(struct Block)};
-    struct Block block = {&_NSConcreteStackBlock, 0, 0, releaseMapped, descriptor};
-    block.invoke = ptrauth_auth_and_resign(block.invoke, ptrauth_key_function_pointer, 0,
-                                           ptrauth_key_asia, (uintptr_t)&block.invoke);
+    struct ReleaseBlock block;
     void *buffer = borrow(device, sel_registerName("newBufferWithBytesNoCopy:length:options:deallocator:"),
-                          mapped, sizeof mapped, 0, (ReleaseBytes)&block);
+                          mapped, sizeof mapped, 0, releaseBlock(&block));
     void *desc = objc_msgSend(objc_getClass("MTLTextureDescriptor"), sel_registerName("new"));
     if (!buffer || !desc) return 0;
     setPriority(desc, sel_registerName("setWidth:"), 2);
@@ -252,6 +321,7 @@ int main(void) {
     if (!device) return 3;
     if (!checkTextures(device)) return 11;
     if (!checkBufferView(device)) return 12;
+    if (!checkATX(device)) return 26;
     if (!checkHeapTexture(device)) return 16;
     if (!checkNamedConstants()) return 15;
     void *name = objc_msgSend(device, sel_registerName("name"));
@@ -276,6 +346,18 @@ int main(void) {
                  objc_msgSend(queue, sel_registerName("completionQueue")) == &_dispatch_main_q;
     objc_release(queue);
     void *error = 0;
+    void *amplification = sel_registerName("supportsVertexAmplificationCount:");
+    if (supportsCount(device, amplification, 0) || !supportsCount(device, amplification, 1) ||
+        supportsCount(device, amplification, 2)) return 20;
+    void *missing = createArchive(device, sel_registerName("newDefaultLibraryWithBundle:error:"), 0, &error);
+    if (missing || !error || priority(error, sel_registerName("code")) != 6) return 21;
+    // This probe's main bundle contains no default.metallib.
+    if (objc_msgSend(device, sel_registerName("newDefaultLibrary"))) return 23;
+    void *pipeline = sel_registerName("newPipelineLibraryWithFilePath:error:");
+    error = 0;
+    if (createArchive(device, pipeline, 0, &error) || !error ||
+        priority(error, sel_registerName("code")) != 6 || createArchive(device, pipeline, 0, 0)) return 22;
+    error = 0;
     void *value = createArchive(device, sel_registerName("newBinaryArchiveWithDescriptor:error:"), 0, &error);
     void *linear = sel_registerName("minimumLinearTextureAlignmentForPixelFormat:");
     void *buffer = sel_registerName("minimumTextureBufferAlignmentForPixelFormat:");

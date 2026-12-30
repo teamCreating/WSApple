@@ -67,6 +67,24 @@ fn duplicate(src: HANDLE, file: HANDLE, dst: HANDLE) -> Kr<HANDLE> {
 }
 
 impl Kernel {
+    // Local supervisor only. A private pipe never selects a Windows PID or
+    // supplies the coordinator's own handle table as a fallback.
+    pub fn bind_boot_file_worker(&self, root: u64, pid: u32, version: u32, process: OwnedHandle) -> Kr<()> {
+        let mut state = self.state.lock().unwrap();
+        if state.stopped || pid <= 1 || !state.tasks.get(&root).is_some_and(|t|
+            t.boot_system && t.boot_audit.is_some_and(|a| a.pid == 1)) {
+            return Err(INVALID_RIGHT);
+        }
+        let task = state.tasks.values_mut().find(|t| t.boot_system && t.boot_image.parent == Some(root)
+            && t.boot_audit.is_some_and(|a| (a.pid, a.version) == (pid, version)))
+            .ok_or(INVALID_RIGHT)?;
+        if task.boot_file_worker.is_some() || task.worker.is_some() {
+            return Err(INVALID_RIGHT);
+        }
+        task.boot_file_worker = Some(process);
+        Ok(())
+    }
+
     pub(crate) fn attach_worker(&self, stream: &TcpStream, access: Access) -> Id {
         self.attach_process(worker(stream), access)
     }
@@ -102,9 +120,14 @@ impl State {
             .ok_or(INVALID_RIGHT)
     }
 
+    fn file_worker(&self, t: Id) -> Kr<HANDLE> {
+        self.tasks[&t].boot_file_worker.as_ref().map(AsRawHandle::as_raw_handle)
+            .map_or_else(|| self.worker(t), Ok)
+    }
+
     pub(super) fn make_fileport(&mut self, t: Id, info: FdSnapshot, raw: Option<usize>) -> Kr<u32> {
         let file = if let Some(raw) = raw {
-            let h = duplicate(self.worker(t)?, raw as HANDLE, unsafe {
+            let h = duplicate(self.file_worker(t)?, raw as HANDLE, unsafe {
                 GetCurrentProcess()
             })?;
             let file = unsafe { OwnedHandle::from_raw_handle(h) };
@@ -132,7 +155,7 @@ impl State {
             Some(duplicate(
                 unsafe { GetCurrentProcess() },
                 file.as_raw_handle(),
-                self.worker(t)?,
+                self.file_worker(t)?,
             )? as usize)
         } else {
             None
@@ -160,15 +183,21 @@ impl State {
             .collect();
         for task in self.tasks.values() {
             for id in task.stashed() {
-                dead.remove(id);
+                if dead.remove(id) && dead.is_empty() {
+                    return;
+                }
             }
             for id in task.space.names.values().filter_map(Right::object) {
-                dead.remove(&id);
+                if dead.remove(&id) && dead.is_empty() {
+                    return;
+                }
             }
         }
         for msg in self.ports.values().flat_map(|p| &p.queue) {
             for (_, right) in &msg.transfers {
-                dead.remove(&right.id);
+                if dead.remove(&right.id) && dead.is_empty() {
+                    return;
+                }
             }
         }
         self.kill(dead);

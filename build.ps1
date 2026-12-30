@@ -6,6 +6,7 @@ param(
     [switch]$Arm64,
     [string]$Sysroot,
     [switch]$Library,
+    [switch]$Launcher,
     [switch]$Bridge,
     [switch]$SystemGpu,
     [ValidateRange(1, 32)][int]$Jobs = 4,
@@ -13,6 +14,11 @@ param(
     [string]$CargoHome
 )
 $ErrorActionPreference = 'Stop'
+if ($Launcher) {
+    if ($Arm64 -or $Target -eq 'WSM') { throw 'The WinUI launcher requires iNT x64.' }
+    $Bridge = $true
+    $SystemGpu = $true
+}
 if ($Target -eq 'WSM' -and ($Sysroot -or $Library -or $Bridge -or $SystemGpu)) {
     throw 'The selected iNT build options require -Target iNT or All.'
 }
@@ -41,7 +47,11 @@ if ($Target -in 'All', 'iNT') {
         Invoke-WorkspaceBuild 'iNT/tools/wsm/phase3/build.ps1' ($rust + @(
             '-RuntimeOnly', '-OutputDirectory', "$PSScriptRoot/iNT/build"))
     }
-    & "$PSScriptRoot/iNT/build.ps1" -Test:$Test -Arm64:$Arm64 -Library:$Library -SystemGpu:$SystemGpu -Sysroot $Sysroot
+    & "$PSScriptRoot/iNT/build.ps1" -Test:$Test -Arm64:$Arm64 -Library:$Library -Launcher:$Launcher -SystemGpu:$SystemGpu -Sysroot $Sysroot
+    if ($Launcher) {
+        Invoke-WorkspaceBuild 'iNT/tools/build-firmware.ps1' @()
+        Invoke-WorkspaceBuild 'launcher/build.ps1' @()
+    }
 }
 if ($Target -eq 'All' -and $Test) {
     # Verify the shared ABI before the larger Cargo instruction suite.

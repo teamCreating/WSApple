@@ -3,8 +3,8 @@
 # Keep native flags (including WSM's standalone --) out of parameter binding.
 $ErrorActionPreference = 'Stop'
 $Platform = $args[0]
-if ($Platform -notin 'ios', 'ipa', 'macos') {
-    throw 'Usage: ./wsapple.ps1 <ios|ipa|macos> [native arguments...]'
+if ($Platform -notin 'ios', 'ipa', 'system-ipa', 'macos') {
+    throw 'Usage: ./wsapple.ps1 <ios|ipa|system-ipa|macos> [native arguments...]'
 }
 $start = [Diagnostics.ProcessStartInfo]::new()
 $start.UseShellExecute = $false
@@ -18,6 +18,16 @@ switch ($Platform) {
     'ipa' {
         $start.FileName = "$PSScriptRoot/iNT/.venv/Scripts/python.exe"
         $start.ArgumentList.Add("$PSScriptRoot/iNT/tools/ipa.py")
+    }
+    'system-ipa' {
+        $venvPython = "$PSScriptRoot/iNT/.venv/Scripts/python.exe"
+        if (Test-Path -LiteralPath $venvPython -PathType Leaf) {
+            $start.FileName = $venvPython
+        } else {
+            $fallbackPython = Get-Command python -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+            $start.FileName = if ($fallbackPython) { $fallbackPython.Source } else { $venvPython }
+        }
+        $start.ArgumentList.Add("$PSScriptRoot/iNT/tools/system_ipa.py")
     }
     'macos' {
         $start.FileName = & "$PSScriptRoot/tools/wsm/host-path.ps1" $PSScriptRoot
@@ -34,11 +44,48 @@ $private = Get-Content -LiteralPath "$PSScriptRoot/iNT/tools/session-variables.t
 foreach ($key in $private + @('WSM_SESSION_JOB', 'WSM_PHASE5', 'IUWP_PRIVATE_APP_GROUP')) {
     [void]$start.Environment.Remove($key)
 }
-for ($index = 1; $index -lt $args.Count; ++$index) { $start.ArgumentList.Add($args[$index]) }
-$child = [Diagnostics.Process]::Start($start)
+$profileIndex = -1
+$policy = $null
+if ($Platform -eq 'ios' -and $args[1] -ceq '--boot') {
+    $profileIndex = [Array]::IndexOf($args, '--service-profile')
+    $dataIndex = [Array]::IndexOf($args, '--system-data')
+    $serviceProfile = if ($profileIndex -ge 0) { $args[$profileIndex + 1] } else { 'idroid' }
+    if ($serviceProfile -notin 'full', 'idroid' -or ($args -ceq '--service-profile').Count -gt 1 -or
+        ($profileIndex -ge 0 -and $args -ccontains '--service-policy')) {
+        throw 'Use one --service-profile idroid or --service-profile full.'
+    }
+    if ($serviceProfile -eq 'idroid' -and $args -cnotcontains '--service-policy') {
+        $rootIndex = [Array]::IndexOf($args, '--sysroot')
+        if ($rootIndex -lt 0 -or $dataIndex -lt 0 -or !$args[$rootIndex + 1] -or !$args[$dataIndex + 1] -or
+            ($args -ceq '--sysroot').Count -ne 1 -or
+            ($args -ceq '--system-data').Count -ne 1) {
+            throw 'Use ios --boot --sysroot ROOT --system-data SEPARATE_DATA or explicitly select --service-profile full.'
+        }
+        $python = "$PSScriptRoot/iNT/.venv/Scripts/python.exe"
+        if (!(Test-Path -LiteralPath $python -PathType Leaf)) { $python = 'python' }
+        $file = Join-Path ([IO.Path]::GetTempPath()) "wsapple-$([Guid]::NewGuid()).tsv"
+        & $python -B "$PSScriptRoot/iNT/tests/idroid_services.py" $args[$rootIndex + 1] --prepare-session $args[$dataIndex + 1] --policy-file $file
+        if ($LASTEXITCODE -ne 0) { throw 'Could not prepare iDroid. Existing full volumes require --service-profile full.' }
+        $policy = $file
+    } elseif ($dataIndex -ge 0 -and $args[$dataIndex + 1] -and
+              (Test-Path -LiteralPath (Join-Path $args[$dataIndex + 1] 'iUWP/ios-service-profile'))) {
+        throw 'This data volume requires the default iDroid profile.'
+    }
+}
 try {
+    for ($index = 1; $index -lt $args.Count; ++$index) {
+        if ($index -eq $profileIndex) { ++$index; continue }
+        $start.ArgumentList.Add($args[$index])
+        if ($index -eq 1 -and $policy) {
+            $start.ArgumentList.Add('--service-policy')
+            $start.ArgumentList.Add($policy)
+            if ($args -cnotcontains '--idle-exit') { $start.ArgumentList.Add('--idle-exit') }
+        }
+    }
+    $child = [Diagnostics.Process]::Start($start)
     $child.WaitForExit()
     exit $child.ExitCode
 } finally {
-    $child.Dispose()
+    if ($child) { $child.Dispose() }
+    if ($policy) { Remove-Item -LiteralPath $policy -ErrorAction SilentlyContinue }
 }

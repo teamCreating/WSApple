@@ -2,6 +2,7 @@
 #include "execution/dispatch.hpp"
 #include "darwin/process.hpp"
 #include "execution/unicorn_auth.hpp"
+#include "launchd_xpc.hpp"
 #include <exception>
 #include <chrono>
 #include <cstdlib>
@@ -9,6 +10,11 @@
 #include <memory>
 
 extern "C" void iuwp_clrex(uc_engine*);
+extern "C" void iuwp_rearm_write(uc_engine*, uint64_t, uint64_t);
+#if defined(__x86_64__) || defined(_M_X64)
+extern "C" int32_t iuwp_svc_registers(uc_engine*, uint64_t[8]);
+extern "C" void iuwp_svc_result(uc_engine*, uint64_t, bool, bool, uint32_t);
+#endif
 extern "C" uint32_t* iuwp_attach_budget(uc_engine*, uint32_t, uint64_t, uint64_t, bool);
 extern "C" void iuwp_bind_poll(uc_engine*, uc_cb_hookcode_t, void*);
 extern "C" void iuwp_translation_stats(uc_engine*, uint64_t[3]);
@@ -143,20 +149,50 @@ class Engine final : public Memory {
     // timer thread. Wall times can include host preemption. Scheduler
     // time includes waits and emulation includes interrupts and translation.
     std::chrono::steady_clock::time_point nextBootSample = std::chrono::steady_clock::time_point::max();
-    void recordBootSample() const noexcept {
+    // The PID 1 samples cover completed invokes only. Do not attribute a
+    // later scheduler wait or a reply on another thread to the sending trap.
+    struct TrapCost { uint64_t calls = 0, total = 0, peak = 0; };
+    bool firstBootClock = false;
+    bool profileTraps = false, profileLsd = false, profileProvider = false;
+    uint64_t imageBudget = 0;
+    std::map<int32_t, TrapCost> bootTraps;
+    void recordBootSample() noexcept {
         FILETIME created{}, exited{}, kernel{}, user{};
         if (!GetProcessTimes(GetCurrentProcess(), &created, &exited, &kernel, &user)) return;
         auto ticks = [](FILETIME t) { return (uint64_t(t.dwHighDateTime) << 32) | t.dwLowDateTime; };
         auto ms = [](uint64_t nanos) { return (unsigned long long)(nanos / 1'000'000); };
         const auto now = ns();
         const auto& t = cpuTiming;
+        // Process-wide counters include soft faults and non-disk I/O.
+        // Sample only at the existing liveness interval, never per trap.
+        char hostStats[256]{};
+        PROCESS_MEMORY_COUNTERS memory{};
+        IO_COUNTERS io{};
+        if (GetProcessMemoryInfo(GetCurrentProcess(), &memory, sizeof memory) &&
+            GetProcessIoCounters(GetCurrentProcess(), &io)) {
+            std::snprintf(hostStats, sizeof hostStats,
+                          " faults=%lu resident_kib=%llu read_bytes=%llu write_bytes=%llu other_ops=%llu",
+                          memory.PageFaultCount, (unsigned long long)(memory.WorkingSetSize >> 10),
+                          io.ReadTransferCount, io.WriteTransferCount, io.OtherOperationCount);
+        }
         std::fprintf(stderr, "\niUWPBootCpu host=%lu elapsed_ms=%llu process_cpu_ms=%llu emu_ms=%llu "
-                    "translation_ms=%llu interrupt_ms=%llu scheduler_ms=%llu wait_ms=%llu blocks=%llu pages=%zu tlb_fills=%llu\n",
+                    "translation_ms=%llu interrupt_ms=%llu scheduler_ms=%llu wait_ms=%llu blocks=%llu pages=%zu tlb_fills=%llu%s\n",
                     GetCurrentProcessId(), ms(now - t.start),
                     (unsigned long long)((ticks(kernel) + ticks(user)) / 10000),
                     ms(t.emu + (t.emuStart ? now - t.emuStart : 0)), ms(t.translation[0]),
                     ms(t.interrupts), ms(t.scheduler), ms(t.waits),
-                    (unsigned long long)t.translation[1], slotCount, (unsigned long long)t.tlbFills);
+                    (unsigned long long)t.translation[1], slotCount, (unsigned long long)t.tlbFills, hostStats);
+        if (profileLsd)
+            std::fprintf(stderr, "iUWPLsdBudget end_ms=%llu charged=%llu\n", ms(now - t.start),
+                         (unsigned long long)(imageBudget - remainingInstructions));
+        for (auto& [number, cost] : bootTraps) {
+            if (!cost.calls) continue;
+            std::fprintf(stderr, "%s end_ms=%llu trap=%d calls=%llu total_us=%llu peak_us=%llu\n",
+                         profileLsd ? "iUWPLsdTrap" : profileProvider ? "iUWPProviderTrap" : "iUWPInitTrap",
+                         ms(now - t.start), int(number), (unsigned long long)cost.calls,
+                         (unsigned long long)(cost.total / 1000), (unsigned long long)(cost.peak / 1000));
+            cost = {};
+        }
     }
 
     // Use just the controlled UIKit marker names. Keep guest text, addresses
@@ -208,7 +244,14 @@ class Engine final : public Memory {
     static constexpr size_t chunkPages = 1024;
     using SlotChunk = std::array<uint32_t, chunkPages>;
     std::vector<std::unique_ptr<SlotChunk>> slots;
-    size_t slotCount = 0;
+    size_t slotCount = 0, sharedSlots = 0;
+    struct CacheView {
+        system_process::Handle reader;
+        system_process::View view;
+        uint64_t physical = 0;
+    };
+    std::map<uint64_t, CacheView> cacheViews;
+    uint64_t sharedFloor = 0;
     uint64_t slotAddress(uint64_t page) const {
         const auto index = page / kPage - cache->base() / kPage;
         const auto& chunk = slots.at(index / chunkPages);
@@ -249,12 +292,16 @@ class Engine final : public Memory {
     bool stoppedForSuspend = false;
 
     void setResult(Result result) {
+#if defined(__x86_64__) || defined(_M_X64)
+        iuwp_svc_result(uc, result.value, result.error, result.second.has_value(), result.second.value_or(0));
+#else
         // Commit the optional second result only when the trap defines it.
         static constexpr int bank[] = {UC_ARM64_REG_X0, UC_ARM64_REG_NZCV, UC_ARM64_REG_X1};
         uint64_t flags = (reg(UC_ARM64_REG_NZCV) & ~carry) | (result.error ? carry : 0);
         uint64_t second = result.second.value_or(0);
         void* values[] = {&result.value, &flags, &second};
         check(uc_reg_write_batch(uc, bank, values, result.second ? 3 : 2));
+#endif
     }
 
     // Keep held threads in place, including those with a completed IPC wait.
@@ -264,6 +311,7 @@ class Engine final : public Memory {
 
     uint64_t schedule() {
         using Clock = std::chrono::steady_clock;
+        process.endWorkSlice();
         auto reason = std::exchange(action, Switch::none);
         bool requeue = false;
         // Defer the save until we know whether another runnable thread won.
@@ -293,20 +341,26 @@ class Engine final : public Memory {
         if (requeue) ready.push_back(current);
         for (;;) {
             if (process.newPthread()) break;
+            auto beforeWorkTimers = next;
             if (runnable(idle) != idle.end()) {
                 if ((service || reason != Switch::rotate || process.nextTimer() <= Clock::now()) && process.workPending())
                     break;
                 // Sampling sockets and vnode watches advances their deadlines.
                 next = std::min(next, process.nextTimer());
             }
-            if (auto it = runnable(ready); it != ready.end()) {
+            auto it = std::find_if(ready.begin(), ready.end(), [&](size_t id) {
+                return process.canResume(id, beforeWorkTimers);
+            });
+            next = std::min(next, beforeWorkTimers);
+            if (it != ready.end()) {
                 if (live && *it != current) contexts[current].save(uc);
                 return resume(next, it, live && *it == current);
             }
             if (closing()) return 0;
             const auto waitStart = cpuTiming.start ? ns() : 0;
             Clock::time_point requested{};
-            process.waitForEvent(next, deadline, bool(cancelled), frames ? &requested : nullptr);
+            if (system_process::bufferedWorkerTrace) std::fflush(stderr);
+            process.waitForEvent(next, deadline, bool(cancelled), frames ? &requested : nullptr, beforeWorkTimers);
             if (waitStart) {
                 auto end = ns();
                 cpuTiming.waits += end - waitStart;
@@ -340,6 +394,7 @@ class Engine final : public Memory {
         if (trace && !pthread) std::fprintf(stderr, "worker=%zu flags=%llx events=%llu\n", current,
             (unsigned long long)call.args[4], (unsigned long long)call.args[5]);
         quantumLeft = 65536;
+        process.beginWorkSlice();
         return call.pc;
     }
 
@@ -358,7 +413,8 @@ class Engine final : public Memory {
             setResult(*saved.resumed);
             saved.resumed.reset();
         }
-        quantumLeft = ready.empty() && next == Clock::time_point::max() ? 0 : 65536;
+        const bool limited = process.beginWorkSlice();
+        quantumLeft = !limited && ready.empty() && next == Clock::time_point::max() ? 0 : 65536;
         auto pc = reg(UC_ARM64_REG_PC);
         return saved.synchronization == process.synchronization() ? pc : process.restartPC(pc);
     }
@@ -474,11 +530,12 @@ class Engine final : public Memory {
     }
 
     void mapCache(uint64_t base, uint64_t length, Bytes data) {
-        auto next = cache->base() + slotCount * kPage;
+        auto next = cache->base() + (slotCount - sharedSlots) * kPage;
         if (next + length > physicalEnd) {
             // Keep physical regions few even when hundreds of unrelated
             // framework pages are faulted in during the same launch.
-            auto end = std::min(cache->end(), next + std::max<uint64_t>(length, 1 << 20));
+            auto end = std::min(sharedFloor ? sharedFloor : cache->end(),
+                                next + std::max<uint64_t>(length, 1 << 20));
             if (end < next + length) throw std::runtime_error("shared cache slot overflow");
             check(uc_mem_map(uc, physicalEnd, end - physicalEnd, UC_PROT_ALL));
             physicalEnd = end;
@@ -489,7 +546,7 @@ class Engine final : public Memory {
             if (!chunk) chunk = std::make_unique<SlotChunk>();
             auto& slot = (*chunk)[index % chunkPages];
             if (slot || slotCount >= UINT32_MAX) throw std::runtime_error("invalid shared cache slot");
-            slot = uint32_t(++slotCount);
+            slot = uint32_t(++slotCount - sharedSlots);
         }
         if (!data.empty()) check(uc_mem_write(uc, next, data.data(), data.size()));
     }
@@ -583,8 +640,12 @@ class Engine final : public Memory {
         auto pc = reg(UC_ARM64_REG_PC) - 4;
         read(pc, &instruction, sizeof instruction);
         if (instruction != wsapple::abi::svc_instruction) throw std::runtime_error("expected Darwin svc #0x80");
-        auto number = int32_t(reg(UC_ARM64_REG_X16));
         Args args{};
+#if defined(__x86_64__) || defined(_M_X64)
+        static_assert(std::tuple_size_v<Args> == 8);
+        auto number = iuwp_svc_registers(uc, args.data());
+#else
+        auto number = int32_t(reg(UC_ARM64_REG_X16));
         // Both Mach clock traps take no arguments. Still run normal trap bookkeeping.
         if (number != -3 && number != -4) {
             // Read the entire Darwin argument bank in one Unicorn API call.
@@ -598,9 +659,31 @@ class Engine final : public Memory {
             for (size_t i = 0; i < args.size(); ++i) values[i] = &args[i];
             check(uc_reg_read_batch(uc, bank, values, int(args.size())));
         }
+#endif
         if (cpuTiming.start) recordPhase(number, args);
         const auto sequence = frames ? frames->sequence : 0;
+        const auto invokeStart = profileTraps ? ns() : 0;
         auto result = process.invoke(pc, number, args);
+        if (firstBootClock && number == -3 && !result.error) {
+            firstBootClock = false;
+            std::fprintf(stderr, "metric-first-clock tick=%llu\n", (unsigned long long)result.value);
+        }
+        const auto renameEnd = profileProvider && number == idroid::gen::B_rename && !result.error ? ns() : 0;
+        if (system_process::bufferedWorkerTrace) std::fflush(stderr);
+        if (profileTraps) {
+            const auto elapsed = ns() - invokeStart;
+            // Bound counter storage even if the guest varies unknown traps.
+            if (renameEnd) {
+                const auto& r = process.renameTiming();
+                std::fprintf(stderr, "\niUWPProviderRename source_us=%llu target_us=%llu commit_us=%llu "
+                                     "cleanup_us=%llu flush_us=%llu\n", r.source, r.target, r.commit, r.cleanup,
+                             (unsigned long long)((invokeStart + elapsed - renameEnd) / 1000));
+            }
+            auto& cost = bootTraps[number >= -256 && number <= 1024 ? number : INT32_MIN];
+            ++cost.calls;
+            cost.total += elapsed;
+            cost.peak = std::max(cost.peak, elapsed);
+        }
         if (frames && sequence == frames->sequence) {
             // A presentation straddles the interval boundary. Exclude those
             // calls from this diagnostic rather than charging a capture twice.
@@ -723,6 +806,55 @@ public:
         check(uc_mem_map_ptr(uc, base, length, prot, view));
     }
     bool canPageIn() const override { return cache != nullptr; }
+    void rearmWrite(uint64_t page) override { iuwp_rearm_write(uc, page, kPage); }
+    bool mapImmutableCachePage(uint64_t page) override {
+        if (!sharedFloor) return false;
+        auto range = cache->immutableRange(page);
+        if (!range) return false;
+        auto [it, fresh] = cacheViews.try_emplace(range->address);
+        auto& entry = it->second;
+        if (fresh) {
+            // Keep physical addresses inside the reserved cache interval.
+            // Private slots grow upward, file views grow downward. Leave
+            // enough space for the entire private resident budget.
+            if (range->length > sharedFloor - cache->base() ||
+                sharedFloor - range->length < std::max(physicalEnd, cache->base() + (512ull << 20)))
+                return false;
+            auto reader = ReOpenFile(range->file, GENERIC_READ, FILE_SHARE_READ, 0);
+            if (reader == INVALID_HANDLE_VALUE) return false;
+            system_process::Handle locked(reader);
+            system_process::Handle section(CreateFileMappingW(reader, nullptr, PAGE_READONLY, 0, 0, nullptr));
+            if (!section) return false;
+            SYSTEM_INFO info{};
+            GetSystemInfo(&info);
+            auto adjust = range->offset % info.dwAllocationGranularity;
+            auto offset = range->offset - adjust;
+            auto raw = MapViewOfFile(section.get(), FILE_MAP_READ, DWORD(offset >> 32),
+                                     DWORD(offset), range->length + adjust);
+            system_process::View view(raw);
+            if (!view) return false;
+            auto physical = sharedFloor - range->length;
+            auto bytes = static_cast<uint8_t*>(raw) + adjust;
+            if (uc_mem_map_ptr(uc, physical, range->length, range->protection, bytes) != UC_ERR_OK)
+                return false;
+            entry = {std::move(locked), std::move(view), physical};
+            sharedFloor = physical;
+        }
+        if (!entry.view) return false;
+        // Only faulted virtual pages become accessible. The virtual TLB
+        // still checks the current guest protections on every refill.
+        auto index = (page - cache->base()) / kPage;
+        auto& chunk = slots.at(index / chunkPages);
+        if (!chunk) chunk = std::make_unique<SlotChunk>();
+        auto& slot = (*chunk)[index % chunkPages];
+        if (slot) throw std::runtime_error("duplicate shared cache slot");
+        slot = uint32_t((entry.physical + (page - range->address) - cache->base()) / kPage + 1);
+        ++slotCount;
+        ++sharedSlots;
+        if (trace && (sharedSlots == 1 || sharedSlots % 512 == 0))
+            std::fprintf(stderr, "\nboot-dyld shared_pages=%zu total_pages=%zu\n", sharedSlots, slotCount);
+        return true;
+    }
     void threadPointer(uint64_t value) override { set(UC_ARM64_REG_TPIDRRO_EL0, value); }
 
     void map(uint64_t base, uint64_t length, unsigned prot, Bytes data) override {
@@ -758,11 +890,15 @@ public:
     }
     void write(uint64_t base, const void* data, size_t length) override {
         translate(base, length, [&](uint64_t address, size_t off, size_t count) {
+            if (sharedFloor && address >= sharedFloor && address < cache->end())
+                throw std::runtime_error("write to immutable shared cache");
             check(uc_mem_write(uc, address, static_cast<const uint8_t*>(data) + off, count));
         });
     }
 
-    int execute(const Image& image, Bytes file, std::span<const std::string> args, const Mounts& paths) {
+    int execute(const Image& image, Bytes file, std::span<const std::string> args, const Mounts& paths,
+                std::vector<uint8_t>* disposable) {
+        const auto engineStart = std::chrono::steady_clock::now();
         trace = image.trace;
         const auto timeSetting = std::getenv("IUWP_PROFILE_TRANSLATION");
         const auto dispatchSetting = std::getenv("IUWP_PROFILE_DISPATCH");
@@ -771,8 +907,35 @@ public:
         const bool frameTiming = paths.present && frameSetting && std::string_view(frameSetting) == "1";
         const bool timed = frameTiming || cpuTiming.profileDispatch || (timeSetting && std::string_view(timeSetting) == "1");
         if (timed) cpuTiming.start = ns();
-        if (timed && trace && (paths.init || paths.systemPid))
+        const bool metrics = (paths.init || paths.systemPid) && system_process::bootMetrics();
+        firstBootClock = metrics;
+        profileLsd = timed && (trace || metrics) && paths.systemService && paths.signing.identifier == "com.apple.lsd";
+        // Time the RPC providers that block the first application map. Keep
+        // the pinned boot profile and uninstrumented launches unchanged.
+        const auto& identifier = paths.signing.identifier;
+        profileProvider = timed && trace && paths.systemService && paths.systemChildren &&
+                          paths.systemChildren->limit() > 64 &&
+                          (identifier == "com.apple.cfprefsd" || identifier == "com.apple.installd" ||
+                           identifier == "com.apple.iconservicesagent" || identifier == "com.apple.containermanagerd" ||
+                           identifier == "com.apple.containermanagerd_system");
+        profileTraps = timed && trace && (paths.init || profileLsd || profileProvider);
+        if (timed && (trace || metrics) && (paths.init || paths.systemPid))
             nextBootSample = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        // Hundreds of independent daemon CPUs can retain translated code
+        // concurrently. Bound the disposable host cache before CPU init.
+        // Keep the baseline, launchd, apps and the display path unchanged.
+        if (paths.systemChildren && paths.systemChildren->limit() > 64 && paths.systemParent == 1 &&
+            paths.systemService && !paths.systemApplication && !paths.foregroundApplication &&
+            paths.signing.identifier != "com.apple.springboard" &&
+            paths.signing.identifier != "com.apple.backboardd" &&
+            paths.signing.identifier != "com.apple.runningboardd") {
+            // A cold LaunchServices scan visits all application bundles in
+            // one process. Give that translator room for the shared paths
+            // through the bundle parsers without growing every daemon.
+            const unsigned mib = paths.signing.identifier == "com.apple.lsd" ? 128 : 32;
+            check(uc_ctl_set_tcg_buffer_size(uc, mib << 20));
+            if (trace) std::fprintf(stderr, "boot-daemon-tcg pid=%u limit_mib=%u\n", paths.systemPid, mib);
+        }
         // Set the translation granule before Unicorn initializes its CPU.
         // Each mapping, cache slot and protection boundary is a Darwin page.
         if (image.cache) check(uc_ctl_set_page_size(uc, uint32_t(kPage)));
@@ -781,6 +944,9 @@ public:
         uc_hook fill;
         if (cache) {
             physicalEnd = cache->base();
+            if (paths.systemChildren && paths.systemChildren->limit() > 64 && paths.systemParent == 1 &&
+                (cache->end() - cache->base()) / kPage <= UINT32_MAX && !(cache->end() % kPage))
+                sharedFloor = cache->end();
             const auto lastPage = (cache->end() - 1) / kPage;
             slots.resize((lastPage - cache->base() / kPage) / chunkPages + 1);
             check(uc_ctl_tlb_mode(uc, UC_TLB_VIRTUAL));
@@ -788,8 +954,23 @@ public:
                               this, 1, 0));
         }
         cancelled = paths.cancelled;
+        const auto loadStart = std::chrono::steady_clock::now();
         if (frameTiming) loadProfiled(image, file, args, paths);
         else process.load(image, file, args, paths);
+        if (timed && (trace || metrics)) system_process::workerLoad.report(paths, engineStart, loadStart);
+        process.profileRenames(profileProvider);
+        const auto role = process.bootRole();
+        system_process::BootThreadPriority bootPriority(role, trace);
+        system_process::BootCpuPlacement placement(process.bootCpuHeadroomEnabled(), role,
+                                                   paths.signing.serviceProxy, trace);
+        // Unicorn copied every segment. Shared cache faults use separate
+        // file handles, and a later exec prepares its own replacement.
+        if (disposable && disposable->data() == file.data() && disposable->size() == file.size()) {
+            if (trace) std::fprintf(stderr, "boot-image-release pid=%u bytes=%zu capacity=%zu\n",
+                                    paths.systemPid, file.size(), disposable->capacity());
+            file = {};
+            std::vector<uint8_t>().swap(*disposable);
+        }
         uc_hook hook;
         auto interrupt = timed ? onInterrupt<true> : onInterrupt<false>;
         check(uc_hook_add(uc, &hook, UC_HOOK_INTR, reinterpret_cast<void*>(interrupt), this, 1, 0));
@@ -805,6 +986,9 @@ public:
         if (profile && cache) imageStarts = cache->imageStarts();
         auto callback = profile ? countBlock<true> : countBlock<false>;
         iuwp_bind_poll(uc, callback, this);
+        std::unique_ptr<LaunchdXpc<Process>> registration;
+        if (process.prepareRegistration(image.header))
+            registration = std::make_unique<LaunchdXpc<Process>>(uc, image.header);
         initial.save(uc);
         for (size_t index = 1; index < process.workerEnd(); ++index) idle.push_back(index);
         // A window or a supervising Job owns the worker lifetime. Explicit
@@ -819,6 +1003,7 @@ public:
             remainingInstructions = paths.execBudget->remaining;
             if (!remainingInstructions) throw std::runtime_error("guest exceeded execution budget");
         }
+        imageBudget = remainingInstructions;
         process.limitSynchronousWaits(deadline);
         for (size_t i = 0; i <= image.initializers.size(); ++i) {
             set(UC_ARM64_REG_SP, process.sp);
@@ -835,10 +1020,10 @@ public:
                 if (closing()) return 0;
                 while (process.isSuspended()) {
                     if (closing()) return 0;
-                    if (steady_clock::now() >= deadline) throw std::runtime_error("guest exceeded execution budget");
-                    std::this_thread::sleep_for(milliseconds(10));
+                    process.waitWhileSuspended(deadline, bool(cancelled));
                 }
-                if (steady_clock::now() >= deadline) throw std::runtime_error("guest exceeded execution budget");
+                if (closing()) return 0;
+                if (steady_clock::now() >= deadline) throw std::runtime_error("guest reached execution deadline");
                 if (timed) cpuTiming.emuStart = ns();
                 auto result = uc_emu_start(uc, pc, returnPC, 0, 0);
                 if (timed) {
@@ -851,9 +1036,13 @@ public:
                 if (failure) std::rethrow_exception(failure);
                 if (auto fatal = process.criticalChildExit()) throw fatal->failure();
                 check(result);
-                if (steady_clock::now() >= deadline) throw std::runtime_error("guest exceeded execution budget");
+                if (steady_clock::now() >= deadline) throw std::runtime_error("guest reached execution deadline");
                 if (std::exchange(stoppedForSuspend, false) && !process.exited && action == Switch::none) {
                     pc = reg(UC_ARM64_REG_PC);
+                    continue;
+                }
+                if (registration && registration->pending() && !process.exited && action == Switch::none) {
+                    if (registration->resume(process, current, pc)) registration.reset();
                     continue;
                 }
                 if (process.exited || action == Switch::none) break;
@@ -868,7 +1057,8 @@ public:
                 return process.status;
             }
             if (current || reg(UC_ARM64_REG_PC) != returnPC)
-                throw std::runtime_error("guest exceeded execution budget or stopped unexpectedly");
+                throw std::runtime_error(remainingInstructions ? "guest stopped unexpectedly" :
+                                                                "guest exceeded execution budget");
         }
         return int(reg(UC_ARM64_REG_X0) & 255);
     }
@@ -877,7 +1067,8 @@ public:
 
 std::shared_ptr<PointerAuth> makeAuth(bool abi) { return std::make_shared<UnicornAuth>(abi); }
 
-int run(const Image& image, Bytes file, std::span<const std::string> args, const Mounts& paths) {
+int run(const Image& image, Bytes file, std::span<const std::string> args, const Mounts& paths,
+        std::vector<uint8_t>* disposable) {
 #if defined(__aarch64__) && defined(_WIN32)
     const char* reason = translationReason(image, paths);
     if (paths.backend != Backend::translated && !reason)
@@ -888,6 +1079,6 @@ int run(const Image& image, Bytes file, std::span<const std::string> args, const
     if (paths.backend == Backend::native) throw std::runtime_error(reason);
     if (image.trace) std::fprintf(stderr, "backend=translated (%s)\n",
                                   paths.backend == Backend::translated ? "requested" : reason);
-    return Engine{}.execute(image, file, args, paths);
+    return Engine{}.execute(image, file, args, paths, disposable);
 }
 } // namespace iuwp

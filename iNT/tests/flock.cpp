@@ -50,6 +50,8 @@ static int processes(FileLocks& locks, HANDLE file) {
     CHECK(CreateProcessW(exe, cmd.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi));
     Handle process{pi.hProcess}, thread{pi.hThread};
     CHECK(WaitForSingleObject(ready, 5000) == WAIT_OBJECT_0);
+    CHECK(locks.whole(file, 1 | 4) == EAGAIN_);
+    CHECK(locks.whole(file, 2, [] { return true; }) == EINTR_);
     auto request = range(1001, 1, readLock);
     CHECK(locks.control(file, true, true, 7, request) == 0);
     CHECK(request.type == writeLock && request.pid == int32_t(pi.dwProcessId));

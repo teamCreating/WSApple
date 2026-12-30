@@ -30,6 +30,11 @@ const RCV_INVALID_DATA: u32 = 0x10004008;
 const LIMIT: usize = 64 * 1024;
 pub const BOOT_IMAGE_LIMIT: usize = 100 * 1024;
 pub const BOOT_STATUS_LIMIT: usize = 256;
+// Only mixed boot snapshots have a larger negotiated transport. The
+// legacy status API and per-object send-watch capacity remain unchanged.
+pub const BOOT_POLL_LIMIT: usize = 2048;
+const BOOT_WATCH_DEPTH: u32 = 0x100;
+const BOOT_SEND_WATCH: u32 = 0x103;
 
 // Darwin packs Mach structs on 4-byte boundaries even for 64-bit tasks.
 pub fn trailer_size(options: u32) -> u32 {
@@ -255,6 +260,7 @@ pub(crate) enum Request {
     CheckIn(String),
     ServiceGeneration(bool),
     BootExec(u32),
+    BootAttach(u32),
     Publish(String, u32),
     Lookup(String),
     CreateSemaphore(i32, i32),
@@ -286,6 +292,8 @@ pub(crate) enum Request {
     BootForegroundTask(u32),
     BootEnableForegroundReceiver,
     BootValidForegroundReply(u32, BootAudit, u32, BootAudit),
+    BootCancelExtractOnce(u32, u32),
+    BootLaunchTask(u32, u32),
 }
 #[derive(Serialize, Deserialize, Default)]
 pub(crate) struct Packet {
@@ -349,6 +357,8 @@ pub(crate) enum Reply {
     BootImage(Vec<u8>),
     BootStatuses(Vec<[u32; 2]>),
     BootForegroundTask(u32, BootAudit),
+    BootAttach(u32, u32),
+    BootLaunchTask(u32, BootAudit, Vec<u8>),
 }
 
 // Set by the boot supervisor when it creates a private task.
@@ -481,6 +491,25 @@ impl Client {
             last_sender: 0,
             last_boot_audit: None,
         })
+    }
+    pub fn private_attach(mut pipe: crate::private::Pipe, name: u32) -> Option<(Self, u32)> {
+        let Reply::BootAttach(pid, kind) = pipe.call(Request::BootAttach(name)).ok()? else {
+            return None;
+        };
+        Some((
+            Self {
+                service: Service::Private(pipe),
+                pid,
+                endpoint: None,
+                fs_interest: None,
+                termination_epoch: None,
+                last_termination_epoch: 0,
+                terminated: None,
+                last_sender: 0,
+                last_boot_audit: None,
+            },
+            kind,
+        ))
     }
     pub fn local(k: Arc<Kernel>) -> Self {
         let task = k.attach();
@@ -742,18 +771,29 @@ impl Client {
             _ => Err(INVALID_RIGHT),
         }
     }
+    pub fn launch_task(&mut self, pid: u32, version: u32) -> Kr<(u32, BootAudit, Vec<u8>)> {
+        if !matches!(self.service, Service::Private(_)) { return Err(INVALID_RIGHT); }
+        match self.call(Request::BootLaunchTask(pid, version)) {
+            Reply::BootLaunchTask(id, audit, data) if id != 0 && audit.pid == pid &&
+                (version == 0 && data.is_empty() || version == audit.version &&
+                    (1..=BOOT_IMAGE_LIMIT).contains(&data.len())) => Ok((id, audit, data)),
+            Reply::Value(Err(e)) => Err(e),
+            _ => Err(INVALID_RIGHT),
+        }
+    }
     pub fn boot_poll(&mut self, names: &[u32], flags: &[u32]) -> Kr<Vec<[u32; 2]>> {
-        if !(1..=BOOT_STATUS_LIMIT).contains(&names.len()) || flags.len() != names.len() ||
-            flags.iter().any(|&f| f > 2) {
+        if !(1..=BOOT_POLL_LIMIT).contains(&names.len()) || flags.len() != names.len() ||
+            flags.iter().any(|&f| f > 3 && f != BOOT_SEND_WATCH && f != BOOT_WATCH_DEPTH) {
             return Err(INVALID_VALUE);
         }
-        match &self.service {
-            Service::Local(kernel, task) => kernel.boot_poll(*task, names, flags),
-            Service::Private(_) => match self.call(Request::BootPoll(names.to_vec(), flags.to_vec())) {
-                Reply::BootStatuses(rows) if rows.len() == names.len() => Ok(rows),
-                Reply::Value(Err(e)) => Err(e),
-                _ => Err(INVALID_RIGHT),
-            },
+        let result = match &mut self.service {
+            Service::Local(kernel, task) => return kernel.boot_poll(*task, names, flags),
+            Service::Private(pipe) => pipe.boot_poll(names, flags).ok(),
+            _ => return Err(INVALID_RIGHT),
+        };
+        match self.finish_call(result) {
+            Reply::BootStatuses(rows) if rows.len() == names.len() => Ok(rows),
+            Reply::Value(Err(e)) => Err(e),
             _ => Err(INVALID_RIGHT),
         }
     }
@@ -831,6 +871,9 @@ impl Client {
             Service::Remote(c) => c.call(req).ok(),
             Service::Disconnected => None,
         };
+        self.finish_call(result)
+    }
+    fn finish_call(&mut self, result: Option<Reply>) -> Reply {
         result.unwrap_or_else(|| {
             // A moved right cannot be retried on another connection.
             self.service = Service::Disconnected;
@@ -915,6 +958,13 @@ impl Client {
             Reply::Extracted(port, kind) => Ok((port, kind)),
             Reply::Value(Err(e)) => Err(e),
             _ => Err(5),
+        }
+    }
+    pub fn boot_cancel_extract_once(&mut self, receiver: u32, alias: u32) -> u32 {
+        match &self.service {
+            Service::Local(kernel, task) => kernel.cancel_extract_once(*task, receiver, alias).err().unwrap_or(0),
+            Service::Private(_) => self.code(Request::BootCancelExtractOnce(receiver, alias)),
+            _ => INVALID_RIGHT,
         }
     }
     pub fn terminate_process(&mut self, pid: u32, signal: u32) -> Result<(), i32> {
@@ -1301,7 +1351,7 @@ mod spawn_tests {
         let client = Client::local(kernel.clone());
         let (_, id) = client.local_task().unwrap();
         let audit = BootAudit { pid: 4, uid: 501, gid: 501, version: 4 };
-        for request in [Request::BootEnableTaskNameBroker, Request::BootForegroundTask(4),
+        for request in [Request::BootEnableTaskNameBroker, Request::BootForegroundTask(4), Request::BootLaunchTask(4, 0),
             Request::BootEnableForegroundReceiver, Request::BootValidForegroundReply(3, audit, 4, audit)] {
             assert!(matches!(kernel.dispatch(id, request), Reply::Value(Err(INVALID_RIGHT))));
         }

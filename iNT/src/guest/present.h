@@ -33,10 +33,24 @@
 // IuwpDrawResident.b reserves bit 31 for intermediate encoders. With
 // target zero and no payload this flag finishes outstanding resident work.
 #define IUWP_GPU_CONTINUE_PASS (1u << 31)
+// IuwpSurfaceAttachment.b selects a view of the same BGRA8 bytes.
+// Zero preserves the original linear view and wire layout.
+#define IUWP_GPU_SURFACE_SRGB 81u
 enum { IuwpLibrary = 1, IuwpFunction, IuwpPipeline, IuwpDraw, IuwpRelease,
        IuwpAttachment, IuwpReadAspect, IuwpWriteAspect, IuwpSampleTexture, IuwpStageBuffer,
        IuwpFragmentTextures, IuwpDrawResident, IuwpSurfaceAttachment,
-       IuwpDrawQueued, IuwpDrawStatus, IuwpDrawRetire };
+       IuwpDrawQueued, IuwpDrawStatus, IuwpDrawRetire, IuwpDispatch };
+// Pipeline creation with b=0 and no descriptor bytes takes a kernel in a.
+// Pipeline queries with nonzero b return value+1 (zero means failure).
+enum { IuwpPipelineInfo = IuwpFragmentTextures, IuwpMaxThreads = 1,
+       IuwpExecutionWidth, IuwpStaticThreadgroupBytes, IuwpComputeBuffers,
+       IuwpComputeBufferWrites, IuwpComputeTextures, IuwpComputeTextureWrites };
+// Dispatch a=state, b=0 threads or 1 groups. Six grid/group dimensions
+// precede the bindings. The shared pixel arena holds their bytes in order.
+enum { IuwpComputeBuffer = 1, IuwpComputeTexture, IuwpComputeMemory };
+// Buffers use width as the byte offset. For aliases, format holds the
+// original slot plus one and length is zero (no duplicate payload).
+typedef struct { uint32_t kind, index, length, format, width, height; } IuwpComputeBinding;
 typedef struct {
     uint64_t data, pixels;
     uint32_t op, a, b, length, width, height;

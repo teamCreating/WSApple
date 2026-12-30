@@ -283,8 +283,18 @@ bool testWrongClient(gpu::Worker& worker, gpu::Client& firstClient, uint32_t obj
 }
 
 bool runTest() {
+    const auto configured = gpu::bridgePath();
+    const auto resolved = gpu::systemBridgePath();
+    CHECK(resolved.is_absolute() && std::filesystem::is_regular_file(resolved));
+    if (configured.empty()) {
+        CHECK(resolved.filename() == L"wsm_reims.dll");
+        CHECK(gpu::bridgePath().empty()); // The standalone application setting is unchanged.
+    } else {
+        CHECK(resolved == configured);
+    }
     gpu::Worker worker;
     CHECK(worker.channel->box().luid != 0);
+    CHECK(worker.probeClear());
     CHECK(worker.channel->box().name[0] != '\0');
 
     gpu::Client firstClient(worker.channel);
@@ -292,8 +302,41 @@ bool runTest() {
     CHECK(firstClient.id != 0);
     CHECK(secondClient.id != 0);
     CHECK(firstClient.id != secondClient.id);
+    {
+        gpu::Client unused(worker.channel, gpu::Client::Start::firstCommand);
+        gpu::Client demand(worker.channel, gpu::Client::Start::firstCommand);
+        CHECK(!unused.id && !demand.id);
+        gpu::Request request{IuwpSurfaceAttachment, 0, 0, width, height};
+        const auto object = demand.command(request).result;
+        CHECK(object && demand.id && demand.id != firstClient.id && demand.id != secondClient.id);
+        auto id = demand.id;
+        demand.command({IuwpRelease, object});
+        CHECK(id == demand.id && !unused.id);
+    }
+    // A view changes shader colour conversion, never the backing bytes.
+    for (bool srgbFirst : {false, true}) {
+        gpu::Request request{IuwpSurfaceAttachment, 0, 82, width, height};
+        CHECK(!request.valid());
+        request.b = srgbFirst ? IUWP_GPU_SURFACE_SRGB : 0;
+        const auto initial = firstClient.command(request);
+        CHECK(initial.result && initial.value);
+        request.key = initial.value;
+        request.b = srgbFirst ? 0 : IUWP_GPU_SURFACE_SRGB;
+        const auto other = secondClient.command(request);
+        CHECK(other.result && other.value == initial.value);
+        auto& writer = srgbFirst ? firstClient : secondClient;
+        auto& reader = srgbFirst ? secondClient : firstClient;
+        const auto srgb = srgbFirst ? initial.result : other.result;
+        const auto linear = srgbFirst ? other.result : initial.result;
+        CHECK(clear(writer, srgb, {0.5, 0.25, 0, 0.5}));
+        CHECK(checkResident(reader, linear, {188./255, 137./255, 0, 0.5}));
+        CHECK(clear(reader, linear, firstColor));
+        CHECK(checkResident(writer, srgb, firstColor));
+        CHECK(writer.command({IuwpRelease, srgb}).result);
+        CHECK(reader.command({IuwpRelease, linear}).result);
+    }
     // Two tightly packed mip levels. Reject a short final row for every format.
-    for (uint32_t format : {1u, 10u, 20u, 30u, 70u, 80u, 115u}) {
+    for (uint32_t format : {1u, 10u, 20u, 30u, 70u, 80u, 81u, 115u}) {
         const size_t stride = format <= 10 ? 1 : format <= 30 ? 2 : format == 115 ? 8 : 4;
         std::vector<uint8_t> data((width * height + width * height / 4) * stride);
         gpu::Request sample{};

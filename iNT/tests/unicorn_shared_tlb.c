@@ -5,6 +5,7 @@
 #include <unicorn/unicorn.h>
 
 extern uint32_t *iuwp_attach_budget(uc_engine *, uint32_t, uint64_t, uint64_t, bool);
+extern void iuwp_rearm_write(uc_engine *, uint64_t, uint64_t);
 
 enum { CODE = 0x100000, DATA = 0x200000, PAGE = 16384, PAGES = 1024 };
 
@@ -34,7 +35,82 @@ static void traverse(uc_engine *uc, uint64_t steps) {
     if (result != DATA + (steps % PAGES) * PAGE) exit(2);
 }
 
+/* Use the virtual TLB's full data permissions. A writable non-executable
+ * page can enter the direct store path after the first checked write. */
+static bool fill_data(uc_engine *uc, uint64_t address, uc_mem_type access,
+                      uc_tlb_entry *entry, void *context) {
+    (void)uc;
+    if (access == UC_MEM_WRITE) ++*(unsigned *)context;
+    entry->paddr = address & UINT64_C(0x00ffffffffffffff);
+    entry->perms = address < DATA ? UC_PROT_EXEC : UC_PROT_READ | UC_PROT_WRITE;
+    return true;
+}
+
+static uc_err store(uc_engine *uc, uint64_t address, uint64_t value) {
+    check(uc_reg_write(uc, UC_ARM64_REG_X0, &address));
+    check(uc_reg_write(uc, UC_ARM64_REG_X1, &value));
+    return uc_emu_start(uc, CODE, CODE + 4, 0, 0);
+}
+
+static void verify_writes(void) {
+    uc_engine *uc;
+    uc_hook hook;
+    unsigned writes = 0;
+    const uint32_t code = 0xf9000001; /* str x1, [x0] */
+    const uint64_t other = DATA + 4096ull * PAGE;
+    const unsigned rw = UC_PROT_READ | UC_PROT_WRITE;
+    check(uc_open(UC_ARCH_ARM64, UC_MODE_ARM, &uc));
+    check(uc_ctl_set_page_size(uc, PAGE));
+    check(uc_ctl_tlb_mode(uc, UC_TLB_VIRTUAL));
+    check(uc_hook_add(uc, &hook, UC_HOOK_TLB_FILL, fill_data, &writes, 1, 0));
+    check(uc_mem_map(uc, CODE, PAGE, rw));
+    check(uc_mem_write(uc, CODE, &code, sizeof code));
+    check(uc_mem_protect(uc, CODE, PAGE, UC_PROT_READ | UC_PROT_EXEC));
+    check(uc_mem_map(uc, DATA, PAGE, rw));
+    check(uc_mem_map(uc, other, PAGE, rw));
+    iuwp_attach_budget(uc, 0, DATA, other + PAGE, true);
+    for (unsigned i = 0; i < 2; ++i) {
+        check(uc_ctl_flush_tlb(uc));
+        writes = 0;
+        check(store(uc, DATA, 10));
+        check(store(uc, other, 20));
+        check(store(uc, DATA, 30));
+        if (writes != 2) exit(5);
+    }
+    /* One page may have both a tagged and a plain writable translation.
+     * Rearm both without evicting an unrelated page in the same slot. */
+    const uint64_t tagged = DATA | UINT64_C(0xab00000000000000);
+    check(store(uc, tagged, 30));
+    if (writes != 3) exit(11);
+    iuwp_rearm_write(uc, DATA, PAGE);
+    check(store(uc, other, 20));
+    if (writes != 3) exit(12);
+    check(store(uc, DATA, 30));
+    check(store(uc, tagged, 30));
+    if (writes != 5) exit(13);
+    /* Keep the virtual entry writable. Physical protection must still win. */
+    check(uc_mem_protect(uc, DATA, PAGE, UC_PROT_READ));
+    check(uc_ctl_flush_tlb(uc));
+    if (store(uc, DATA, 40) != UC_ERR_WRITE_PROT) exit(6);
+    uint64_t value;
+    check(uc_mem_read(uc, DATA, &value, sizeof value));
+    if (value != 30) exit(7);
+    check(uc_mem_unmap(uc, DATA, PAGE));
+    check(uc_ctl_flush_tlb(uc));
+    if (store(uc, DATA, 50) != UC_ERR_WRITE_UNMAPPED) exit(8);
+    check(uc_mem_map(uc, DATA, PAGE, rw));
+    check(uc_ctl_flush_tlb(uc));
+    check(store(uc, DATA, 60));
+    check(uc_mem_read(uc, DATA, &value, sizeof value));
+    if (value != 60) exit(9);
+    check(uc_mem_read(uc, other, &value, sizeof value));
+    if (value != 20) exit(10);
+    check(uc_close(uc));
+    puts("virtual TLB stores, conflicting slots, flush, write protection and remap passed");
+}
+
 int main(void) {
+    verify_writes();
     uc_engine *uc;
     uc_hook hook;
     unsigned reads = 0;

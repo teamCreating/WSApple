@@ -1,11 +1,141 @@
 use super::*;
 use message::{put, word};
 
+#[test]
+fn sender_hint_rechecks_names_stashes_and_task_lifetime() {
+    let mut state = State::default();
+    let a = state.port(Port::default());
+    let b = state.port(Port::default());
+    let right = |object, sends| Right::Port {
+        object, sends, receive: false, sets: BTreeSet::new(),
+    };
+    let absent = |state: &mut State| {
+        let mut ids = BTreeSet::from([a, b]);
+        state.exclude_task_senders(&mut ids);
+        ids
+    };
+    state.tasks.entry(10).or_default().space.names.insert(7, right(a, 1));
+    assert_eq!(absent(&mut state), BTreeSet::from([b]));
+    assert_eq!(state.ports[&a].sender_hint, Some((10, Some(7))));
+    assert_eq!(absent(&mut state), BTreeSet::from([b]));
+    state.tasks.get_mut(&10).unwrap().space.names.insert(7, right(b, 1));
+    assert_eq!(absent(&mut state), BTreeSet::from([a]));
+    state.tasks.entry(12).or_default().ports.registered[0] = a;
+    assert!(absent(&mut state).is_empty());
+    assert_eq!(state.ports[&a].sender_hint, Some((12, None)));
+    state.tasks.get_mut(&10).unwrap().space.names.insert(7, right(b, 0));
+    assert_eq!(absent(&mut state), BTreeSet::from([b]));
+    state.tasks.get_mut(&12).unwrap().ports.registered[0] = b;
+    assert_eq!(absent(&mut state), BTreeSet::from([a]));
+    state.tasks.remove(&12);
+    assert_eq!(absent(&mut state), BTreeSet::from([a, b]));
+}
+
 const INVALID_DEST: u32 = 0x10000003;
 const BAD_HEADER: u32 = 0x10000010;
 const BAD_RECEIVER: u32 = 0x10004002;
+
+// Host-only diagnostics. Keep packet data and object IDs out of the trace,
+// and never perform console I/O under the shared kernel lock.
+struct BootRoute {
+    sequence: Id,
+    size: usize,
+    reply_to: Id,
+    sender: BootAudit,
+    receiver: Option<BootAudit>,
+    message: u32,
+    transit: bool,
+    carrier: Option<BootAudit>,
+    hops: usize,
+}
+
+impl BootRoute {
+    fn snapshot(state: &State, dest: Id, msg: &Message, receiver: Option<Id>) -> Option<Self> {
+        let sender = msg.sender.boot_audit?;
+        let message = u32::from_le_bytes(msg.packet.bytes.get(20..24)?.try_into().ok()?);
+        static SELECTED: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+        let selected = (*SELECTED.get_or_init(|| {
+            u32::from_str_radix(&std::env::var("IUWP_BOOT_ROUTE_ID").ok()?, 16).ok()
+        }))?;
+        let legacy = message == selected || message == selected.wrapping_add(100);
+        let request = matches!(message, 0x40000000 | 0x5b8d92 | 0x400002c8) &&
+            msg.transfers.iter().any(|(slot, right)|
+                matches!(slot, TransferSlot::Inline(8)) && right.kind == 18);
+        if !legacy && !request && msg.sender.reply_to == 0 {
+            return None;
+        }
+        let port = state.ports.get(&dest)?;
+        let transit = port.transit.is_some();
+        let owner_by_event = |p: &Port| state.tasks.values().find(|task| {
+            task.wake.as_ref().is_some_and(|event| Arc::as_ptr(event) == p.wake.as_ptr())
+        });
+        // A moved receive right is inside a queued message. Its enclosing
+        // queue's current owner may forward it again and is not the reader.
+        let mut hops = 0;
+        let mut outer = port;
+        while let Some(next) = outer.transit {
+            if hops >= state.ports.len() { return None; }
+            outer = state.ports.get(&next)?;
+            hops += 1;
+        }
+        let carrier = if transit { owner_by_event(outer).and_then(|t| t.boot_audit) } else { None };
+        let owner = match receiver {
+            Some(task) => state.tasks.get(&task),
+            None if transit => None,
+            // Private boot tasks have distinct event handles. Avoid a scan
+            // of all port rights for each XPC message.
+            None if port.wake.strong_count() != 0 => owner_by_event(port),
+            None if legacy => state.tasks.values().find(|task| {
+                task.space.names.values().any(|right| right.receiver() == Ok(dest))
+            }),
+            None => None,
+        };
+        Some(Self { sequence: msg.sequence, size: msg.packet.bytes.len(), reply_to: msg.sender.reply_to,
+                    sender, receiver: owner.and_then(|t| t.boot_audit),
+                    message, transit, carrier, hops })
+    }
+
+    fn emit(self, stage: &str) {
+        use std::io::Write;
+        let (pid, version) = self.receiver.map_or((0, 0), |r| (r.pid, r.version));
+        let (carrier, generation) = self.carrier.map_or((0, 0), |r| (r.pid, r.version));
+        let line = format!(
+            "\niUWPBootRoute stage={} seq={} id={:x} from={}/{} to={}/{} transit={} size={} reply_to={} hops={} carrier={}/{}\n",
+            stage, self.sequence, self.message, self.sender.pid, self.sender.version,
+            pid, version, u8::from(self.transit), self.size, self.reply_to, self.hops, carrier, generation);
+        // C++ emits one launch record across multiple stderr writes. Never
+        // splice a route into a partially written identity in dedicated mode.
+        static LOG: std::sync::OnceLock<Option<std::io::Result<Mutex<std::fs::File>>>> = std::sync::OnceLock::new();
+        match LOG.get_or_init(|| {
+            let path = std::env::var_os("IUWP_BOOT_ROUTE_FILE")?;
+            Some(std::fs::File::create_new(path).map(Mutex::new))
+        }) {
+            Some(Ok(file)) => { let _ = file.lock().unwrap().write_all(line.trim_start().as_bytes()); }
+            Some(Err(_)) => {}
+            None => { let _ = std::io::stderr().lock().write_all(line.as_bytes()); }
+        }
+    }
+}
+
 fn deadline(ms: Option<u32>) -> Option<Instant> {
     ms.map(|n| Instant::now() + Duration::from_millis(n as u64))
+}
+
+#[test]
+fn reply_serial_belongs_to_one_grant_not_the_receive_port() {
+    let mut space = Space { next: 0x103, ..Space::default() };
+    let transfer = Transfer { id: 42, kind: 18 };
+    let first = space.grant_with_serial(transfer, 7);
+    let second = space.grant_with_serial(transfer, 8);
+    let plain = space.grant(transfer);
+    assert_ne!(first, second);
+    assert!(matches!(space.get(first), Ok(Right::Once(42, 7))));
+    assert!(matches!(space.get(second), Ok(Right::Once(42, 8))));
+    assert!(matches!(space.get(plain), Ok(Right::Once(42, 0))));
+    assert!(space.take(first, 19).is_err());
+    assert_eq!(space.take(first, 18).unwrap().id, 42);
+    assert!(space.get(first).is_err());
+    assert!(matches!(space.get(second), Ok(Right::Once(42, 8))));
 }
 
 impl Message {
@@ -91,33 +221,65 @@ impl State {
         }
     }
 
+    // Task-held rights are common to boot snapshots and notifications.
+    // Only notifications also inspect transfers still in message queues.
+    pub(super) fn exclude_task_senders(&mut self, candidates: &mut BTreeSet<Id>) {
+        // A repeated poll usually sees the same sender. Never cache absence:
+        // names can be reused and staged ports can move between polls.
+        candidates.retain(|id| {
+            let Some((owner, name)) = self.ports.get(id).and_then(|p| p.sender_hint)
+                else { return true };
+            let Some(task) = self.tasks.get(&owner) else { return true };
+            match name {
+                Some(n) => !matches!(task.space.names.get(&n),
+                    Some(Right::Port { object, sends: 1.., .. }) if object == id),
+                None => !task.stashed().any(|object| object == id),
+            }
+        });
+        if candidates.is_empty() {
+            return;
+        }
+        for (&owner, task) in &self.tasks {
+            for id in task.stashed() {
+                if candidates.remove(id) {
+                    if let Some(port) = self.ports.get_mut(id) {
+                        port.sender_hint = Some((owner, None));
+                    }
+                    if candidates.is_empty() {
+                        return;
+                    }
+                }
+            }
+            for (&name, right) in &task.space.names {
+                if let Right::Port { object, sends: 1.., .. } = right
+                    && candidates.remove(object)
+                {
+                    if let Some(port) = self.ports.get_mut(object) {
+                        port.sender_hint = Some((owner, Some(name)));
+                    }
+                    if candidates.is_empty() {
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
     pub(super) fn notify_no_senders(&mut self) {
+        // Called under the kernel lock after each send. Only subscribed
+        // ports can become due, in the same object order as self.ports.
         let mut due = BTreeSet::new();
-        for (&id, port) in &self.ports {
-            if let Some((_, sync)) = port.no_senders
-                && port.make_send_count >= sync
-            {
+        for (&id, &(_, sync)) in &self.no_senders {
+            if self.ports[&id].make_send_count >= sync {
                 due.insert(id);
             }
         }
         if due.is_empty() {
             return;
         }
-        for task in self.tasks.values() {
-            for id in task.stashed() {
-                due.remove(id);
-            }
-            for right in task.space.names.values() {
-                if let Right::Port {
-                    object, sends: 1.., ..
-                } = right
-                {
-                    due.remove(object);
-                }
-            }
-            if due.is_empty() {
-                return;
-            }
+        self.exclude_task_senders(&mut due);
+        if due.is_empty() {
+            return;
         }
         for msg in self.ports.values().flat_map(|p| &p.queue) {
             for (_, right) in &msg.transfers {
@@ -130,21 +292,29 @@ impl State {
             }
         }
         for id in due {
-            let source = self.ports.get_mut(&id).unwrap();
-            let (target, _) = source.no_senders.take().unwrap();
-            let count = source.make_send_count;
+            let (target, _) = self.no_senders.remove(&id).unwrap();
+            let count = self.ports[&id].make_send_count;
             let seq = self.serial();
             if let Some(port) = self.ports.get_mut(&target) {
-                port.queue
-                    .push_back(Message::name_notification(seq, count, 70));
+                port.enqueue(Message::name_notification(seq, count, 70));
             }
         }
     }
     pub(super) fn send_possible(&mut self, target: Id, name: u32) {
         let seq = self.serial();
         if let Some(dest) = self.ports.get_mut(&target) {
-            dest.queue
-                .push_back(Message::name_notification(seq, name, 66));
+            dest.enqueue(Message::name_notification(seq, name, 66));
+        }
+    }
+
+    pub(super) fn wake_boot_senders(&mut self, id: Id) {
+        let Some(entries) = self.send_watches.remove(&id) else { return };
+        for (tid, name) in entries {
+            let Some(task) = self.tasks.get(&tid) else { continue };
+            if let Ok(Right::Port { object, sends: 1.., .. }) = task.space.get(name)
+                && *object == id && let Some(event) = &task.wake {
+                signal_boot_event(event);
+            }
         }
     }
 
@@ -152,6 +322,7 @@ impl State {
         if self.ports[&id].full() {
             return;
         }
+        self.wake_boot_senders(id);
         let mut notices = Vec::new();
         for task in self.tasks.values_mut() {
             let s = &mut task.space;
@@ -287,6 +458,10 @@ impl Kernel {
                     }
                 }
             }
+            let reply_to = match space.names.get(&dst) {
+                Some(Right::Once(_, serial)) if remote == 18 => *serial,
+                _ => 0,
+            };
             let dest = space.take(dst, remote).map_err(|_| INVALID_DEST)?;
             let port = state.ports.get(&dest.id).ok_or(INVALID_DEST)?;
             if port.kernel_owner.is_some()
@@ -393,6 +568,7 @@ impl Kernel {
                 // exit while the message is queued.
                 sender: Sender {
                     task: t,
+                    reply_to,
                     pid: if state.init == Some(t) { 1 } else { t as u32 },
                     credentials: state.tasks[&t].credentials,
                     boot_audit: state.tasks[&t].boot_audit,
@@ -420,7 +596,7 @@ impl Kernel {
                 // Context is a pointer in the sender's address space. An
                 // ordinary MOVE_RECEIVE never conveys the sender's guard.
                 let port = state.ports.get_mut(&id).unwrap();
-                port.wake = Default::default();
+                port.set_wake(Default::default());
                 port.transit = Some(dest.id);
                 port.context = 0;
                 port.guarded = false;
@@ -442,8 +618,11 @@ impl Kernel {
                     target.remove(name);
                 }
             }
+            let route = BootRoute::snapshot(&state, dest.id, &msg, None);
             state.ports.get_mut(&dest.id).unwrap().enqueue(msg);
             state.notify_no_senders();
+            drop(state);
+            if let Some(route) = route { route.emit("enqueue"); }
             return Ok(0);
         }
     }
@@ -486,11 +665,14 @@ impl Kernel {
         if too_large && options & 4 != 0 {
             return Ok(Reply::TooLarge(size, (options & 8 != 0).then_some(member)));
         }
+        // The receiving client invalidates its snapshot on a real dequeue.
+        port.watch_depth = false;
         let seqno = port.seqno;
         port.seqno = seqno.wrapping_add(1);
         let context = port.context;
         let was_full = q.len() >= port.limit.unwrap_or(5) as usize;
         let msg = q.pop_front().unwrap();
+        let route = BootRoute::snapshot(&state, id, &msg, Some(t));
         // Notify only on dequeue, including a destructive short receive.
         // Empty polls and MACH_RCV_LARGE probes leave all waiters unchanged.
         self.changed.notify_all();
@@ -503,6 +685,8 @@ impl Kernel {
             state.kill(msg.receivers());
             state.notify_no_senders();
             state.collect_fileports();
+            drop(state);
+            if let Some(route) = route { route.emit("discard"); }
             return Err(if denied { RCV_INVALID_DATA } else { 0x10004004 });
         }
         let Message {
@@ -512,6 +696,7 @@ impl Kernel {
                     pid: sender_pid,
                     credentials,
                     boot_audit,
+                    ..
                 },
             mut packet,
             transfers,
@@ -534,10 +719,20 @@ impl Kernel {
             let name = if let Some(p) = state.ports.get_mut(&right.id) {
                 if right.kind == 16 {
                     p.transit = None;
-                    p.wake = wake.clone();
+                    p.set_wake(wake.clone());
+                    // Messages can arrive while MOVE_RECEIVE has no owner.
+                    // Hand off the readiness edge along with the receive right.
+                    if !p.queue.is_empty() {
+                        p.signal_receiver();
+                    }
                 }
                 let task = state.tasks.get_mut(&t).unwrap();
-                let name = task.space.grant(right);
+                // A header reply grant is unique even when its destination
+                // port is reused. Never infer replies from descriptor rights.
+                let serial = if matches!(offset, TransferSlot::Inline(8)) {
+                    route.as_ref().map_or(0, |r| r.sequence)
+                } else { 0 };
+                let name = task.space.grant_with_serial(right, serial);
                 let kind = match right.kind {
                     16 => 1,
                     17 => 0,
@@ -560,6 +755,8 @@ impl Kernel {
         if receiver.boot_image.parent.is_some() {
             receiver.boot_image.pending = audit.map(|a| (task, a.version));
         }
+        drop(state);
+        if let Some(route) = route { route.emit("dequeue"); }
         Ok(Reply::Message(packet, trailer, task as u32, audit))
     }
 }

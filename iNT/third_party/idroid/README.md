@@ -1,5 +1,36 @@
 # iDroid
 
+The iOS service policy in `ios-disabled.txt` is the iPhone `launchdDisabledLabels` list from
+[tools/fwprep/launchd.go](https://github.com/tiann/iDroid/blob/f8799cc5d0cb528124d74c1b725756ac34132455/tools/fwprep/launchd.go#L37-L257)
+at f8799cc5d0cb528124d74c1b725756ac34132455 (GPL-3.0-or-later, see LICENSE). Converted to one
+label per line on 2026-12-29. The same revision supplies the lists in `ios-launchd.json` and
+the iPhone policy in `tests/idroid_services.py`, adapted from
+[pruneSystemJobs](https://github.com/tiann/iDroid/blob/f8799cc5d0cb528124d74c1b725756ac34132455/tools/fwprep/launchd.go#L814-L874)
+and [disableSystemDaemons](https://github.com/tiann/iDroid/blob/f8799cc5d0cb528124d74c1b725756ac34132455/tools/fwprep/data.go#L689-L739).
+The iPhone directory layout, virtual UTC default and initial persona follow
+[prepareData](https://github.com/tiann/iDroid/blob/f8799cc5d0cb528124d74c1b725756ac34132455/tools/fwprep/data.go#L44-L79).
+The display and ARKit defaults follow
+[seedManagedCoreAnimationPrefs](https://github.com/tiann/iDroid/blob/f8799cc5d0cb528124d74c1b725756ac34132455/tools/fwprep/data.go#L193-L212)
+and
+[seedManagedGlobalPrefs](https://github.com/tiann/iDroid/blob/f8799cc5d0cb528124d74c1b725756ac34132455/tools/fwprep/data.go#L214-L258).
+The iPhone Home Screen defaults in `tests/phase5a.py` and `tests/idroid_services.py` follow
+[Setup completion](https://github.com/tiann/iDroid/blob/f8799cc5d0cb528124d74c1b725756ac34132455/tools/fwprep/data.go#L80-L89),
+[migration records](https://github.com/tiann/iDroid/blob/f8799cc5d0cb528124d74c1b725756ac34132455/tools/fwprep/data.go#L571-L603)
+and [managed SpringBoard settings](https://github.com/tiann/iDroid/blob/f8799cc5d0cb528124d74c1b725756ac34132455/tools/fwprep/data.go#L813-L923).
+The Windows host preserves signed firmware and writes the launchd disabled database on a
+dedicated volume. For the supported 24C69 launchd, `src/darwin/launchd_registration.hpp`
+applies the same removals to the decoded job dictionary through guest libxpc before
+registration. The spawn policy remains available for older plans and other versions.
+Android daemon injection and optional package restorations are omitted.
+
+On 2026-12-29, `src/darwin/idle_exit.hpp`, `system_process.hpp` and `process.hpp` adapted
+the protected daemon list, RAM and pressure thresholds, idle timing and respawn guard from
+[kernel/proc.cpp](https://github.com/tiann/iDroid/blob/f8799cc5d0cb528124d74c1b725756ac34132455/kernel/proc.cpp#L2132-L2516)
+and [kernel/proc.h](https://github.com/tiann/iDroid/blob/f8799cc5d0cb528124d74c1b725756ac34132455/kernel/proc.h)
+from the same revision (GPL-3.0-or-later). The Windows implementation uses Job accounting,
+physical memory and page file usage. Only eligible, explicitly clean platform daemons may
+accept requests at a scheduler wait. Application and extension shedding is omitted.
+
 Files from [tiann/iDroid](https://github.com/tiann/iDroid/tree/a64df1cec9600a74c423cf9f0f61a056b09be953) at a64df1cec9600a74c423cf9f0f61a056b09be953. See [LICENSE](LICENSE). Changes are listed below.
 
 - kernel/macho.h and tests/host/machotest.cpp provide the Mach-O command reader and its upstream regression tests. Replaced the compiler-specific memcpy builtin with standard C++ memcpy on 2026-12-15 for MSVC.

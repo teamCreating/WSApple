@@ -14,6 +14,11 @@ public:
     virtual bool hasThreadPointer() const { return false; }
     virtual bool canMapGuestCode() const { return false; }
     virtual bool canPageIn() const { return false; }
+    // Drop cached writable translations before returning a private page's
+    // footprint credit. Backends without a translation cache need no work.
+    virtual void rearmWrite(uint64_t) {}
+    // Return true only when the backend installed this exact dyld page.
+    virtual bool mapImmutableCachePage(uint64_t) { return false; }
     virtual bool supportsSharedFiles() const { return false; }
     virtual void mapShared(uint64_t, uint64_t, unsigned, void*) {
         throw std::runtime_error("shared file mapping unavailable");

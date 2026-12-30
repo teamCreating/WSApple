@@ -84,24 +84,96 @@ inline bool derKeyIs(Bytes key, std::string_view name) {
     return key.size() == name.size() && std::memcmp(key.data(), name.data(), name.size()) == 0;
 }
 
-inline bool verifiedBooleanEntitlement(const VerifiedCodeDirectory& code, std::string_view name) {
-    auto slot = verifiedSpecialSlot(code, SpecialSlot::derEntitlements);
-    if (!slot || slot->empty()) return false;
-    auto dictionary = coreEntitlementsDictionary(*slot);
-    if (!dictionary) return false;
-    std::optional<bool> value;
+template<size_t N>
+inline std::array<bool, N> booleanEntitlementsFromBlob(std::optional<Bytes> blob,
+                                                       const std::array<std::string_view, N>& names) {
+    std::array<bool, N> result{};
+    if (!blob || blob->size() <= 8) return result;
+    auto dictionary = coreEntitlementsDictionary(blob->subspan(8));
+    if (!dictionary) return result;
+    // 0 = unset, 1 = false, 2 = true, 3 = duplicate/invalid (per key).
+    std::array<uint8_t, N> states{};
     while (!dictionary->empty()) {
         auto pair = derField(*dictionary, 0x30);
-        if (!pair) return false;
+        if (!pair) return {};
         auto key = derField(*pair, 0x0c);
         auto entry = derValue(*pair);
-        if (!key || !entry || !pair->empty()) return false;
-        if (!derKeyIs(*key, name)) continue;
-        if (value || entry->tag != 1 || entry->bytes.size() != 1 ||
-            (entry->bytes[0] != 0 && entry->bytes[0] != 0xff)) return false;
-        value = entry->bytes[0] != 0;
+        if (!key || !entry || !pair->empty()) return {};
+        for (size_t i = 0; i < N; ++i) {
+            if (!derKeyIs(*key, names[i])) continue;
+            if (states[i] || entry->tag != 1 || entry->bytes.size() != 1 ||
+                (entry->bytes[0] != 0 && entry->bytes[0] != 0xff)) {
+                states[i] = 3;
+            } else {
+                states[i] = entry->bytes[0] ? 2 : 1;
+            }
+            break;
+        }
     }
-    return value.value_or(false);
+    for (size_t i = 0; i < N; ++i) result[i] = states[i] == 2;
+    return result;
+}
+
+inline bool verifiedBooleanEntitlement(const VerifiedCodeDirectory& code, std::string_view name) {
+    auto blob = verifiedSpecialBlob(code, SpecialSlot::derEntitlements);
+    const std::array<std::string_view, 1> names{name};
+    return booleanEntitlementsFromBlob(blob, names)[0];
+}
+
+struct FileSandboxEntitlements {
+    bool manager = false, bypass = false;
+    std::vector<std::string> read, write;
+};
+
+// The caller supplies the running image's verified slot 7 with its blob
+// header. Reject ambiguous rights without retaining earlier grants.
+inline FileSandboxEntitlements fileSandboxEntitlements(Bytes blob) {
+    if (blob.size() <= 8 || be32(blob.data()) != 0xfade7172u || be32(blob.data() + 4) != blob.size())
+        return {};
+    auto dictionary = coreEntitlementsDictionary(blob.subspan(8));
+    if (!dictionary) return {};
+    constexpr std::array<std::string_view, 6> names{
+        "com.apple.private.security.container-manager",
+        "com.apple.private.sandbox.container-manager",
+        "com.apple.private.security.no-sandbox",
+        "com.apple.private.security.storage.AppDataContainers",
+        "com.apple.security.temporary-exception.files.absolute-path.read-only",
+        "com.apple.security.temporary-exception.files.absolute-path.read-write",
+    };
+    std::array<bool, names.size()> seen{};
+    FileSandboxEntitlements result;
+    while (!dictionary->empty()) {
+        auto pair = derField(*dictionary, 0x30);
+        if (!pair) return {};
+        auto key = derField(*pair, 0x0c);
+        auto value = derValue(*pair);
+        if (!key || key->empty() || !value || !pair->empty()) return {};
+        auto match = std::ranges::find_if(names, [&](auto name) { return derKeyIs(*key, name); });
+        if (match == names.end()) continue;
+        auto index = size_t(match - names.begin());
+        if (seen[index]) return {};
+        seen[index] = true;
+        if (index < 4) {
+            if (value->tag != 1 || value->bytes.size() != 1) return {};
+            if (!value->bytes[0]) continue;
+            if (value->bytes[0] != 0xff) return {};
+            if (index < 2) result.manager = true;
+            result.bypass = true;
+            continue;
+        }
+        if (value->tag != 0x30) return {};
+        auto& paths = index == 4 ? result.read : result.write;
+        while (!value->bytes.empty()) {
+            auto item = derField(value->bytes, 0x0c);
+            if (!item || item->empty() || item->front() != '/' || item->size() > INT_MAX) return {};
+            std::string_view path(reinterpret_cast<const char*>(item->data()), item->size());
+            if (path.find('\0') != path.npos ||
+                !MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path.data(), int(path.size()), nullptr, 0))
+                return {};
+            paths.emplace_back(path);
+        }
+    }
+    return result;
 }
 
 inline std::optional<Bytes> constraintField(Bytes& entries, std::string_view name, uint8_t tag) {
@@ -121,14 +193,16 @@ inline bool constraintByte(Bytes& entries, std::string_view name, uint8_t tag, u
 
 // LWCR v1. Consume the entire dictionary so extra facts, duplicate keys,
 // or a different constraint language version remain unsupported.
-inline bool requiresKernelParent(Bytes input) {
+inline bool requiresParentFact(Bytes input, std::string_view fact) {
     auto dictionary = coreEntitlementsDictionary(input);
     if (!dictionary || !constraintByte(*dictionary, "ccat", 0x02, 0) ||
         !constraintByte(*dictionary, "comp", 0x02, 1)) return false;
     auto requirements = constraintField(*dictionary, "reqs", 0xb0);
-    return requirements && constraintByte(*requirements, "is-kernel-proc", 0x01, 0xff) &&
+    return requirements && constraintByte(*requirements, fact, 0x01, 0xff) &&
         requirements->empty() && constraintByte(*dictionary, "vers", 0x02, 1) && dictionary->empty();
 }
+inline bool requiresKernelParent(Bytes input) { return requiresParentFact(input, "is-kernel-proc"); }
+inline bool requiresInitParent(Bytes input) { return requiresParentFact(input, "is-init-proc"); }
 
 // The launchd spawn constraint is an assertion about the selected file.
 // Only a single signing identifier is supported. Reject extra predicates,

@@ -82,6 +82,7 @@ struct Desktop {
     HANDLE wheelTimer = nullptr;
     bool wheelArmed = false, wheelFallback = false, frameTiming = false;
     bool wasMinimized = false;
+    std::atomic<bool> bootMinimized{false};
     PointerQueue pointers;
     BootPointerGate* boot = nullptr;
     bool reportedBootPaint = false;
@@ -108,6 +109,7 @@ struct Desktop {
     Frame image{};
     std::mutex mutex;
     std::condition_variable picked;
+    std::condition_variable captureTaken;
     struct PickerRequest { std::string types; bool multiple; };
     std::optional<PickerRequest> request;
     std::vector<std::filesystem::path> selected;
@@ -801,7 +803,8 @@ struct Desktop {
                     else if (w == VK_F8) {
                         if (self->boot->swipeKey(self->pointers, message == WM_KEYDOWN, self->paintedBoot,
                                                 self->paintedAt, *time) && self->trace)
-                            std::fprintf(stderr, "\nwindow-hid swipe-up sequence=%u\n", self->paintedBoot.sequence);
+                            std::fprintf(stderr, "\nwindow-hid swipe-up sequence=%u tick=%llu\n",
+                                         self->paintedBoot.sequence, (unsigned long long)GetTickCount64());
                     } else if (self->boot->buttonKey(message == WM_KEYDOWN, self->paintedBoot,
                                                    self->paintedAt, *time) && self->trace)
                         std::fprintf(stderr, "\nwindow-power short-press sequence=%u\n", self->paintedBoot.sequence);
@@ -856,6 +859,7 @@ struct Desktop {
                 if (self->boot) self->paintedAt = GetTickCount64();
                 break;
             case WM_SIZE: {
+                self->bootMinimized.store(w == SIZE_MINIMIZED);
                 LARGE_INTEGER restored{};
                 if (self->trace && !self->key.empty()) {
                     bool minimized = w == SIZE_MINIMIZED;
@@ -1025,7 +1029,14 @@ struct Desktop {
             throw std::runtime_error("invalid desktop frame");
         prepareListTexture(frame, layerServer, trace);
         {
-            std::lock_guard lock(mutex);
+            std::unique_lock lock(mutex);
+            // Initial swapchain setup can span several guest frames. Preserve
+            // the one diagnostic GPU capture until the HWND thread takes it.
+            // Ordinary presents still coalesce. Never block shutdown indefinitely.
+            if (boot && pending.capturedVariedRGB)
+                captureTaken.wait_for(lock, std::chrono::seconds(2), [this] {
+                    return closing.load() || !pending.capturedVariedRGB;
+                });
             std::swap(pending, frame);
             pendingWheels = polledWheels;
             pendingDrag = polledDrag;
@@ -1078,6 +1089,7 @@ struct Desktop {
         localPasteboard = usesUIKit && (paths.localPasteboard || paths.isolatedPasteboard);
         if (usesUIKit) paths.visibility = &scene;
         paths.cancelled = [this] { return closing && GetTickCount64() >= closeDeadline; };
+        if (boot) paths.bootMinimized = [this] { return bootMinimized.load(); };
         paths.interactive = true;
         worker = std::thread([this, paths = std::move(paths), guest = std::move(guest)] {
             try { status = guest(paths); }
@@ -1113,6 +1125,7 @@ struct Desktop {
                     drag = pendingDrag;
                     picker = request;
                 }
+                if (next.capturedVariedRGB) captureTaken.notify_one();
                 if (next.renderReady.valid() &&
                     !(next.signalQueued.valid() && next.signalQueued.get()) &&
                     !next.renderReady.get()) next = {};

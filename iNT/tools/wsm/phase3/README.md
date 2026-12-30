@@ -57,6 +57,8 @@ python tools/ipa.py run-pasteboard-group --sysroot .cache/sysroot com.xsxs18.Fil
 
 `phase3_boot_foreground_task_v1` 仅返回同一父任务授权的应用任务编号和审计身份，供调用者本地查询 PID 和审计令牌。每次使用时都要核验任务和镜像代数。查询不记录消息送达，不能据此读取签名或建立凭证。任一端换入新镜像或退出都会终止原授权。运行这条前台启动路径须使用配套的私有桥。
 
+另一路只读查询供已核验的 runningboardd 使用。launchd 在放行直接启动的 mobile 工作进程前，用 `phase3_boot_seed_image_v1` 暂存签名和 BSD 信息。工作进程发布镜像时替换暂存信息。xpcproxy 换入应用或扩展时，在通知 NOTE_EXEC 前按新审计代次发布镜像。`phase3_boot_launch_task_v1` 校验同一父任务、角色和 Windows 进程存活状态。代次为零只查询任务编号和身份，读取镜像须提供匹配的非零代次。该查询不会登记收件记录，也不授予进程控制权或额外转发权。
+
 如果应用尚未直接给 runningboardd 发消息，runningboardd 仍可在完整收到同级进程的请求后，通过该请求头携带的一次性回复权回送只读任务名。发送时重新核验请求者与前台应用，限 `COPY_SEND`。普通发送、来自描述符的一次性权利以及部分投递的请求均不适用。一般接收方必须已经直接收到该应用的消息且身份仍有效，否则收到失效名称。
 
 原版 SpringBoard 可能先收到 runningboardd 的回复，再收到前台应用的首条消息。只有已核验 24C69 签名、路径和账户的 SpringBoard 能以直接启动的移动服务身份启用 `phase3_boot_enable_foreground_receiver_v1`。收到上述一次性回复时，`phase3_boot_valid_foreground_reply_v1` 核对三方任务、审计代数、同一父任务、服务角色和两端互相收件记录。通过完整投递后，SpringBoard 能对此名查询 PID 与审计令牌，使用时再次核验。该查询不创建应用观察记录，不授予读取签名、查询任意 PID 或转发的权限。实际收到应用消息后按原有规则处理。
@@ -66,6 +68,8 @@ python tools/ipa.py run-pasteboard-group --sysroot .cache/sysroot com.xsxs18.Fil
 可选接口 `uint32_t phase3_boot_poll(Task *task, const uint32_t *names, const uint32_t *flags, uint32_t *results, uint32_t count)` 允许在一次只读快照中混合查询同一系统任务的 1 至 256 个名称。按输入顺序，每项写两个 32 位字：标志 0 返回 `[队列长度, 0]`，1 返回 `[队列长度, 是否有发送权]`，2 返回 `[端口类型位图, 0]`。类型与 `phase3_v2_control` 的操作 7 一致，未知名称返回零；队列查询要求接收权。仅当标志 1 的有效接收端没有本地发送权时，才需要搜索其他任务的发送权。成功返回零；空指针、无效数量、未知标志或未获授权均返回非零，不写入结果。旧桥或查询失败时仍可回退到原有接口。
 
 在 System Mode 的消息体中，若复制的发送权在入队前已成为死名，接收方得到 `MACH_PORT_DEAD`，发送方保留原死名引用。宿主处理已观察到的死亡，配套私有桥在队列锁内检查并发发生的死亡。此规则也适用于已经展开的端口数组。未知名称仍会导致整条消息失败，死名不能用作发送目标。使用配套 DLL 运行 `build/trust_ports.exe --service-bootstrap` 可检查带有一次性完成通知的图层提交。
+
+转移接收权时，原任务可能仍持有指向该端口的一次性发送权。宿主在入队前为这些名称逐个建立共享权利，入队成功后保留客体名称并切换到共享队列。失败时静默撤销临时权利，避免产生伪造的 MACH_NOTIFY_SEND_ONCE。重试时重新枚举当前持有的名称。此路径需要配套 DLL 的控制操作 16 至 18。可在仓库根目录运行 `.\build.ps1 -Bridge` 一起构建宿主和私有桥。
 
 宿主创建任务时绑定客体 PID、UID、GID 和审计代数。成功 exec 时，`phase3_boot_exec` 只更新该 worker 已绑定任务的代数。调用通过宿主继承的私有管道传递，TCP 接口拒绝此请求。Mach 审计尾部保留入队时的身份。`phase3_boot_received_audit_v2` 将快照传给宿主，System Mode 需配套更新宿主和 DLL。WSM 传输任务号继续用于连接与端口权利。审计登录会话待实现。
 
@@ -151,3 +155,35 @@ QuartzCore 创建远程上下文时，客户端会显式发送自己的任务名
 已发布映像的 System Mode 工作者可在 IOCoreSurfaceRoot 连接上通过方法 35 取得本地表面的发送权。当前只支持选项 0 和单层线性 BGRA 或 `w30r`，直接送显只接受 BGRA。发送者必须持有该名称，接收方通过方法 34 使用已交付的名称建立本地映射。表面编号只在所属任务内有效。
 
 私有通道用 OOL 填充字节 0x45 标记整页共享区。首个 16 KiB 页保存宿主校验的布局和互斥锁，其后是客体状态页和像素页。整个区域上限为 16 MiB，客体只能映射后两部分。接收方不能再跨任务转发，普通内存映射也不能使用此发送权。调用 `build/trust_ports.exe --service-bootstrap` 可验证短接收、跨任务读写和锁、重复查找及释放。异常终止持锁进程后的锁恢复仍未实现。
+
+### 系统数据卷的匿名临时文件
+
+使用 `--expanded-services --temp-fileports` 校验配套的 DLL 和 sessiond。启动管理器在子进程恢复运行前按 PID 和审计代次绑定一次工作进程引用。PROCESS_DUP_HANDLE 用于文件端口，SYNCHRONIZE 用于只读查询时检查工作进程是否已退出。
+
+已验证的平台进程可导出系统数据卷上已解除链接的普通读写文件。受保护、追加和非阻塞描述符不在支持范围内。WSM 令排队中的发送权保留同一个打开文件，导入方获得带 CLOEXEC 的描述符，共享当前位置。没有客体可见的原生句柄或可重开的路径。旧版 DLL 无此接口。
+
+用 `trust_ports.exe --service-bootstrap` 核对输出 `Live temporary fileport retained the queued handle and shared offset`。该用例检查错误代次、重复绑定、原描述符提前关闭、释放发送权和最后一个引用关闭。另用 `native_memory.exe` 验证删除前后与受保护描述符的差异。
+
+### 系统数据卷的只读文件
+
+使用 `--expanded-services --data-fileports` 选择同时支持匿名文件和具名只读文件的桥。具名文件沿用原生只读权限，WSM 保存的客体路径仅供描述符元数据使用。仅元数据、受保护、追加和非阻塞文件不支持这种导出。运行 `trust_ports.exe --service-bootstrap` 核对输出 `Live data reader fileport preserves read-only access`，其中包括写入拒绝和端口类型隔离。
+
+### 系统数据目录的文件端口
+
+已验证的平台进程可将只读打开且无保护标记的系统数据目录转换为文件端口。桥接使用标记 0x55 的单页快照，仅传递客体路径、卷标识、文件 ID 和创建时间。该端口不能映射为客体内存。接收进程用自己的权限重新打开目录，禁止跟随链接，核对身份后返回设有 CLOEXEC 的新描述符。目录改名或被替换会导致导入失败，目录游标不共享。
+
+运行 `trust_ports.exe --service-bootstrap` 验证 `directory fileport transfer passed`，另用 `native_memory.exe` 验证权限变化、相对路径和文件标识检查。
+
+### NECP 策略会话的文件端口
+
+第 30 轮起可使用 `--expanded-services --send-possible` 选择带策略会话和远端可写通知的桥。旧版 `--policy-fileports` 仍固定第 26 至 29 轮的文件组合。新桥的 `phase3_boot_poll` 字段 3 返回本任务的权利类型及是否可发送，不返回远端队列长度。发送方以同步值 0 订阅消息 66 后，带 MACH_SEND_NOTIFY 的重试若遇到队满超时，就启用该请求。下一次观察到可写时发出一次通知。可用 `trust_ports.exe --service-bootstrap` 的 `Delayed send-possible notification after remote listener drain passed` 输出核对。
+
+启用 `--expanded-services --policy-fileports` 时，回归脚本单独核对配套 DLL 和 sessiond 的哈希。桥导出 `phase3_boot_necp_policy_v1`，用私有标记 0x53 转交一个宿主管理的共享页。旧桥只能使用进程内策略对象。普通客体 OOL 消息的标记在发送时会被清除。
+
+只有签名和信任缓存均已核验、具有 `com.apple.private.necp.policies` 的系统进程才能创建会话和转换文件端口。会话保存优先级、锁定进程 PID 和审计版本。接收者不能把这一页映射到客体地址空间，也不能把导入的会话再次跨任务转发。
+
+动作 1 至 6 在共享页内管理待应用和已应用的客体策略，每张表最多 64 条、7552 字节。动作 4 提交当前快照。实现只校验外层 TLV 格式并保留原始内容，不对流量求值，也不修改 Windows 网络策略。持锁进程异常退出后的恢复尚未实现。
+
+运行 `trust_ports.exe --service-bootstrap` 时，应确认输出含 `Live policy fileport survives transfer and send-right release`，旧桥会跳过这项测试。另用 `native_memory.exe` 验证锁定、关闭、重新导入和拒绝无权限的调用。
+
+第 61 轮候选使用 --expanded-services --send-watch。导出 phase3_boot_send_watch_v1 的桥额外支持字段 0x103。第二个字为 1 表示可写，2 表示队列满且已登记一次性唤醒，0 表示不可写且没有确认登记。字段 3 仍只读。唤醒会触发复查，只有复查可写才尝试投递 66。registered 累计成功登记的查询行数，含重复查询。该组合把路由记录单独写到证据目录 boot-routes.log，避免打断 launchd 的多段启动记录。

@@ -6,7 +6,11 @@
 #include <array>
 #include <bit>
 #include <cstdint>
+#include <cstdio>
+#include <cstring>
 #include <memory>
+#include <new>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -48,6 +52,7 @@ struct BootstrapEndpoint {
     std::shared_ptr<void> attached{};
     uint32_t second = 0;
     std::shared_ptr<void> wake{};
+    uint32_t publishedVersion = 0;
 };
 
 struct NotificationEndpoint {
@@ -71,11 +76,13 @@ struct NotificationGrant {
 class SessionIpc {
     std::shared_ptr<void> module;
     void* task = nullptr;
+    std::vector<uint8_t> receiveScratch;
     void (*close)(void*) = nullptr;
     uint32_t (*control)(void*, uint32_t, uint32_t, uint32_t) = nullptr;
     int32_t (*notificationMemory)(void*, bool, bool, HANDLE*) = nullptr;
     uint32_t (*message)(void*, uint32_t, void*, uint32_t, uint32_t, void*, uint32_t*) = nullptr;
     void* (*section)(void*, uint64_t*, uint32_t, const void**) = nullptr;
+    HANDLE (*cloneSection)(void*, uint64_t, uint32_t) = nullptr;
     void* (*fileSection)(void*, uint64_t*, uint32_t, const void**, HANDLE) = nullptr;
     void (*releaseSection)(void*, uint64_t, uint32_t, const void*) = nullptr;
     struct SectionRelease {
@@ -136,16 +143,26 @@ class SessionIpc {
         return nullptr;
 #endif
     }
-    bool bind(HMODULE dll) {
-        close = std::bit_cast<decltype(close)>(GetProcAddress(dll, "phase3_close"));
-        control = std::bit_cast<decltype(control)>(GetProcAddress(dll, "phase3_v2_control"));
-        notificationMemory = std::bit_cast<decltype(notificationMemory)>(
-            GetProcAddress(dll, "phase3_notification_memory"));
-        message = std::bit_cast<decltype(message)>(GetProcAddress(dll, "phase3_v3_message"));
-        section = std::bit_cast<decltype(section)>(GetProcAddress(dll, "phase3_section"));
-        fileSection = std::bit_cast<decltype(fileSection)>(GetProcAddress(dll, "phase3_file_section"));
-        releaseSection = std::bit_cast<decltype(releaseSection)>(GetProcAddress(dll, "phase3_release_section"));
-        bootCopyPair = std::bit_cast<decltype(bootCopyPair)>(GetProcAddress(dll, "phase3_boot_copy_send_v4"));
+    struct Exports {
+        FARPROC close, control, message, section, fileSection, releaseSection, bootCopyPair, cloneSection, notificationMemory;
+    };
+    static Exports resolve(HMODULE dll) {
+        return {GetProcAddress(dll, "phase3_close"), GetProcAddress(dll, "phase3_v2_control"),
+                GetProcAddress(dll, "phase3_v3_message"), GetProcAddress(dll, "phase3_section"),
+                GetProcAddress(dll, "phase3_file_section"), GetProcAddress(dll, "phase3_release_section"),
+                GetProcAddress(dll, "phase3_boot_copy_send_v4"), GetProcAddress(dll, "phase3_clone_section"),
+                GetProcAddress(dll, "phase3_notification_memory")};
+    }
+    bool bind(const Exports& api) {
+        close = std::bit_cast<decltype(close)>(api.close);
+        control = std::bit_cast<decltype(control)>(api.control);
+        notificationMemory = std::bit_cast<decltype(notificationMemory)>(api.notificationMemory);
+        message = std::bit_cast<decltype(message)>(api.message);
+        section = std::bit_cast<decltype(section)>(api.section);
+        cloneSection = std::bit_cast<decltype(cloneSection)>(api.cloneSection);
+        fileSection = std::bit_cast<decltype(fileSection)>(api.fileSection);
+        releaseSection = std::bit_cast<decltype(releaseSection)>(api.releaseSection);
+        bootCopyPair = std::bit_cast<decltype(bootCopyPair)>(api.bootCopyPair);
         return close && control && message && section && releaseSection;
     }
 public:
@@ -191,7 +208,7 @@ public:
         auto open = std::bit_cast<void*(*)()>(GetProcAddress(dll, "phase3_open"));
         named = std::bit_cast<decltype(named)>(GetProcAddress(dll, "phase3_named_service"));
         if (!extraServices.empty() && !named) return false;
-        if (open && bind(dll)) task = open();
+        if (open && bind(resolve(dll))) task = open();
         return task != nullptr;
     }
     int32_t openNotificationMemory(bool create, bool exclusive, HANDLE& handle) {
@@ -205,24 +222,47 @@ public:
         auto root = std::bit_cast<void*(*)(uint32_t, uint32_t, uint32_t, uint32_t)>(GetProcAddress(dll, "phase3_boot_root_v3"));
         bootCopy = std::bit_cast<decltype(bootCopy)>(GetProcAddress(dll, "phase3_boot_copy_send_v3"));
         bootAudit = std::bit_cast<decltype(bootAudit)>(GetProcAddress(dll, "phase3_boot_received_audit_v2"));
-        if (!root || !bootCopy || !bootAudit || !bind(dll)) return false;
-        module = std::shared_ptr<void>(dll, [](void*) {});
+        if (!root || !bootCopy || !bootAudit || !bind(resolve(dll))) return false;
+        module = std::shared_ptr<void>(std::shared_ptr<void>{}, dll);
         task = root(identity.pid, identity.uid, identity.gid, identity.version);
         wake = createWake(identity);
         return task != nullptr;
     }
     HANDLE wakeEvent() const { return wake.get(); }
     bool bootChild(BootstrapEndpoint& endpoint) {
+        static const bool profile = [] {
+            char flag[4]{};
+            auto n = GetEnvironmentVariableA("IUWP_PROFILE_TRANSLATION", flag, sizeof flag);
+            return n == 1 && flag[0] == '1';
+        }();
+        LARGE_INTEGER freq{}, t0{}, t1{}, t2{};
+        if (profile) {
+            QueryPerformanceFrequency(&freq);
+            QueryPerformanceCounter(&t0);
+        }
         auto dll = bootBridge();
+        if (profile) QueryPerformanceCounter(&t1);
         if (task || module || hasServices() || !dll) return false;
-        auto attach = std::bit_cast<void*(*)(HANDLE, HANDLE, uint32_t)>(GetProcAddress(dll, "phase3_boot_attach"));
-        bootAudit = std::bit_cast<decltype(bootAudit)>(GetProcAddress(dll, "phase3_boot_received_audit_v2"));
-        if (!attach || !bootAudit || !bind(dll)) return false;
-        module = std::shared_ptr<void>(dll, [](void*) {});
-        if (!endpoint.attached) {
+        // Only bootBridge is pinned across exec. An ordinary connection
+        // owns a releasable module and must resolve its own exports.
+        static const auto api = resolve(dll);
+        static const auto attach = std::bit_cast<void*(*)(HANDLE, HANDLE, uint32_t)>(GetProcAddress(dll, "phase3_boot_attach"));
+        static const auto audit = std::bit_cast<decltype(bootAudit)>(GetProcAddress(dll, "phase3_boot_received_audit_v2"));
+        bootAudit = audit;
+        if (!attach || !bootAudit || !bind(api)) return false;
+        module = std::shared_ptr<void>(std::shared_ptr<void>{}, dll);
+        const bool coldAttach = !endpoint.attached;
+        if (coldAttach) {
             auto child = attach(endpoint.input.release(), endpoint.output.release(), endpoint.name);
             if (!child) return false;
             endpoint.attached.reset(child, close);
+        }
+        if (profile && coldAttach && freq.QuadPart > 0) {
+            QueryPerformanceCounter(&t2);
+            auto toUs = [&](LARGE_INTEGER a, LARGE_INTEGER b) {
+                return (unsigned long long)((b.QuadPart - a.QuadPart) * 1'000'000 / freq.QuadPart);
+            };
+            std::fprintf(stderr, "boot-attach dll_us=%llu attach_us=%llu\n", toUs(t0, t1), toUs(t1, t2));
         }
         attached = endpoint.attached;
         wake = endpoint.wake;
@@ -309,6 +349,41 @@ public:
         return id;
     }
     static constexpr uint32_t maxPeerImage = 100 * 1024;
+    bool seedLaunchImage(BootAudit audit, const std::vector<uint8_t>& bytes) {
+        using Seed = uint32_t(*)(const void*, const BootAudit*, const uint8_t*, uint32_t);
+        if (!bootSession() || attached || bytes.empty() || bytes.size() > maxPeerImage) return false;
+        static auto seed = std::bit_cast<Seed>(GetProcAddress(bootBridge(), "phase3_boot_seed_image_v1"));
+        return seed && !seed(task, &audit, bytes.data(), uint32_t(bytes.size()));
+    }
+    uint32_t launchTask(uint32_t pid, BootAudit& out, uint32_t version = 0,
+                        std::vector<uint8_t>* image = nullptr) {
+        out = {};
+        if (image) image->clear();
+        if (!bootSession() || !attached || pid <= 1 || pid > INT32_MAX || bool(version) != bool(image)) return 0;
+        using Query = uint32_t(*)(void*, uint32_t, uint32_t, BootAudit*, uint8_t*, uint32_t, uint32_t*);
+        static auto query = std::bit_cast<Query>(GetProcAddress(bootBridge(), "phase3_boot_launch_task_v1"));
+        if (!query) return 0;
+        BootAudit audit{};
+        uint32_t n = 0;
+        if (image) image->resize(maxPeerImage);
+        auto id = query(task, pid, version, &audit, image ? image->data() : nullptr, image ? maxPeerImage : 0, &n);
+        if (!id || audit.pid != pid || !audit.version || audit.version > INT32_MAX ||
+            (image && (audit.version != version || !n || n > maxPeerImage))) {
+            if (image) image->clear();
+            return 0;
+        }
+        if (image) image->resize(n);
+        out = audit;
+        return id;
+    }
+    static bool publishExecImage(BootstrapEndpoint& endpoint, uint32_t version, const std::vector<uint8_t>& data) {
+        if (!endpoint.attached || !version || data.empty() || data.size() > maxPeerImage) return false;
+        using Publish = uint32_t(*)(void*, uint32_t, const uint8_t*, uint32_t);
+        static auto publish = std::bit_cast<Publish>(GetProcAddress(bootBridge(), "phase3_boot_publish_image_v1"));
+        if (!publish || publish(endpoint.attached.get(), version, data.data(), uint32_t(data.size()))) return false;
+        endpoint.publishedVersion = version;
+        return true;
+    }
     bool publishImage(uint32_t version, const std::vector<uint8_t>& data) {
         if (!bootSession() || !attached || !version || data.empty() || data.size() > maxPeerImage) return false;
         using Publish = uint32_t(*)(void*, uint32_t, const uint8_t*, uint32_t);
@@ -327,6 +402,59 @@ public:
         return data;
     }
     enum class ServicePort : uint32_t { declare = 1, bindConnection, matches };
+    bool supportsTempFiles() const {
+        return bootSession() && GetProcAddress(bootBridge(), "phase3_boot_file_worker_v1");
+    }
+    bool supportsReaderFiles() const {
+        return bootSession() && GetProcAddress(bootBridge(), "phase3_boot_make_reader_v1");
+    }
+    bool supportsWriterFiles() const {
+        return bootSession() && GetProcAddress(bootBridge(), "phase3_boot_make_writer_v1") &&
+               GetProcAddress(bootBridge(), "phase3_boot_open_writer_v1");
+    }
+    uint32_t makeNamedFile(HANDLE file, std::string_view path, bool writer) {
+        using Make = uint32_t(*)(void*, HANDLE, const char*, size_t);
+        if (!bootSession() || !attached || !file || path.empty()) return 0;
+        static auto readPort = std::bit_cast<Make>(GetProcAddress(bootBridge(), "phase3_boot_make_reader_v1"));
+        static auto writePort = std::bit_cast<Make>(GetProcAddress(bootBridge(), "phase3_boot_make_writer_v1"));
+        auto make = writer ? writePort : readPort;
+        return make ? make(task, file, path.data(), path.size()) : 0;
+    }
+    IpcHandle openNamedFile(uint32_t name, std::array<char, 1024>& path, bool writer) {
+        using Open = HANDLE(*)(void*, uint32_t, char*);
+        if (!bootSession() || !attached || !name) return {};
+        static auto readPort = std::bit_cast<Open>(GetProcAddress(bootBridge(), "phase3_boot_open_reader_v1"));
+        static auto writePort = std::bit_cast<Open>(GetProcAddress(bootBridge(), "phase3_boot_open_writer_v1"));
+        auto open = writer ? writePort : readPort;
+        return IpcHandle(open ? open(task, name, path.data()) : nullptr);
+    }
+    bool bindFileWorker(BootAudit audit, HANDLE process) {
+        using Bind = uint32_t(*)(void*, uint32_t, uint32_t, HANDLE);
+        if (!bootSession() || attached || !process) return false;
+        static auto bindWorker = std::bit_cast<Bind>(GetProcAddress(bootBridge(), "phase3_boot_file_worker_v1"));
+        if (!bindWorker) return true; // Older boot runtimes have no temporary fileports.
+        HANDLE restricted = nullptr;
+        if (!DuplicateHandle(GetCurrentProcess(), process, GetCurrentProcess(), &restricted,
+                             PROCESS_DUP_HANDLE | SYNCHRONIZE, FALSE, 0)) return false;
+        return bindWorker(task, audit.pid, audit.version, restricted) != 0;
+    }
+    uint32_t makeTemp(HANDLE file) {
+        using Make = uint32_t(*)(void*, HANDLE);
+        if (!bootSession() || !attached || !file) return 0;
+        static auto make = std::bit_cast<Make>(GetProcAddress(bootBridge(), "phase3_boot_make_temp_v1"));
+        return make ? make(task, file) : 0;
+    }
+    IpcHandle openTemp(uint32_t name) {
+        using Open = HANDLE(*)(void*, uint32_t);
+        if (!bootSession() || !attached || !name) return {};
+        static auto open = std::bit_cast<Open>(GetProcAddress(bootBridge(), "phase3_boot_open_temp_v1"));
+        return IpcHandle(open ? open(task, name) : nullptr);
+    }
+    bool supportsPolicyTransfer(uint8_t marker) const {
+        using Version = uint32_t(*)();
+        static auto version = std::bit_cast<Version>(GetProcAddress(bootBridge(), "phase3_boot_necp_policy_v1"));
+        return version && version() == marker;
+    }
     bool servicePort(ServicePort operation, uint32_t port, uint32_t listener = 0) {
         if (!bootSession() || !port) return false;
         using Access = uint32_t(*)(void*, uint32_t, uint32_t, uint32_t);
@@ -347,11 +475,37 @@ public:
     }
     // Mixed readiness snapshots avoid a pipe round trip per death watch and
     // only need a search for remote senders when NO_SENDERS is armed.
-    enum PollField : uint32_t { queueDepth = 0, queueAndSenders = 1, rightType = 2 };
+    enum PollField : uint32_t { queueDepth = 0, queueAndSenders = 1, rightType = 2, sendReadiness = 3,
+                                watchQueueDepth = 0x100, watchSendReadiness = 0x103 };
+    static bool supportsDepthWatch() {
+        static const bool supported = GetProcAddress(bootBridge(), "phase3_boot_depth_watch_v1") != nullptr;
+        return supported;
+    }
+    static bool supportsSendWatch() {
+        static const bool supported = GetProcAddress(bootBridge(), "phase3_boot_send_watch_v1") != nullptr;
+        return supported;
+    }
+    static constexpr uint32_t maxBootPoll = 2048;
+    using BootPollFn = uint32_t(*)(void*, const uint32_t*, const uint32_t*, uint32_t*, uint32_t);
+    struct BootPollApi { BootPollFn read; uint32_t capacity; };
+    static BootPollApi wideBootPoll() {
+        static const auto api = [] {
+            auto bridge = bootBridge();
+            if (auto read = GetProcAddress(bridge, "phase3_boot_poll_2048_v1"))
+                return BootPollApi{std::bit_cast<BootPollFn>(read), maxBootPoll};
+            if (auto read = GetProcAddress(bridge, "phase3_boot_poll_1024_v1"))
+                return BootPollApi{std::bit_cast<BootPollFn>(read), 1024};
+            return BootPollApi{nullptr, maxStatuses};
+        }();
+        return api;
+    }
     bool bootPoll(const uint32_t* names, const uint32_t* fields, uint32_t* results, uint32_t count) {
-        if (!queuedReceives() || !count || count > maxStatuses) return false;
-        using Poll = uint32_t(*)(void*, const uint32_t*, const uint32_t*, uint32_t*, uint32_t);
-        static auto read = std::bit_cast<Poll>(GetProcAddress(bootBridge(), "phase3_boot_poll"));
+        if (!queuedReceives() || !count || count > maxBootPoll) return false;
+        if (count > maxStatuses) {
+            auto wide = wideBootPoll();
+            return count <= wide.capacity && wide.read && !wide.read(task, names, fields, results, count);
+        }
+        static auto read = std::bit_cast<BootPollFn>(GetProcAddress(bootBridge(), "phase3_boot_poll"));
         return read && !read(task, names, fields, results, count);
     }
     static bool bootExec(BootstrapEndpoint& endpoint, uint32_t version) {
@@ -365,7 +519,8 @@ public:
         bootAudit(task, &audit);
         return audit;
     }
-    enum Action : uint32_t { allocate = 1, publish, lookup, destroy, insert, release, type, limit, pid, senders, sender, checkIn, disconnected, generation, queuedMessages, processAlive };
+    enum Action : uint32_t { allocate = 1, publish, lookup, destroy, insert, release, type, limit, pid, senders, sender, checkIn, disconnected, generation, queuedMessages,
+                             extractOnce, cancelExtractOnce, supportsOnceHandoff, processAlive = 19 };
     bool lost() { return task && call(disconnected) == 1; }
     uint32_t call(Action op, uint32_t port = 0, uint32_t arg = 0) {
         return control(task, op, port, arg);
@@ -385,6 +540,28 @@ public:
         if (!kr) aux.resize(size);
         return kr;
     }
+    // The bridge exclusively borrows this task and requires initialized storage
+    // for the largest frame. Only the returned prefix belongs to the queue.
+    uint32_t pollQueued(uint32_t port, std::vector<uint8_t>& bytes, std::vector<uint8_t>& aux) {
+        constexpr uint32_t capacity = 65536;
+        receiveScratch.resize(capacity);
+        auto kr = poll(port, receiveScratch, aux);
+        if (kr) return kr;
+        uint32_t size;
+        std::memcpy(&size, receiveScratch.data() + 4, sizeof size);
+        if (size < 24 || size > capacity) throw std::runtime_error("invalid session message size");
+        if (size < capacity / 2) {
+            try {
+                bytes.assign(receiveScratch.begin(), receiveScratch.begin() + size);
+                return 0;
+            } catch (const std::bad_alloc&) {
+                // The bridge has committed the receive. Deliver its storage below.
+            }
+        }
+        receiveScratch.resize(size);
+        bytes.swap(receiveScratch);
+        return 0;
+    }
     // addr is zero for an outgoing snapshot, or a WSM VM address on receive.
     // An incoming view can outlive both the queued message and this client.
     std::shared_ptr<void> mapping(uint64_t& addr, uint32_t length, uint32_t dataOffset = 0) {
@@ -392,6 +569,10 @@ public:
         void* view = section(task, &addr, length, &lease);
         if (!view) return {};
         return {view, SectionRelease{releaseSection, module, lease ? nullptr : task, view, addr, length, lease, dataOffset}};
+    }
+    bool canCloneSection() const { return task && cloneSection; }
+    IpcHandle duplicateSection(uint64_t address, uint32_t length) const {
+        return IpcHandle(canCloneSection() ? cloneSection(task, address, length) : nullptr);
     }
     // Older bridges cannot transfer file sections. In that case the entry
     // remains local and the normal live-alias check rejects remote sends.

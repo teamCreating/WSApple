@@ -95,7 +95,8 @@ if __name__ == "__main__":
         subprocess.run([*link, "-o", f"build/{sample}", "-e", "_main", f"build/{sample}.o", "build/submit.o",
                         "tests/system/libSystem.tbd"], cwd=ROOT, check=True)
     subprocess.run([*link, "-o", "build/surface", "-e", "_main", "build/surface.o",
-                    "tests/system/libSystem.tbd", "tests/system/CoreFoundation.tbd", "tests/system/IOSurface.tbd"],
+                    "tests/system/libSystem.tbd", "tests/system/CoreFoundation.tbd", "tests/system/IOSurface.tbd",
+                    "tests/system/CoreVideo.tbd"],
                    cwd=ROOT, check=True)
     subprocess.run([*link, "-o", "build/metal", "-e", "_main", "build/metal.o",
                     "tests/system/libSystem.tbd", "tests/system/Metal.tbd"], cwd=ROOT, check=True)

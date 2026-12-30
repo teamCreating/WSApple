@@ -281,6 +281,25 @@ func (a *archive) volume(component, device string) (*io.SectionReader, error) {
 	if err != nil {
 		return nil, err
 	}
+	// Small AppOS images can be deflated. APFS needs random access, so
+	// materialize only this bounded component and read through ZIP's CRC check.
+	if component == "Cryptex1,AppOS" && item.Method == zip.Deflate && item.Flags&1 == 0 &&
+		item.UncompressedSize64 <= 128<<20 && item.CompressedSize64 <= 128<<20 {
+		stream, err := item.Open()
+		if err != nil {
+			return nil, err
+		}
+		defer stream.Close()
+		size := int64(item.UncompressedSize64)
+		data, err := io.ReadAll(io.LimitReader(stream, size+1))
+		if err != nil {
+			return nil, err
+		}
+		if int64(len(data)) != size {
+			return nil, fmt.Errorf("invalid AppOS volume length")
+		}
+		return io.NewSectionReader(bytes.NewReader(data), 0, size), nil
+	}
 	if item.Method != zip.Store || item.Flags&1 != 0 || item.CompressedSize64 != item.UncompressedSize64 {
 		return nil, fmt.Errorf("expected stored, seekable IPSW volume")
 	}
@@ -295,14 +314,21 @@ func (a *archive) volume(component, device string) (*io.SectionReader, error) {
 }
 
 func (a *archive) staticTrustCache(device string) ([]byte, error) {
-	file, expected, err := a.component("StaticTrustCache", device)
+	return a.trustCache("StaticTrustCache", device)
+}
+
+func (a *archive) trustCache(component, device string) ([]byte, error) {
+	if component != "StaticTrustCache" && component != "Cryptex1,SystemTrustCache" {
+		return nil, fmt.Errorf("unsupported trust cache %s", component)
+	}
+	file, expected, err := a.component(component, device)
 	if err != nil {
 		return nil, err
 	}
 	const limit = 16 << 20
 	if len(expected) != sha512.Size384 || file.Flags&1 != 0 || file.UncompressedSize64 == 0 ||
 		file.UncompressedSize64 > limit || file.CompressedSize64 > limit || !file.Mode().IsRegular() {
-		return nil, fmt.Errorf("invalid StaticTrustCache member or missing SHA-384 digest")
+		return nil, fmt.Errorf("invalid %s member or missing SHA-384 digest", component)
 	}
 	f, err := file.Open()
 	if err != nil {
@@ -315,7 +341,7 @@ func (a *archive) staticTrustCache(device string) ([]byte, error) {
 	}
 	sum := sha512.Sum384(data)
 	if len(data) > limit || !bytes.Equal(sum[:], expected) {
-		return nil, fmt.Errorf("StaticTrustCache SHA-384 mismatch")
+		return nil, fmt.Errorf("%s SHA-384 mismatch", component)
 	}
 	return data, nil
 }

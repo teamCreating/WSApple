@@ -10,11 +10,14 @@
 #include "../services/secitem.hpp"
 #include "../runtime/deadline.hpp"
 #include "session_ipc.hpp"
+#include "../network/policy_session.hpp"
+#include "../vfs/directory_port.hpp"
 #include <array>
 #include <chrono>
 #include <cstring>
 #include <cstdio>
 #include <deque>
+#include <functional>
 #include <map>
 #include <memory>
 #include <optional>
@@ -34,6 +37,84 @@ struct PurgeState {
     // Only the payload pages after this private prefix are guest-visible.
     std::shared_ptr<void> prefix{};
     LONG* control() { return prefix ? static_cast<LONG*>(prefix.get()) : &mode; }
+};
+
+// Private boot queues signal an auto-reset event on an empty-to-nonempty
+// transition. Keep polling as a fallback for rights changes without a wake.
+struct BootQueueCadence {
+    using Clock = std::chrono::steady_clock;
+    Clock::time_point probe{};
+    unsigned quiet = 0, coveredScans = 0;
+    unsigned emptyScans = 0;
+    unsigned long long extended = 0;
+    unsigned long long samples = 0, overdue = 0, pollUs = 0, wakes = 0;
+    unsigned long long stable = 0, unobserved = 0, backedOff = 0, registered = 0;
+    void reset() { quiet = coveredScans = emptyScans = 0; }
+    std::chrono::milliseconds interval(Clock::time_point now, bool idle, bool wakeOnly = false,
+                                       bool depthWatch = false, bool emptyReceivers = false) {
+        probe = now + std::chrono::milliseconds(3);
+        quiet = idle ? std::min(quiet + 1, 7u) : 0;
+        // Only fully covered sweeps can extend the fallback. Nonempty
+        // queues require explicit rearming on every quiet snapshot.
+        coveredScans = idle && wakeOnly ? std::min(coveredScans + 1, 64u) : 0;
+        // Only acknowledged, empty receive queues can use the long fallback.
+        // Retain the short probe for a worker running outside the event wait.
+        emptyScans = coveredScans == 64 && depthWatch && emptyReceivers ?
+                     std::min(emptyScans + 1, 32u) : 0;
+        if (coveredScans >= 32) {
+            ++extended;
+            if (emptyScans >= 16) return std::chrono::milliseconds(emptyScans == 32 ? 384 : 192);
+            return std::chrono::milliseconds(depthWatch && coveredScans == 64 ? 96 : 48);
+        }
+        return std::chrono::milliseconds(3u << (quiet < 4 ? 0 : quiet - 4));
+    }
+    bool signalled(Clock::time_point now, HANDLE event) {
+        if (!quiet || now < probe || !event) return false;
+        probe = now + std::chrono::milliseconds(3);
+        return WaitForSingleObject(event, 0) == WAIT_OBJECT_0;
+    }
+    Clock::time_point finish(Clock::time_point start, Clock::time_point end, bool idle, bool wakeOnly = false,
+                             bool depthWatch = false, bool emptyReceivers = false) {
+        using namespace std::chrono;
+        ++samples;
+        pollUs += duration_cast<microseconds>(end - start).count();
+        const auto due = start + interval(start, idle, wakeOnly, depthWatch, emptyReceivers);
+        // A stalled pipe can consume the entire interval. Only defer an
+        // unchanged snapshot, and let an already signalled event preempt it.
+        if (!idle || due > end) return due;
+        ++overdue;
+        return end + milliseconds(3);
+    }
+};
+
+// A large launchd or SpringBoard namespace can take longer than the polling period to
+// enumerate. Only a completed, overdue sweep gets a new interval. A real
+// session wake can preempt it, and targeted receives never use this path.
+struct ActiveQueueCadence {
+    using Clock = std::chrono::steady_clock;
+    bool enabled = false, cooling = false, foreground = false;
+    unsigned long long scans = 0, overdue = 0, pollUs = 0, wakes = 0, watched = 0, batches = 0;
+    struct BatchCost {
+        unsigned long long calls = 0, elapsedUs = 0, failed = 0;
+    } first, extra;
+    unsigned long long senderQueries = 0, onceQueries = 0;
+
+    bool signalled(HANDLE event) {
+        if (!cooling || !event || WaitForSingleObject(event, 0) != WAIT_OBJECT_0) return false;
+        ++wakes;
+        cooling = false;
+        return true;
+    }
+    Clock::time_point finish(Clock::time_point start, Clock::time_point end) {
+        using namespace std::chrono;
+        ++scans;
+        pollUs += duration_cast<microseconds>(end - start).count();
+        const auto due = start + milliseconds(3);
+        cooling = due <= end;
+        if (!cooling) return due;
+        ++overdue;
+        return end + milliseconds(3);
+    }
 };
 
 class Ports {
@@ -74,6 +155,7 @@ class Ports {
         std::vector<BrokerName> brokerNames{};
         std::vector<uint32_t> bankOffsets{};
         std::vector<uint32_t> portNames{}; // pending COPY_SEND arrays, in descriptor order
+        bool entryShortage = false;
     };
     struct Vector { uint64_t data, receive; uint32_t sendSize, receiveSize; };
     static_assert(sizeof(Vector) == 24);
@@ -99,6 +181,7 @@ class Ports {
         uint32_t limit = 5;
         uint64_t context = 0;
         std::optional<uint64_t> launchGuard;
+        bool serviceThrottled = false;
         bool guarded = false;
         bool strict = false, importance = false, tempOwner = false, specialReply = false;
         std::deque<Envelope> queue;
@@ -182,7 +265,7 @@ class Ports {
     std::map<uint32_t, std::optional<uint64_t>> timers;
     std::map<uint32_t, uint32_t> sendOnce;
     std::map<uint32_t, uint32_t> deadNames;
-    struct NameRequest { uint32_t target = 0; bool sendPossible = false; };
+    struct NameRequest { uint32_t target = 0; bool sendPossible = false, armed = false; };
     std::map<uint32_t, NameRequest> deathNotices;
     std::map<uint32_t, uint32_t> kernelSends;
     // kernelSends counts visible names only. Queued messages (including the
@@ -200,13 +283,24 @@ class Ports {
         std::shared_ptr<PurgeState> purge{};
         // Surface rights share the queue accounting, never mach_vm_map.
         std::shared_ptr<IOSurfaceStore::Shared> surface{};
+        PolicySession policy{};
+        bool directory = false;
         size_t size() const {
+            if (policy.state) return kPage;
             if (surface) return surface->length;
             return shared.empty() ? bytes.size() : shared.size() * kPage;
         }
     };
     std::map<uint32_t, MemoryEntry> memoryEntries;
     size_t entryBytes = 0;
+    bool fitsEntry(uint64_t length) const {
+        // The scanout owner receives small QuartzCore layers from every
+        // client. Bound those by the same byte budget and Mach name space
+        // instead of imposing the per-client count on the entire display.
+        constexpr size_t budget = 64u << 20;
+        const size_t limit = kernel.scanout ? budget / kPage : 256;
+        return memoryEntries.size() < limit && entryBytes <= budget && length <= budget - entryBytes;
+    }
     std::vector<std::weak_ptr<PurgeState>> namedObjects;
     uint32_t inheritedBootstrap = 0, inheritedMemory = 0;
     struct Semaphore { uint32_t count; bool lifo; };
@@ -379,7 +473,7 @@ class Ports {
         auto mode = dataShare ? vmShare : permission & ~(isMask | 3u);
         if (mode != vmCopy && mode != vmShare && mode != namedPurgable) return unsupported;
         if (!(permission & 1) || !length) return invalidArgument;
-        if (memoryEntries.size() >= 256 || length > (64u << 20) - entryBytes) return shortage;
+        if (!fitsEntry(length)) return shortage;
         MemoryEntry entry{{}, permission & 3u, 1};
         if (mode == namedPurgable) {
             if (source || (permission & isMask)) return invalidArgument;
@@ -394,7 +488,7 @@ class Ports {
             }
             if (source % kPage || (!dataShare && length % kPage)) return invalidArgument;
             length = round_up(length + entry.dataOffset);
-            if (length > (64u << 20) - entryBytes) return shortage;
+            if (!fitsEntry(length)) return shortage;
             if (auto error = guest.capturePages(source, length, entry.shared, entry.protection, permission & isMask,
                                                 &entry.section, systemTransport() ? &entry.sessionAddress : nullptr,
                                                 dataShare, entry.dataOffset, &entry.fileTransport, &entry.fileTail,
@@ -418,7 +512,8 @@ class Ports {
                        uint64_t offset, uint32_t copy, uint32_t inherit) {
         if (!object) return guest.mapAnonymous(address, length, mask, flags, current, maximum);
         auto it = memoryEntries.find(object);
-        if (it == memoryEntries.end() || it->second.surface || !kernelSends.contains(object)) return invalidArgument;
+        if (it == memoryEntries.end() || it->second.surface || it->second.policy.state || it->second.directory ||
+            !kernelSends.contains(object)) return invalidArgument;
         const auto& entry = it->second;
         constexpr uint32_t returnDataAddress = 0x100000;
         const auto displacement = flags & returnDataAddress ? entry.dataOffset : 0;
@@ -477,7 +572,7 @@ class Ports {
     }
 
     uint32_t queueSurface(const std::shared_ptr<IOSurfaceStore::Shared>& surface) {
-        if (!surface || memoryEntries.size() >= 256 || surface->length > (64u << 20) - entryBytes) return 0;
+        if (!surface || !fitsEntry(surface->length)) return 0;
         auto name = newName();
         if (!name) return 0;
         MemoryEntry entry{{}, 0, 1};
@@ -652,10 +747,18 @@ class Ports {
     }
     void writable(uint32_t name) {
         auto it = deathNotices.find(name);
-        if (it != deathNotices.end() && it->second.sendPossible) {
-            notify(it->second.target, 66, name);
+        if (it != deathNotices.end() && it->second.armed) {
+            if (!notify(it->second.target, 66, name)) return;
+            if (trace) std::fprintf(stderr, " ipc=send-possible port=%x target=%x", name, it->second.target);
             deathNotices.erase(it);
         }
+    }
+    void armOnTimeout(const idroid::ipc::MsgArgs& m, uint32_t kr) {
+        if (kr != idroid::ipc::MACH_SEND_TIMED_OUT || !(m.options & 0x80)) return;
+        auto it = deathNotices.find(m.remote);
+        if (it == deathNotices.end() || !it->second.sendPossible) return;
+        it->second.armed = true;
+        if (sharedSendTarget(m.remote)) sessionPoll = Clock::now();
     }
 
     // A pending reply and an armed notification also own send-once rights,
@@ -731,10 +834,11 @@ class Ports {
                         uint32_t& count, bool set) {
         // XNU mach_port_get_attributes and mach_port_set_attributes share
         // the live receive queue. They do not truncate short status buffers.
-        constexpr uint32_t limits = 1, status = 2, requests = 3, tempOwner = 4, extended = 7;
+        constexpr uint32_t limits = 1, status = 2, requests = 3, tempOwner = 4, extended = 7,
+                           serviceThrottled = 9;
         constexpr uint32_t failure = 5, invalidValue = 18;
         uint32_t needed;
-        if (flavor == limits || flavor == requests) needed = 1;
+        if (flavor == limits || flavor == requests || (set && flavor == serviceThrottled)) needed = 1;
         else if (set && flavor == tempOwner) needed = 0;
         else if (!set && flavor == status) needed = 10;
         else if (!set && flavor == extended) needed = uint32_t(info.size());
@@ -754,6 +858,14 @@ class Ports {
                 bool full = port.queue.size() >= port.limit;
                 port.limit = info[0];
                 if (full && port.queue.size() < port.limit) writable(name);
+            } else if (flavor == serviceThrottled) {
+                // MACH_PORT_SERVICE_THROTTLED changes a service label, not
+                // queue limits. launchd still owns the retry schedule.
+                if (!port.launchGuard) return 20; // KERN_INVALID_CAPABILITY
+                const bool wasThrottled = port.serviceThrottled;
+                port.serviceThrottled = info[0] != 0;
+                if (trace) std::fprintf(stderr, " service-throttle=%x/%d->%d", name,
+                                        int(wasThrottled), int(port.serviceThrottled));
             } else if (flavor == tempOwner) {
                 // XNU mach_port_set_attributes marks the receive right for
                 // importance donation. Neither guard nor context is changed.
@@ -818,8 +930,11 @@ class Ports {
             if (!target) deathNotices.erase(name);
             else if (deadNames.contains(name)) nameGone(name, true);
             else {
-                deathNotices.at(name).sendPossible = kind == 66 && uint32_t(a[3]);
-                if (it == ports.end() || it->second.queue.size() < it->second.limit) writable(name);
+                auto& request = deathNotices.at(name);
+                request.sendPossible = kind == 66;
+                request.armed = request.sendPossible && uint32_t(a[3]);
+                if (request.armed && systemTransport() && sharedSendTarget(name)) sessionPoll = Clock::now();
+                else if (it == ports.end() || it->second.queue.size() < it->second.limit) writable(name);
             }
         }
         guest.copyOut(a[6], &previous, 4);
@@ -1120,7 +1235,7 @@ class Ports {
     }
     template<class Guest>
     uint32_t copyout(Guest& guest, Envelope& envelope, bool drop) {
-        uint32_t result = success;
+        uint32_t result = envelope.entryShortage ? receiveVmError : success;
         auto count = descriptors(envelope);
         if (!count) return success;
         auto rest = std::span(envelope.bytes).subspan(28);
@@ -1581,6 +1696,7 @@ class Ports {
     std::optional<uint32_t> send(Guest& guest, idroid::ipc::MsgArgs m, std::vector<uint8_t> aux,
                                  std::optional<uint32_t> count, const ReceivePlan& plan) {
         using namespace idroid::ipc;
+        constexpr uint32_t moveOnce = 18, makeOnce = 21;
         if (m.send_size < sizeof(Header) || m.send_size % 4 || m.send_size > 65536)
             return MACH_SEND_INVALID_DATA;
         if (m.voucher) {
@@ -1588,6 +1704,14 @@ class Ports {
                 ((m.bits >> 16) & 0xff) != copySend) return 0x10000005; // MACH_SEND_INVALID_VOUCHER
             m.bits &= ~0xff0000u;
         }
+        // QuartzCore can reuse a received complex header to acknowledge a
+        // surface. Its MOVE_SEND local field names MACH_PORT_NULL. As in
+        // iDroid copyout, there is no reply right to deliver. Keep COMPLEX
+        // for normal descriptor validation, including a zero-count body.
+        // Simple replies retain the existing typed-null session ABI.
+        if (m.bits == (complexMessage | (moveSend << 8) | moveOnce) && !m.local &&
+            systemTransport() && (sessionOnce.contains(m.remote) || sendOnce.contains(m.remote)))
+            m.bits &= ~0xff00u;
         bool localDisplay = false;
         if ((trace || kernel.display.available()) && m.remote == kernel.bootstrapPort &&
             (m.id == 0x400000cf || m.id == 0x40000324) &&
@@ -1656,6 +1780,8 @@ class Ports {
             if (reply->second.full(true)) return MACH_SEND_TIMED_OUT;
             std::vector<uint8_t> request(m.send_size);
             if (!guest.copyIn(m.buf, request.data(), request.size())) return MACH_SEND_INVALID_DATA;
+            if (trace && kernel.powerSource && m.remote == kernel.powerSource)
+                std::fprintf(stderr, " power-source-rpc=%u", m.id);
             if (trace && kernel.buttons && m.remote == kernel.buttons) {
                 if (auto q = ioPropertyRequest(request, m.id); q && q->key == "home-button-type")
                     std::fprintf(stderr, " buttons-rpc=%u property=home-button-type", m.id);
@@ -1808,7 +1934,23 @@ class Ports {
                 }
                 return KernelMessages::response(m, -303);
             };
-            auto bytes = m.id == idroid::gen::MIG_thread_get_state_to_user ? getThreadState() :
+            auto getThreadExceptions = [&]() {
+                if constexpr (requires { guest.threadIndex(m.remote); }) {
+                    if (guest.threadIndex(m.remote)) {
+                        if (request.size() != 36 || (m.bits & complexMessage) || request[28] != 1)
+                            return KernelMessages::response(m, -304);
+                        // Only exception types 1 through 13 have mask bits on this guest.
+                        if (field<uint32_t>(request.data() + 32) & ~0x3ffeu)
+                            return KernelMessages::response(m, invalidArgument);
+                        // No per-thread exception action can currently be installed.
+                        // Do not claim success for set/swap without actual dispatch.
+                        return KernelMessages::emptyExceptionPorts(m);
+                    }
+                }
+                return KernelMessages::response(m, -303);
+            };
+            auto bytes = m.id == idroid::gen::MIG_thread_get_exception_ports_from_user ? getThreadExceptions() :
+                m.id == idroid::gen::MIG_thread_get_state_to_user ? getThreadState() :
                 threadControl ? KernelMessages::response(m, holdThread()) :
                 m.remote == idroid::ipc::kTaskName && m.id == idroid::gen::MIG_mach_port_extract_right ?
                 extractOnce() :
@@ -1820,7 +1962,7 @@ class Ports {
                 matching ? kernel.matchingReply(m, request, makeIOObject, trace) :
                 ioObjects.contains(m.remote) ? kernel.ioObjectReply(m, request, ioObjects.at(m.remote),
                                                                     kernelSends.at(m.remote), memory, surfaces, surfaceReply, swapReply) :
-                (m.remote == restrictedName || peerTaskNames.contains(m.remote)) ?
+                (m.remote == restrictedName || peerTaskNames.contains(m.remote) || childTaskNames.contains(m.remote)) ?
                 kernel.taskNameReply(m, request, taskNameIdentity(m.remote)) :
                 kernel.gpuService && m.remote == kernel.gpuService &&
                     (m.id == IUWP_GPU_COMMAND || m.id == IUWP_GPU_CLEAR) ? kernel.gpuSubmit(m, request, read, write) :
@@ -1948,7 +2090,6 @@ class Ports {
                 pollVisibility(m.id == IUWP_POLL_BACKGROUND);
             return success;
         }
-        constexpr uint32_t moveOnce = 18, makeOnce = 21;
         auto destination = m.bits & 255;
         auto reply = (m.bits >> 8) & 255;
         if ((m.bits & 0x7fff0000) || (reply && reply != makeOnce) || bool(m.local) != bool(reply))
@@ -2290,7 +2431,10 @@ class Ports {
                 blocking = true;
                 return success;
             }
-            if (*code) return *code;
+            if (*code) {
+                armOnTimeout(m, *code);
+                return *code;
+            }
         }
         if (auto result = finishMessage(guest, plan)) return *result;
         blocking = true;
@@ -2305,6 +2449,15 @@ public:
     }
     std::shared_ptr<void> fileReader(uint64_t& address, uint32_t length, HANDLE file) {
         return length <= maxSessionPayload ? session.fileMapping(address, length, file) : nullptr;
+    }
+    bool canShareRegisteredEntry(uint64_t length) const {
+        return length <= maxSessionPayload && session.canCloneSection();
+    }
+    std::shared_ptr<SharedEntry> registeredMapping(uint64_t address, uint32_t length,
+                                                   const std::shared_ptr<void>& view) const {
+        auto handle = session.duplicateSection(address, length);
+        if (!handle) return {};
+        return std::make_shared<SharedEntry>(SharedEntry{std::move(handle), view, length, 3});
     }
     std::shared_ptr<void> readerMapping(uint64_t& address, uint32_t length, uint32_t dataOffset) {
         // A private prefix travels with displaced data, never into the guest.
@@ -2324,7 +2477,14 @@ public:
     HANDLE messageEvent() const {
         return sessionPoll == Clock::time_point::max() ? nullptr : session.wakeEvent();
     }
-    void messageSignalled() { sessionPoll = Clock::now(); }
+    uint64_t bootRequests() const { return bootRequestCount; }
+    void enableIdleBootPolling() { idleBootPolling = true; }
+    bool idleBootWorker() const { return idleBootPolling && !activeCadence.enabled; }
+    void enableActiveBootPolling(bool foreground = false) {
+        activeCadence.enabled = true;
+        activeCadence.foreground = foreground;
+    }
+    void messageSignalled() { ++queueCadence.wakes; queueCadence.reset(); sessionPoll = Clock::now(); }
     Clock::time_point nextTimer() const {
         auto next = awaitingService() ? std::min(sessionPoll, pendingTrust.front().deadline) : sessionPoll;
         next = std::min(next, sendPoll);
@@ -2472,17 +2632,22 @@ public:
     bool trace = false;
     bool traceBootIpc = false;
     bool localPasteboard = false;
-    void enableServiceLauncher() { serviceLauncher = true; }
+    void enableServiceLauncher(std::function<std::optional<BootAudit>(uint32_t)> lookup) {
+        serviceLauncher = true;
+        childTaskAudit = std::move(lookup);
+    }
     bool markForeground(BootAudit audit) {
         return serviceLauncher && selfPid == 1 && !kernel.uid && !kernel.gid && systemTransport() &&
                !sessionDisconnected && session.markForeground(audit);
     }
     void enableTaskNameBroker() {
         taskNameBroker = true;
-        if (systemTransport() && canQueryTaskNames() && !sessionDisconnected) {
-            const bool enabled = session.enableTaskNameBroker();
-            if (trace) std::fprintf(stderr, "ipc=foreground-broker pid=%u enabled=%d\n", selfPid, enabled);
-        }
+        processInfoBroker = systemTransport() && canQueryTaskNames() && !sessionDisconnected &&
+                            session.enableTaskNameBroker();
+        if (trace) std::fprintf(stderr, "ipc=foreground-broker pid=%u enabled=%d\n", selfPid, processInfoBroker);
+    }
+    bool canInspectPeerPaths() const {
+        return processInfoBroker && selfPid > 1 && !kernel.gid && canQueryTaskNames() && !sessionDisconnected;
     }
     void enableForegroundReceiver() {
         foregroundReceiver = systemTransport() && publishedImage && !sessionDisconnected &&
@@ -2493,8 +2658,9 @@ public:
     bool canQueryTaskNames() const {
         return publishedImage && !kernel.uid && kernel.parentPid == 1 && kernel.auditVersion;
     }
-    void publishServiceImage(const std::vector<uint8_t>& bytes) {
-        publishedImage = systemTransport() && session.publishImage(kernel.auditVersion, bytes);
+    void publishServiceImage(const std::vector<uint8_t>& bytes, uint32_t committedVersion = 0) {
+        publishedImage = systemTransport() && ((committedVersion && kernel.auditVersion == committedVersion) ||
+                                                session.publishImage(kernel.auditVersion, bytes));
         if (trace) std::fprintf(stderr, "ipc=boot-image pid=%u version=%u published=%d\n",
                                 selfPid, kernel.auditVersion, publishedImage);
     }
@@ -2505,6 +2671,18 @@ public:
         if (auto fg = foregroundPeer(token[5]); fg && fg->identity.token() == token)
             return session.peerImage(fg->identity.pid, fg->identity.version);
         return {};
+    }
+    std::optional<BootAudit> processIdentity(uint32_t pid) {
+        if (auto target = launchPeer(pid)) return target->identity;
+        return observedIdentity(pid);
+    }
+    std::vector<uint8_t> processImage(const std::array<uint32_t, 8>& token) {
+        if (canInspectPeerPaths() && token[7]) {
+            std::vector<uint8_t> bytes;
+            if (auto target = launchPeer(token[5], token[7], &bytes); target && target->identity.token() == token)
+                return bytes;
+        }
+        return peerImage(token);
     }
     bool canManageSibling(uint32_t pid) {
         if (!taskNameBroker || !canQueryTaskNames() || selfPid <= 1 || pid <= 1 || pid == selfPid ||
@@ -2528,6 +2706,77 @@ public:
         auto peer = observedPeer(pid);
         return peer ? std::optional{peer->identity} : std::nullopt;
     }
+    bool bindFileWorker(BootAudit audit, HANDLE process) {
+        return selfPid == 1 && !sessionDisconnected && session.bindFileWorker(audit, process);
+    }
+    bool seedLaunchImage(BootAudit audit, const std::vector<uint8_t>& image) {
+        return serviceLauncher && selfPid == 1 && !kernel.uid && !kernel.gid && !sessionDisconnected &&
+               session.seedLaunchImage(audit, image);
+    }
+    uint32_t makeDataPort(HANDLE file, std::string_view path = {}, bool writer = false) {
+        if (!systemTransport() || !publishedImage || (writer && path.empty())) return 0;
+        auto raw = path.empty() ? session.makeTemp(file) : session.makeNamedFile(file, path, writer);
+        if (!raw) return 0;
+        auto name = create();
+        if (!name) {
+            session.call(SessionIpc::release, raw);
+            return 0;
+        }
+        auto& p = ports.at(name);
+        p.shared = raw;
+        p.transit = UINT32_MAX;
+        p.sends = 1;
+        return name;
+    }
+    IpcHandle dataFromPort(uint32_t name, std::array<char, 1024>* path = nullptr, bool writer = false) {
+        if (!systemTransport() || !publishedImage || (writer && !path)) return {};
+        auto it = ports.find(name);
+        if (it == ports.end() || !it->second.sends || it->second.transit != UINT32_MAX) return {};
+        return path ? session.openNamedFile(it->second.shared, *path, writer) : session.openTemp(it->second.shared);
+    }
+    uint32_t makeDirectoryPort(const DirectoryPort& record) {
+        static_assert(sizeof record <= kPage);
+        if (!fitsEntry(kPage)) return 0;
+        auto name = newName();
+        if (!name) return 0;
+        MemoryEntry entry{{}, 0, 0};
+        entry.directory = true;
+        entry.bytes.resize(kPage);
+        std::memcpy(entry.bytes.data(), &record, sizeof record);
+        memoryEntries.emplace(name, std::move(entry));
+        entryBytes += kPage;
+        return copySendRight(name);
+    }
+    bool directoryFromPort(uint32_t name, DirectoryPort& out) const {
+        auto it = memoryEntries.find(name);
+        if (it == memoryEntries.end() || !it->second.directory || !kernelSends.contains(name)) return false;
+        std::memcpy(&out, it->second.bytes.data(), sizeof out);
+        return true;
+    }
+    PolicySession createPolicySession() {
+        if (!systemTransport() || !publishedImage || !session.supportsPolicyTransfer(entryPolicy))
+            return {std::make_shared<PolicyState>()};
+        uint64_t address = 0;
+        auto view = session.mapping(address, kPage);
+        if (!view || !address) return {};
+        auto state = std::construct_at(static_cast<PolicyState*>(view.get()));
+        return {{view, state}, address};
+    }
+    uint32_t makePolicyPort(const PolicySession& policy) {
+        if (!policy.state || !fitsEntry(kPage)) return 0;
+        auto name = newName();
+        if (!name) return 0;
+        MemoryEntry entry{{}, 0, 0};
+        entry.policy = policy;
+        memoryEntries.emplace(name, std::move(entry));
+        entryBytes += kPage;
+        return copySendRight(name);
+    }
+    PolicySession policyFromPort(uint32_t name) const {
+        auto it = memoryEntries.find(name);
+        if (it == memoryEntries.end() || !kernelSends.contains(name)) return {};
+        return it->second.policy;
+    }
     void enableIOKit(bool d27ap = false) {
         kernel.ioMain = newName();
         kernel.amfiService = newName();
@@ -2542,6 +2791,15 @@ public:
         kernel.buttons = d27ap ? newName() : 0;
         kernel.product = d27ap ? newName() : 0;
         kernel.chosen = d27ap ? newName() : 0;
+        kernel.registryRoot = newName();
+        if (d27ap) {
+            kernel.powerSource = newName();
+            kernel.readPower = [] {
+                SYSTEM_POWER_STATUS status{};
+                if (!GetSystemPowerStatus(&status)) return IOPowerSample{};
+                return IOPowerSample{status.ACLineStatus, status.BatteryFlag, status.BatteryLifePercent};
+            };
+        }
     }
     bool enableDigitizer(std::function<bool(bool)> control, PollPointer source) {
         if (!kernel.ioMain || !kernel.display.available() || kernel.digitizer || !control || !source) return false;
@@ -2609,12 +2867,48 @@ public:
         return it != ports.end() && canReceive(name) && it->second.sends && it->second.importance &&
                !it->second.watchPid && !it->second.specialReply && !timers.contains(name);
     }
+    // A client can enqueue a request while launchd is retrying a different
+    // trigger for the same job. Inspect only the designated receive rights.
+    // Do not fetch the message, consume the wakeup or change its audit token.
+    bool hasServiceDemand(std::span<const uint32_t> names) {
+        uint32_t raw[SessionIpc::maxStatuses], count = 0;
+        for (auto name : names) {
+            const auto* port = receivePort(name);
+            if (!port || port->transit) continue;
+            if (!port->queue.empty() || port->pendingMessages) return true;
+            if (port->shared && session.queuedReceives()) {
+                // spawn actions are limited to 128 entries.
+                if (count == SessionIpc::maxStatuses) return true;
+                raw[count++] = port->shared;
+            }
+        }
+        if (!count) return false;
+        // The periodic snapshot may predate the client's send. Query depth
+        // once for the entire job even when no kevent subscription is armed.
+        uint32_t fields[SessionIpc::maxStatuses]{}, values[2 * SessionIpc::maxStatuses];
+        static_assert(SessionIpc::queueDepth == 0);
+        const bool snapshot = session.bootPoll(raw, fields, values, count) ||
+                              session.bootStatuses(raw, values, count);
+        for (uint32_t i = 0; i < count; ++i)
+            if (snapshot ? values[2*i] : session.call(SessionIpc::queuedMessages, raw[i])) return true;
+        return false;
+    }
     void watch(uint32_t name, uint32_t pid) {
         auto& port = ports.at(name);
         port.watchPid = pid;
         ++port.inFlight;
     }
     void unwatch(uint32_t pid) {
+        for (auto it = childTaskNames.begin(); it != childTaskNames.end(); ++it) {
+            if (it->second != pid) continue;
+            auto name = it->first;
+            childTaskNames.erase(it);
+            if (auto right = kernelSends.extract(name)) {
+                deadNames[name] = right.mapped();
+                nameGone(name, true);
+            }
+            break;
+        }
         for (auto& [name, port] : ports) {
             if (port.watchPid != pid) continue;
             port.watchPid = 0;
@@ -2802,17 +3096,31 @@ public:
         if (trace) std::fprintf(stderr, "ipc=app-attach task=%u pid=%u\n", session.call(SessionIpc::pid), selfPid);
     }
     KernelMessages kernel;
-    bool enableMetal(const std::shared_ptr<gpu::Channel>& channel) {
+    bool enableSurfaceSync(const std::shared_ptr<gpu::Channel>& channel) {
+        if (!channel || kernel.gpuService || !publishedImage || !systemTransport() ||
+            !channel->box().luid || InterlockedCompareExchange(&channel->box().dead, 0, 0)) return false;
+        surfaces.enableSurfaceSync(std::make_shared<gpu::Client>(channel, gpu::Client::Start::firstCommand));
+        return true;
+    }
+    bool enableMetal(const std::shared_ptr<gpu::Channel>& channel,
+                     gpu::Client::Start start = gpu::Client::Start::immediate) {
         if (!channel || kernel.gpuService || !publishedImage || !systemTransport()) return false;
-        auto client = std::make_shared<gpu::Client>(channel);
-        if (!client->id) return false;
+        if (start == gpu::Client::Start::firstCommand &&
+            (!channel->box().luid || InterlockedCompareExchange(&channel->box().dead, 0, 0))) return false;
+        auto client = std::make_shared<gpu::Client>(channel, start);
+        if (!client->id && !client->deferred) return false;
         surfaces.enableMetal(client);
         kernel.gpuName = channel->box().name;
         kernel.gpuService = newName();
         kernel.clearTexture = [this, client](uint32_t w, uint32_t h, IuwpClearColor c, std::span<uint8_t> out) {
+            gpu::Channel::Timing timing;
             bool ok = client->command({gpu::clear, 0, 0, w, h},
-                {reinterpret_cast<const uint8_t*>(&c), sizeof c}, out).result != 0;
-            if (trace) std::fprintf(stderr, " system-gpu pid=%u clear=%ux%u result=%d", selfPid, w, h, int(ok));
+                {reinterpret_cast<const uint8_t*>(&c), sizeof c}, out, 0, trace ? &timing : nullptr).result != 0;
+            if (trace) {
+                std::fprintf(stderr, " system-gpu pid=%u clear=%ux%u result=%d lock-ms=%llu reply-ms=%llu status=%lu",
+                             selfPid, w, h, int(ok), (unsigned long long)timing.lockMs,
+                             (unsigned long long)timing.replyMs, timing.status);
+            }
             return ok;
         };
         kernel.gpuCommand = [this](uint32_t op, uint32_t a, uint32_t b, std::span<const uint8_t> data,
@@ -2835,7 +3143,14 @@ public:
         if ((write || create) && session.service != launchd::notifyListener) return idroid::darwin::EACCES_;
         return session.openNotificationMemory(create, exclusive, handle);
     }
-    void enableMetal() { kernel.gpuService = newName(); }
+    void enableMetal() {
+        kernel.gpuService = newName();
+        if (!kernel.gpuCommand) return;
+        kernel.gpuCommand = [this, submit = std::move(kernel.gpuCommand)](uint32_t op, uint32_t a, uint32_t b,
+                            std::span<const uint8_t> data, uint32_t w, uint32_t h, std::span<uint8_t> out) {
+            return surfaces.localGpuCommand(submit, op, a, b, data, w, h, out);
+        };
+    }
     void enableTrust(const trust::Client& client, trust::Channel* server) {
         trustServer = server;
         if (server) {
@@ -3048,14 +3363,23 @@ public:
             if (!guest.accessible(a[2], sizeof(uint32_t), 2)) return invalidAddress;
             auto pid = uint32_t(a[1]);
             bool caller = a[0] == kTaskName && kernelSends.contains(kTaskName);
-            auto peer = caller && pid != selfPid ? livePeer(pid) : std::optional<PeerIdentity>{};
-            if (!caller || (pid != selfPid && !peer)) {
+            auto child = caller ? liveChild(pid) : std::optional<BootAudit>{};
+            auto peer = caller && !child && pid != selfPid ? livePeer(pid) : std::optional<PeerIdentity>{};
+            if (caller && !child && !peer && pid != selfPid) peer = launchPeer(pid);
+            if (!caller || (pid != selfPid && !peer && !child)) {
                 uint32_t empty = 0;
                 guest.copyOut(a[2], &empty, sizeof empty);
                 return 5; // KERN_FAILURE
             }
             uint32_t name = 0;
-            if (peer) {
+            if (child) {
+                for (auto [right, target] : childTaskNames)
+                    if (target == pid) { name = right; break; }
+                if (!name) {
+                    name = newName();
+                    childTaskNames.emplace(name, pid);
+                }
+            } else if (peer) {
                 name = nameForPeer(*peer, false);
                 if (!name) return shortage;
                 if (trace) std::fprintf(stderr, " task-name-pid=%u version=%u", pid, peer->identity.version);
@@ -3123,8 +3447,7 @@ public:
                     // The sender can discard its service send right immediately
                     // after construct. Resolve the binding while it still owns it.
                     auto raw = session.call(SessionIpc::allocate);
-                    if (raw && session.servicePort(SessionIpc::ServicePort::bindConnection,
-                                                   raw, service->second.shared)) {
+                    if (raw && bindServiceConnection(raw, service->second)) {
                         if ((port.sends && session.call(SessionIpc::insert, raw)) ||
                             (port.limit && session.call(SessionIpc::limit, raw, port.limit))) {
                             session.call(SessionIpc::destroy, raw);
@@ -3234,6 +3557,7 @@ public:
                 if (send->first == threadName) threadName = 0;
                 if (send->first == restrictedName && !queuedTaskNames) restrictedName = 0;
                 peerTaskNames.erase(send->first);
+                childTaskNames.erase(send->first);
                 bankViews.erase(send->first);
                 kernelSends.erase(send);
                 collectEntry(uint32_t(a[1]));

@@ -20,7 +20,7 @@ name = "verify"
 path = "verify.rs"
 
 [dependencies]
-wsapple-ipc = { path = "../../../../core/ipc" }
+wsapple-ipc = { path = "../../../../core/ipc", default-features = false }
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation", "Win32_Security", "Win32_System_Memory", "Win32_System_Threading",
     "Win32_System_JobObjects"

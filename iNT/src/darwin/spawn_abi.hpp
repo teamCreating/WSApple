@@ -1,11 +1,13 @@
 // Darwin 64-bit spawn encodings from XNU spawn_internal.h and spawn.h.
 #pragma once
+#include "../runtime/mobile_identity.hpp"
 
 #include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <cstdio>
 #include <span>
 #include <string>
 #include <string_view>
@@ -54,31 +56,9 @@ struct SandboxAttributes {
     }
 };
 static_assert(sizeof(SandboxAttributes) == 0x450);
-inline constexpr std::string_view mobileContainers = "/private/var/mobile/Containers/Data/Application/";
-inline bool applicationContainer(std::string_view path) {
-    if (!path.starts_with(mobileContainers)) return false;
-    path.remove_prefix(mobileContainers.size());
-    if (path.size() != 36) return false;
-    for (size_t i = 0; i < path.size(); ++i) {
-        auto c = path[i];
-        if (i == 8 || i == 13 || i == 18 || i == 23) {
-            if (c != '-') return false;
-        } else if (!(c >= '0' && c <= '9') && !(c >= 'A' && c <= 'F')) return false;
-    }
-    return true;
-}
-
-// The original mobile account on this image is a member of these groups.
-// Validate the supplied list only. Never synthesize supplementary groups.
-inline bool mobileGroups(const auto& credentials) {
-    if (!credentials.valid() || credentials.uid != 501 || credentials.gid != 501) return false;
-    for (uint32_t i = 1; i < credentials.groupCount; ++i) {
-        auto g = credentials.groups[i];
-        if (g != 250 && g != 286 && g != 299) return false;
-        for (uint32_t j = 1; j < i; ++j) if (credentials.groups[j] == g) return false;
-    }
-    return true;
-}
+using mobile::mobileContainers;
+using mobile::applicationContainer;
+using mobile::mobileGroups;
 struct Coalition {
     uint64_t id;
     uint32_t role, reserved;
@@ -116,11 +96,20 @@ inline bool inheritedServicePersona(const Persona& p) {
     return p.id && p.flags == (credentialUid | credentialGid | credentialGroups) &&
            !p.uid && !p.gid && !p.groupCount && p.membershipUid == noMembershipUid;
 }
-constexpr uint16_t jetsamSet = 0x8000, useEffectivePriority = 1, inactiveFatal = 8;
+constexpr uint16_t jetsamSet = 0x8000, useEffectivePriority = 1, activeFatal = 4, inactiveFatal = 8;
+// XNU spawn_internal.h: the two relaunch behavior bits are advisory
+// buckets, independent of the active and inactive footprint limits.
+constexpr uint16_t jetsamRelaunchMask = 0x30;
+inline uint16_t serviceRelaunchHint(uint16_t flags, bool service) {
+    return service && (flags & jetsamSet) ? flags & jetsamRelaunchMask : 0;
+}
 inline bool serviceJetsam(uint16_t flags, bool replacing, int32_t active, int32_t inactive) {
     if (flags == jetsamSet || flags == (jetsamSet | useEffectivePriority)) return true;
-    // The same footprint limit applies from the first private page. Keep
-    // mixed limits on initial launches unsupported for this flag combination.
+    // Both states enforce their own footprint cap. Require explicit limits
+    // since there is no device default to substitute for a missing one.
+    if (flags == (jetsamSet | activeFatal | inactiveFatal))
+        return active > 0 && inactive > 0;
+    // The caller checks the App and plug-in initial launch cases separately.
     return flags == (jetsamSet | inactiveFatal) && (replacing || (active > 0 && active == inactive));
 }
 
@@ -139,6 +128,15 @@ static_assert(sizeof(Attributes) == 16);
 // size in posix_spawn, and reads those pointers at offsets 0xc8 through 0xf8.
 inline constexpr size_t xnuAttributeBytes = 248, ios27AttributeBytes = 256;
 inline constexpr size_t portSpaceHardLimitOffset = 0x88;
+// On iOS 27 the last scalar before the extension pointers at 0xc8
+// follows the two kqueue workloop limits, just as in XNU spawn_internal.h.
+inline uint32_t takeConclaveLimit(std::span<uint8_t> data) {
+    if (data.size() != ios27AttributeBytes) return 0;
+    uint32_t limit;
+    std::memcpy(&limit, data.data() + 0xc4, sizeof limit);
+    std::ranges::fill(data.subspan(0xc4, sizeof limit), 0);
+    return limit;
+}
 inline bool supportedAttributeLayout(uint64_t bytes) {
     return bytes == xnuAttributeBytes || bytes == ios27AttributeBytes;
 }
@@ -147,29 +145,52 @@ inline bool supportedAttributeLayout(uint64_t bytes) {
 constexpr uint8_t systemServiceLaunch = 1, applicationLaunch = 3;
 // XNU bsd/sys/spawn.h and bsd/kern/kern_exit.c.
 constexpr uint32_t panicOnCrash = 0x1, panicOnNonzeroExit = 0x2;
-constexpr uint32_t appDefault = 0x100, daemonInteractive = 0x400, daemonAdaptive = 0x600;
+constexpr uint32_t appDefault = 0x100, appNonUi = 0x200;
+constexpr uint32_t daemonInteractive = 0x400, daemonBackground = 0x500, daemonAdaptive = 0x600;
 // XNU bsd/sys/resource_private.h.
 // PRIO_DARWIN_ROLE values from bsd/sys/resource_private.h, not Mach task_role_t.
-constexpr uint32_t darwinRole = 6, uiFocal = 1, userInitiatedRole = 7;
+constexpr uint32_t darwinRole = 6, uiFocal = 1, nonUiRole = 3, backgroundRole = 4, userInitiatedRole = 7;
+inline bool backgroundSceneRole(uint32_t role) { return role == nonUiRole || role == backgroundRole; }
 
 struct Policy {
     uint32_t processType = 0, crashBehavior = 0, taskSecurity = 0;
     uint8_t launchType = 0;
     bool replace = false;
     std::string signingIdentifier{}, container{};
+    bool systemExtension = false, proxyWidget = false, backgroundScene = false;
+    bool plugin() const { return systemExtension || proxyWidget; }
 
     bool systemService() const { return launchType == systemServiceLaunch; }
+    bool nonUiExtension() const {
+        return systemExtension && systemService() && processType == appNonUi && !replace &&
+               !taskSecurity && !crashBehavior;
+    }
+    bool daemonScheduling() const {
+        return processType == daemonInteractive || processType == daemonBackground || processType == daemonAdaptive;
+    }
     bool systemApplication() const {
         return launchType == applicationLaunch && processType == appDefault && !replace &&
                !taskSecurity && !crashBehavior;
     }
+    bool proxyApplication() const {
+        return launchType == applicationLaunch && replace && !processType && !taskSecurity && !crashBehavior;
+    }
+    bool proxyBundle() const { return proxyApplication() || proxyWidget; }
+    bool managedLaunch() const {
+        return systemService() || systemApplication() || proxyBundle();
+    }
 
-    const char* unsupportedBehavior() const {
+    const char* unsupportedBehavior(bool verifiedProxy = false) const {
         if (crashBehavior & ~(panicOnCrash | panicOnNonzeroExit)) return "crash-policy";
         // Interactive early boot helpers execute synchronously with launchd.
         // Mach importance propagation across services is still unsupported.
-        if (processType == appDefault || (systemService() &&
-            (processType == daemonInteractive || processType == daemonAdaptive))) return nullptr;
+        if (processType == appDefault || (systemService() && daemonScheduling())) return nullptr;
+        // Direct non-UI ExtensionKit launches are checked against the
+        // signed provider and plugin container before this final gate.
+        if (nonUiExtension()) return nullptr;
+        // xpcproxy may also start as APP_NONUI for widget requests.
+        if (processType == appNonUi && verifiedProxy && systemService() && !replace &&
+            !taskSecurity && !crashBehavior) return nullptr;
         if (processType) return "process-type";
         return nullptr;
     }
@@ -185,6 +206,73 @@ inline Policy readPolicy(std::span<const uint8_t> data) {
         uint32_t(data[0xaa]) | (uint32_t(data[0xab]) << 8);
     // Field offsets confirmed by the matching original libSystem setters.
     return {load32(0x24), load32(0x94), security, data[0xa8]};
+}
+
+enum class LimitResult { ok, invalid, unsupported };
+
+// Consume only recognized fields. defaultExtensions rejects any remainder.
+inline LimitResult takeManagedLimits(std::span<uint8_t> input, const Policy& policy, auto& limits,
+                                     uint32_t hardLimit, bool trace) {
+    if (!policy.managedLaunch() || !supportedAttributeLayout(input.size())) return LimitResult::unsupported;
+    auto read = [&](size_t offset, auto value) {
+        std::memcpy(&value, input.data() + offset, sizeof value);
+        return value;
+    };
+    auto take = [&](size_t offset) {
+        auto value = read(offset, uint32_t{});
+        std::ranges::fill(input.subspan(offset, 4), 0);
+        return value;
+    };
+    auto flags = read(0x40, uint16_t{});
+    auto relaunch = serviceRelaunchHint(flags, policy.systemService());
+    // Both PosterBoard providers and launchd services with POSIXSpawnType
+    // App (e.g. kbd) can start with an advisory active limit and a distinct
+    // fatal inactive limit. This does not confer application identity.
+    const bool appService = policy.systemService() && policy.processType == appDefault &&
+        !policy.replace && !policy.taskSecurity && !policy.crashBehavior;
+    const bool splitLimits = (policy.plugin() || appService) &&
+        (flags & ~relaunch) == (jetsamSet | inactiveFatal) &&
+        read(0x48, int32_t{}) > 0 && read(0x4c, int32_t{}) > 0;
+    if (splitLimits || serviceJetsam(flags & ~relaunch, policy.replace, read(0x48, int32_t{}),
+                           read(0x4c, int32_t{}))) {
+        std::ranges::fill(input.subspan(0x40, 2), 0);
+        limits.jetsamRelaunchHint = relaunch;
+        limits.activeLimitFatal = (flags & activeFatal) != 0;
+        limits.inactiveLimitFatal = (flags & inactiveFatal) != 0;
+        limits.jetsamPriority = int32_t(take(0x44));
+        auto active = int32_t(take(0x48)), inactive = int32_t(take(0x4c));
+        if (trace) {
+            std::fprintf(stderr, " jetsam-priority=%d limit-mb=%d", limits.jetsamPriority, active);
+            if (active != inactive) std::fprintf(stderr, " inactive-limit-mb=%d", inactive);
+            if (relaunch) std::fprintf(stderr, " jetsam-relaunch=%x", unsigned(relaunch));
+            std::fprintf(stderr, " jetsam-flags=%x", unsigned(flags));
+        }
+        if (!limits.setMemoryLimits(active, inactive)) return LimitResult::unsupported;
+    }
+    if ((policy.replace || policy.systemApplication() || policy.systemExtension) && read(0x28, uint64_t{}) == 0xfe &&
+        !read(0x30, uint64_t{})) {
+        // No CPU monitor interval. Retain the worker's execution budget.
+        take(0x28);
+    }
+    if (policy.processType == appDefault || policy.replace || policy.nonUiExtension()) {
+        limits.role = take(0x58);
+        limits.threadLimit = take(0x5c);
+        if (policy.nonUiExtension()) {
+            if (limits.role && limits.role != nonUiRole) return LimitResult::unsupported;
+            limits.role = nonUiRole;
+        } else if (policy.backgroundScene && policy.systemApplication()) {
+            if (!backgroundSceneRole(limits.role)) return LimitResult::unsupported;
+        } else if (limits.role > uiFocal) return LimitResult::unsupported;
+    }
+    if (input.size() == ios27AttributeBytes) {
+        limits.portSoftLimit = take(0x84);
+        limits.portHardLimit = policy.replace ? take(0x88) : hardLimit;
+        if (limits.portHardLimit && limits.portSoftLimit > limits.portHardLimit)
+            return LimitResult::invalid;
+        limits.crashCount = take(0xb4);
+        limits.throttleSeconds = take(0xb8);
+    }
+    return LimitResult::ok;
 }
 
 // Validate the unsupported fields separately. XNU's initializer sets the
@@ -213,7 +301,7 @@ inline bool defaultExtensions(std::span<uint8_t> data, const Policy& policy) {
         for (size_t offset : {170u, 171u, 177u, 178u, 179u}) data[offset] = 0;
     }
     // These fields are checked separately before the child is created.
-    if (policy.systemService() || policy.systemApplication()) data[0xa8] = 0;
+    if (policy.managedLaunch()) data[0xa8] = 0;
     std::ranges::fill(data.subspan(0x24, 4), 0);
     std::ranges::fill(data.subspan(0x94, 4), 0);
     // Extension pointers and additional scalar fields must be inactive.

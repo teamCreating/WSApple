@@ -80,13 +80,30 @@ inline constexpr uint32_t visible = tracked | allowsIdleExit | dirty;
 inline constexpr uint32_t defer = 4, deferAlways = 16, policyShift = 8;
 }
 
+// XNU bsd/sys/kern_memorystatus.h, memorystatus_memlimit_properties_t (v1).
+struct MemoryStatusLimits {
+    static constexpr uint32_t fatal = 1;
+    int32_t active;
+    uint32_t activeAttr;
+    int32_t inactive;
+    uint32_t inactiveAttr;
+
+    static MemoryStatusLimits fromSpawn(const auto& limits) {
+        const auto active = limits.memoryLimitMB ? int32_t(limits.memoryLimitMB) : -1;
+        return {active, limits.activeLimitFatal ? fatal : 0u,
+                limits.inactiveMemoryLimitMB ? int32_t(limits.inactiveMemoryLimitMB) : active,
+                limits.inactiveLimitFatal ? fatal : 0u};
+    }
+};
+static_assert(sizeof(MemoryStatusLimits) == 16);
+
 // XNU bsd/sys/kern_memorystatus.h, the original priority-list entry.
 struct MemoryStatusPriority {
     static constexpr int32_t defaultPriority = 180, internalPriority = 999;
     uint32_t pid;
     int32_t priority;
     uint64_t userData = 0;
-    int32_t limitMiB = -1; // This boot session has no physical-footprint limit.
+    int32_t limitMiB = -1;
     uint32_t state = 0;
 
     static bool active(int32_t priority, uint32_t activity) {

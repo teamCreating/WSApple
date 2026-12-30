@@ -1,13 +1,17 @@
 #include "../src/security/boot_signing.hpp"
 #include "../src/security/lwcr.hpp"
 #include "../src/darwin/system_process.hpp"
+#include "../src/darwin/service_policy.hpp"
 #include "../src/darwin/spawn_abi.hpp"
 #include "../src/vfs/boot_memory.hpp"
+#include "../src/vfs/files.hpp"
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <iomanip>
 #include <limits>
+#include <sstream>
+#include <thread>
 
 static bool checkApplicationContainer() {
     using iuwp::system_process::matchesApplicationContainer;
@@ -48,6 +52,41 @@ static bool checkApplicationContainer() {
     if (!matchesApplicationContainer(data, identifier) ||
         matchesApplicationContainer(data, "org.example.nested") ||
         matchesApplicationContainer(data, "")) return false;
+    // Verify a real built-in container-required app identifier (com.apple.mobilephone).
+    {
+        constexpr std::string_view phoneId = "com.apple.mobilephone";
+        std::vector<uint8_t> phone{'b','p','l','i','s','t','0','0'};
+        std::vector<uint8_t> phoneOffsets;
+        auto pushObj = [&](std::initializer_list<uint8_t> bytes) {
+            const auto pos = phone.size();
+            phoneOffsets.push_back(uint8_t(pos >> 8));
+            phoneOffsets.push_back(uint8_t(pos));
+            phone.insert(phone.end(), bytes);
+            return pos;
+        };
+        auto pushStr = [&](std::string_view value) {
+            const auto pos = pushObj({0x5f, 0x10, uint8_t(value.size())});
+            phone.insert(phone.end(), value.begin(), value.end());
+            return pos;
+        };
+        pushObj({0xd2, 1, 2, 3, 4});
+        pushStr("MCMMetadataIdentifier");
+        pushStr("MCMMetadataContentClass");
+        pushStr(phoneId);
+        const auto contentClass = pushObj({0x10, 2});
+        const auto phoneTable = phone.size();
+        phone.insert(phone.end(), phoneOffsets.begin(), phoneOffsets.end());
+        const auto phoneTrailer = phone.size();
+        phone.resize(phoneTrailer + 32);
+        phone[phoneTrailer + 6] = 2;
+        phone[phoneTrailer + 7] = 1;
+        phone[phoneTrailer + 15] = 5;
+        phone[phoneTrailer + 31] = uint8_t(phoneTable);
+        if (!matchesApplicationContainer(phone, phoneId) ||
+            matchesApplicationContainer(phone, "com.apple.Preferences")) return false;
+        phone[contentClass + 1] = 3; // Wrong content class must be rejected.
+        if (matchesApplicationContainer(phone, phoneId)) return false;
+    }
     for (size_t n = 0; n < data.size(); ++n)
         if (matchesApplicationContainer(std::span<const uint8_t>(data).first(n), identifier)) return false;
     auto rejects = [&](size_t pos, uint8_t replacement) {
@@ -95,25 +134,158 @@ static bool checkApplicationConstraint() {
     return !mobileGroups(user);
 }
 
+static std::vector<uint8_t> makeDerBooleanBlob(std::string_view key, bool value) {
+    const uint8_t flag = value ? 0xff : 0x00;
+    std::vector<uint8_t> pair{0x30, uint8_t(2 + key.size() + 3), 0x0c, uint8_t(key.size())};
+    pair.insert(pair.end(), key.begin(), key.end());
+    pair.insert(pair.end(), {0x01, 0x01, flag});
+    std::vector<uint8_t> der{0x70, uint8_t(3 + 2 + pair.size()), 0x02, 0x01, 0x01, 0xb0, uint8_t(pair.size())};
+    der.insert(der.end(), pair.begin(), pair.end());
+    const uint32_t total = uint32_t(8 + der.size());
+    std::vector<uint8_t> blob{
+        0xfa, 0xde, 0x71, 0x72,
+        uint8_t(total >> 24), uint8_t(total >> 16), uint8_t(total >> 8), uint8_t(total)
+    };
+    blob.insert(blob.end(), der.begin(), der.end());
+    return blob;
+}
+
+static bool checkTccSandbox() {
+    using namespace iuwp;
+    using namespace iuwp::codesign;
+    using namespace idroid::darwin;
+    namespace fs = std::filesystem;
+    Mounts paths;
+    paths.systemPid = 36;
+    paths.systemParent = 1;
+    paths.systemService = true;
+    paths.executableName = tccExecutable;
+    paths.credentials.uid = paths.credentials.gid = paths.credentials.groups[0] = 501;
+    paths.signing.flags = bootStatusSigned | bootStatusValid | bootStatusPlatform;
+    paths.signing.identifier = tccProfile;
+    paths.signing.cdHash = tccHash;
+    paths.signing.derEntitlementsError = 0;
+    constexpr std::string_view storage = "com.apple.private.security.storage.TCC";
+    paths.signing.derEntitlements = makeDerBooleanBlob(storage, true);
+    if (!eligibleForTccProfile(paths)) return false;
+    auto rejects = [&](auto change) {
+        auto other = paths;
+        change(other);
+        return !eligibleForTccProfile(other);
+    };
+    if (!rejects([](auto& p) { p.systemService = false; }) ||
+        !rejects([](auto& p) { p.systemParent = 2; }) ||
+        !rejects([](auto& p) { p.credentials.uid = 0; }) ||
+        !rejects([](auto& p) { p.executableName += ".copy"; }) ||
+        !rejects([](auto& p) { p.signing.identifier += ".other"; }) ||
+        !rejects([](auto& p) { p.signing.flags &= ~bootStatusPlatform; }) ||
+        !rejects([](auto& p) { p.signing.cdHash[0] ^= 1; }) ||
+        !rejects([](auto& p) { p.signing.serviceProxy = true; }) ||
+        !rejects([](auto& p) { p.signing.derEntitlementsError = EINVAL_; }) ||
+        !rejects([](auto& p) { p.signing.derEntitlements.clear(); }) ||
+        !rejects([&](auto& p) { p.signing.derEntitlements = makeDerBooleanBlob(storage, false); })) return false;
+
+    const auto root = fs::temp_directory_path() / (L"iuwp-tcc-" + std::to_wstring(GetCurrentProcessId()));
+    if (!fs::create_directory(root)) return false;
+    paths.systemData = root;
+    fs::create_directories(root / "mobile/Library/TCC");
+    fs::create_directories(root / "mobile/Library/TCC-other");
+    fs::create_directories(root / "mobile/tmp/com.apple.tccd");
+    std::ofstream(root / "mobile/Library/TCC-other/private") << "data";
+    bool ok = [&] {
+        Files files;
+        files.mount(paths);
+        auto outside = files.open("/var/mobile/Library/TCC-other/private", O_RDONLY_);
+        if (outside.error || !files.applyTccSandbox().error || files.inTccSandbox()) return false;
+        files.close(outside.value);
+        if (files.applyTccSandbox().error || !files.inTccSandbox() || !files.applyTccSandbox().error) return false;
+        constexpr auto create = O_RDWR_ | O_CREAT_;
+        auto db = files.open("/var/mobile/Library/TCC/TCC.db", create);
+        auto temp = files.open("/private/var/mobile/tmp/com.apple.tccd/temp", create);
+        if (db.error || temp.error || !files.sandboxAllowsWrite(db.value)) return false;
+        files.close(db.value);
+        files.close(temp.value);
+        auto denied = [](Result r) { return r.error && r.value == EACCES_; };
+        return denied(files.open("//var/mobile/Library/TCC-other/private", O_RDONLY_)) &&
+            denied(files.open("/var/mobile/Library/TCC-other/new", O_RDONLY_ | O_CREAT_)) &&
+            denied(files.open("/var/mobile/tmp/com.apple.tccd2/data", create)) &&
+            files.open("/var/mobile/Library/TCC/../TCC-other/private", O_RDONLY_).error &&
+            denied(files.change(Files::Change::mkdir, "/var/mobile/Library/new", AT_FDCWD_)) &&
+            denied(files.change(Files::Change::unlink, "/var/mobile/Library/TCC-other/private", AT_FDCWD_)) &&
+            denied(files.rename("/var/mobile/Library/TCC/TCC.db", AT_FDCWD_, "/var/mobile/other", AT_FDCWD_, 0)) &&
+            denied(files.rename("/var/mobile/other", AT_FDCWD_, "/var/mobile/Library/TCC/TCC.db", AT_FDCWD_, 0));
+    }();
+    fs::remove_all(root);
+    return ok;
+}
+
 static bool checkSystemApplications() {
     using namespace iuwp::codesign;
+    constexpr std::string_view validContainer =
+        "/private/var/mobile/Containers/Data/Application/A0123456-1234-ABCD-9876-123456789ABC";
+    constexpr std::string_view phonePath = "/Applications/MobilePhone.app/MobilePhone";
+    for (auto& app : removableApplications) {
+        auto prefix = std::string(bundleRoot) + "A0123456-1234-ABCD-9876-123456789ABC/";
+        auto suffix = std::string(app.executable);
+        if (systemApplication(prefix + suffix) != &app || systemApplication("/Applications/" + suffix) ||
+            systemApplication(prefix + "../" + suffix) || systemApplication(prefix + suffix + ".copy") ||
+            systemApplication(std::string(bundleRoot) + "invalid/" + suffix)) return false;
+    }
+    constexpr std::string_view phoneId = "com.apple.mobilephone";
+    constexpr CdHash phoneHash{0x98,0x6b,0x05,0x1b,0x1a,0x98,0x3c,0x4e,0x56,0x99,
+                               0xe8,0x0e,0x82,0xc1,0x28,0x08,0x35,0xba,0x01,0x6a};
     for (const auto& app : systemApplications) {
         BootSigning signedApp{};
         signedApp.identity.flags = bootStatusPlatform | bootStatusValid | bootStatusSigned;
         signedApp.identity.identifier = app.identifier;
         signedApp.identity.cdHash = app.hash;
         signedApp.identity.derEntitlementsError = 0;
-        signedApp.identity.derEntitlements = {1};
+        signedApp.identity.derEntitlements = app.requiresContainer
+            ? makeDerBooleanBlob(containerRequiredEntitlement, true)
+            : app.executable == spotlightPath ? makeDerBooleanBlob(noContainerEntitlement, true)
+            : app.widgetRenderer ? makeDerBooleanBlob(widgetRendererEntitlement, true)
+            : std::vector<uint8_t>{1};
         signedApp.member = StaticTrustEntry{2, 0, 14};
-        auto allowed = [&] { return signedApp.allowsSystemApplication(app.executable, 1); };
+        auto allowed = [&] {
+            return app.requiresContainer
+                ? signedApp.allowsSystemApplication(app.executable, 1, validContainer, app.identifier)
+                : signedApp.allowsSystemApplication(app.executable, 1);
+        };
         if (!allowed() || signedApp.allowsSystemService(1) ||
             signedApp.allowsSystemApplication(app.executable, 2) ||
-            signedApp.allowsSystemApplication("/Applications/Spotlight.app/Spotlight", 1)) return false;
+            signedApp.allowsSystemApplication(app.executable, 2, validContainer, app.identifier) ||
+            (app.executable != spotlightPath && signedApp.allowsSystemApplication(spotlightPath, 1)) ||
+            signedApp.allowsSystemApplication("/Applications/Spotlight.app/Spotlight", 1,
+                                              validContainer, "com.apple.Spotlight")) return false;
+        if (app.executable == spotlightPath) {
+            if (!signedApp.allowsSystemApplication(app.executable, 1, "", "") ||
+                signedApp.allowsSystemApplication(app.executable, 1, "", "com.apple.other") ||
+                signedApp.allowsSystemApplication(app.executable, 1, validContainer, app.identifier)) return false;
+        } else if (!app.requiresContainer) {
+            // A supplied data container still needs a matching identifier.
+            if (!signedApp.allowsSystemApplication(app.executable, 1, "", "") ||
+                !signedApp.allowsSystemApplication(app.executable, 1, validContainer, app.identifier) ||
+                signedApp.allowsSystemApplication(app.executable, 1, validContainer, "") ||
+                signedApp.allowsSystemApplication(app.executable, 1, validContainer, "com.apple.other") ||
+                signedApp.allowsSystemApplication(app.executable, 1, "", "com.apple.other")) return false;
+        } else {
+            // Container-required apps fail closed without both a non-empty container and matching signing id.
+            if (signedApp.allowsSystemApplication(app.executable, 1) ||
+                signedApp.allowsSystemApplication(app.executable, 1, "", app.identifier) ||
+                signedApp.allowsSystemApplication(app.executable, 1, validContainer, "") ||
+                signedApp.allowsSystemApplication(app.executable, 1, validContainer, "com.apple.Preferences") ||
+                signedApp.allowsSystemApplication(app.executable, 1, "", "")) return false;
+        }
         auto reject = [&](auto change) {
             auto other = signedApp;
             change(other);
-            return !other.allowsSystemApplication(app.executable, 1);
+            return app.requiresContainer
+                ? !other.allowsSystemApplication(app.executable, 1, validContainer, app.identifier)
+                : !other.allowsSystemApplication(app.executable, 1);
         };
+        if (app.widgetRenderer && !reject([](auto& a) {
+                a.identity.derEntitlements = makeDerBooleanBlob(widgetRendererEntitlement, false);
+            })) return false;
         if (!reject([](auto& a) { a.identity.cdHash[0] ^= 1; }) ||
             !reject([](auto& a) { a.identity.identifier += ".other"; }) ||
             !reject([](auto& a) { a.identity.flags &= ~bootStatusPlatform; }) ||
@@ -125,7 +297,171 @@ static bool checkSystemApplications() {
             !reject([](auto& a) { a.member->flags = 1; }) ||
             !reject([](auto& a) { a.embedded = EmbeddedLaunchPolicy::unsupported; })) return false;
     }
+    // Verify explicit requiresContainer flags and DER enforcement for MobilePhone vs Setup/Preferences/Spotlight.
+    const auto* setup = systemApplication("/Applications/Setup.app/Setup");
+    const auto* prefs = systemApplication("/Applications/Preferences.app/Preferences");
+    const auto* phoneEntry = systemApplication(phonePath);
+    if (!setup || setup->requiresContainer || !prefs || prefs->requiresContainer ||
+        !phoneEntry || !phoneEntry->requiresContainer ||
+        !systemApplication(spotlightPath) || systemApplication(spotlightPath)->requiresContainer) return false;
+    {
+        BootSigning phone{};
+        phone.identity.flags = bootStatusPlatform | bootStatusValid | bootStatusSigned;
+        phone.identity.identifier = phoneId;
+        phone.identity.cdHash = phoneHash;
+        phone.identity.derEntitlementsError = 0;
+        phone.member = StaticTrustEntry{2, 0, 14};
+        auto withDer = [&](std::vector<uint8_t> der) {
+            phone.identity.derEntitlements = std::move(der);
+            return phone.allowsSystemApplication(phonePath, 1, validContainer, phoneId);
+        };
+        // Valid 0xfade7172-framed DER with container-required=true succeeds only with container + signing id.
+        if (!withDer(makeDerBooleanBlob(containerRequiredEntitlement, true))) return false;
+        // Dummy bytes, unframed DER, wrong header length, false value, or missing entitlement key must fail.
+        auto unframed = makeDerBooleanBlob(containerRequiredEntitlement, true);
+        unframed.erase(unframed.begin(), unframed.begin() + 8);
+        auto badLen = makeDerBooleanBlob(containerRequiredEntitlement, true);
+        badLen[7] ^= 1;
+        if (withDer({1}) || withDer(std::move(unframed)) || withDer(std::move(badLen)) ||
+            withDer(makeDerBooleanBlob(containerRequiredEntitlement, false)) ||
+            withDer(makeDerBooleanBlob("com.apple.private.security.no-sandbox", true))) return false;
+    }
+    // Spotlight's pinned identity still needs no-container in its signed DER.
+    {
+        BootSigning spotlight{};
+        spotlight.identity.flags = bootStatusPlatform | bootStatusValid | bootStatusSigned;
+        spotlight.identity.identifier = "com.apple.Spotlight";
+        spotlight.identity.cdHash = {0x9a,0xfd,0x6a,0xc1,0xce,0x9d,0xfd,0x46,0x03,0xb1,
+                                     0x27,0x35,0xa6,0x07,0x3e,0xa4,0xc3,0xa1,0x87,0x85};
+        spotlight.identity.derEntitlementsError = 0;
+        spotlight.identity.derEntitlements = makeDerBooleanBlob(containerRequiredEntitlement, true);
+        spotlight.member = StaticTrustEntry{2, 0, 14};
+        if (spotlight.allowsSystemApplication("/Applications/Spotlight.app/Spotlight", 1) ||
+            spotlight.allowsSystemApplication("/Applications/Spotlight.app/Spotlight", 1,
+                                              validContainer, "com.apple.Spotlight") ||
+            spotlight.allowsSystemService(1)) return false;
+    }
     return true;
+}
+
+static bool checkBackgroundLaunches() {
+    using namespace iuwp;
+    using namespace iuwp::spawn_abi;
+    using namespace iuwp::system_process;
+    // 24C69 launchd: Spotlight uses APP_DEFAULT with an explicit Darwin
+    // role. Control Center launches signed ExtensionKit providers directly.
+    auto accepts = [](std::string_view path, bool extension, uint8_t role) {
+        std::array<uint8_t, ios27AttributeBytes> bytes{};
+        bytes[0x25] = extension ? 2 : 1;
+        bytes[0x28] = 0xfe;
+        bytes[0x40] = extension ? 0x0c : 0;
+        bytes[0x41] = 0x80;
+        bytes[0x44] = 30;
+        bytes[0x48] = extension ? 30 : 44;
+        bytes[0x49] = extension ? 0 : 1;
+        bytes[0x4c] = extension ? 30 : 60;
+        bytes[0x58] = role;
+        bytes[0x5c] = 32;
+        bytes[0xa8] = extension ? systemServiceLaunch : applicationLaunch;
+        auto policy = readPolicy(bytes);
+        classifySystemLaunch(policy, path);
+        if (policy.unsupportedBehavior() || policy.plugin() != extension) return false;
+        Mounts::Membership limits{};
+        if (takeManagedLimits(bytes, policy, limits, 0, false) != LimitResult::ok ||
+            !defaultExtensions(bytes, policy) || limits.jetsamPriority != 30 ||
+            limits.memoryLimitMB != (extension ? 30 : 300) || limits.inactiveMemoryLimitMB != (extension ? 0 : 60) ||
+            limits.activeLimitFatal != extension || limits.inactiveLimitFatal != extension ||
+            limits.threadLimit != 32 || limits.role != (extension ? nonUiRole : role) ||
+            !validSystemLaunchRole(path, extension, false, limits.role) ||
+            validSystemLaunchRole(path, extension, true, limits.role)) return false;
+        BootWorkers workers{};
+        if (!workers.publish(10, GetCurrentProcessId(), limits.role)) return false;
+        auto observed = workers.role(10);
+        return !observed.error && observed.value == limits.role;
+    };
+    for (uint8_t role = 0; role <= userInitiatedRole; ++role) {
+        if (accepts(codesign::spotlightPath, false, role) != (role == 3 || role == 4)) return false;
+        if (validSystemLaunchRole("/Applications/Setup.app/Setup", false, false, role)) return false;
+    }
+    unsigned controls = 0;
+    for (const auto& provider : codesign::systemExtensions) {
+        auto path = std::string(codesign::extensionRoot) +
+            std::string(provider.cryptexBundle.empty() ? provider.executable : provider.cryptexBundle) +
+            ".appex/" + std::string(provider.executable);
+        if (accepts(path, true, 0) != provider.nonUi) return false;
+        if (!provider.nonUi) continue;
+        ++controls;
+        if (accepts(path, true, uiFocal) || accepts(path, true, backgroundRole) ||
+            accepts(path + ".old", true, 0) || validSystemLaunchRole(path, true, true, uiFocal)) return false;
+        Policy asUi{appDefault, 0, 0, systemServiceLaunch};
+        classifySystemLaunch(asUi, path);
+        if (asUi.plugin()) return false;
+    }
+    return controls == 4;
+}
+
+static bool checkApplicationContainerMetadataVerification() {
+    using namespace iuwp::system_process;
+    namespace fs = std::filesystem;
+    constexpr std::string_view uuid = "A0123456-1234-ABCD-9876-123456789ABC";
+    const std::string container = std::string(iuwp::spawn_abi::mobileContainers) + std::string(uuid);
+    constexpr std::string_view phoneId = "com.apple.mobilephone";
+    auto makeMetadata = [](std::string_view identifier, uint8_t contentClass) {
+        std::vector<uint8_t> data{'b','p','l','i','s','t','0','0'};
+        std::vector<uint8_t> offsets;
+        auto pushObj = [&](std::initializer_list<uint8_t> bytes) {
+            const auto pos = data.size();
+            offsets.push_back(uint8_t(pos >> 8));
+            offsets.push_back(uint8_t(pos));
+            data.insert(data.end(), bytes);
+            return pos;
+        };
+        auto pushStr = [&](std::string_view value) {
+            const auto pos = pushObj({0x5f, 0x10, uint8_t(value.size())});
+            data.insert(data.end(), value.begin(), value.end());
+            return pos;
+        };
+        pushObj({0xd2, 1, 2, 3, 4});
+        pushStr("MCMMetadataIdentifier");
+        pushStr("MCMMetadataContentClass");
+        pushStr(identifier);
+        pushObj({0x10, contentClass});
+        const auto table = data.size();
+        data.insert(data.end(), offsets.begin(), offsets.end());
+        const auto trailer = data.size();
+        data.resize(trailer + 32);
+        data[trailer + 6] = 2;
+        data[trailer + 7] = 1;
+        data[trailer + 15] = 5;
+        data[trailer + 31] = uint8_t(table);
+        return data;
+    };
+    const auto tempRoot = fs::temp_directory_path() /
+        (L"iuwp-mobilephone-e2-" + std::to_wstring(GetCurrentProcessId()));
+    fs::remove_all(tempRoot);
+    const auto containerDir = tempRoot / "mobile" / "Containers" / "Data" / "Application" / uuid;
+    const auto plistPath = containerDir / ".com.apple.mobile_container_manager.metadata.plist";
+    auto writePlist = [&](const std::vector<uint8_t>& bytes) {
+        fs::create_directories(containerDir);
+        std::ofstream out(plistPath, std::ios::binary | std::ios::trunc);
+        out.write(reinterpret_cast<const char*>(bytes.data()), std::streamsize(bytes.size()));
+    };
+    bool ok = true;
+    // Missing plist -> rejected.
+    ok &= verifyApplicationContainerMetadata(tempRoot, container, phoneId).error;
+    // Matching identifier + content class 2 -> accepted.
+    writePlist(makeMetadata(phoneId, 2));
+    ok &= !verifyApplicationContainerMetadata(tempRoot, container, phoneId).error;
+    // Empty container, non-UUID container, empty id, mismatched id -> rejected.
+    ok &= verifyApplicationContainerMetadata(tempRoot, "", phoneId).error;
+    ok &= verifyApplicationContainerMetadata(tempRoot, "/private/var/mobile", phoneId).error;
+    ok &= verifyApplicationContainerMetadata(tempRoot, container, "").error;
+    ok &= verifyApplicationContainerMetadata(tempRoot, container, "com.apple.Preferences").error;
+    // Wrong content class (3) -> rejected.
+    writePlist(makeMetadata(phoneId, 3));
+    ok &= verifyApplicationContainerMetadata(tempRoot, container, phoneId).error;
+    fs::remove_all(tempRoot);
+    return ok;
 }
 
 static bool checkSpawnPolicyLayout() {
@@ -166,14 +502,230 @@ static bool checkSpawnPolicyLayout() {
     policy.taskSecurity = 1;
     if (policy.systemApplication()) return false;
     policy.taskSecurity = 0;
+    bytes[0x25] = 5;
+    policy = readPolicy(bytes);
+    if (policy.systemApplication() || !policy.unsupportedBehavior()) return false;
+    bytes[0xa8] = systemServiceLaunch;
+    policy = readPolicy(bytes);
+    if (policy.processType != daemonBackground || !policy.daemonScheduling() ||
+        policy.unsupportedBehavior() || !defaultExtensions(bytes, policy)) return false;
+    policy.crashBehavior = 0x80;
+    if (!policy.unsupportedBehavior()) return false;
+    policy.crashBehavior = 0;
+    policy.processType = 0x700;
+    if (!policy.unsupportedBehavior()) return false;
+    policy.processType = appNonUi;
+    if (!policy.unsupportedBehavior() || policy.unsupportedBehavior(true) || policy.systemApplication()) return false;
+    policy.replace = true;
+    if (!policy.unsupportedBehavior(true)) return false;
+    policy.replace = false;
+    policy.launchType = applicationLaunch;
+    if (!policy.unsupportedBehavior(true) || policy.systemApplication()) return false;
     policy.processType = daemonAdaptive;
-    return !policy.systemApplication();
+    if (policy.systemApplication() || policy.proxyApplication()) return false;
+    policy.processType = 0;
+    if (policy.proxyApplication()) return false;
+    policy.replace = true;
+    if (!policy.proxyApplication() || policy.systemApplication() || !policy.managedLaunch()) return false;
+    // MobileNotes SETEXEC on 24C69. Unknown launch fields must still fail.
+    bytes = {};
+    bytes[0xa8] = applicationLaunch;
+    bytes[0x28] = 0xfe;
+    bytes[0x41] = 0x80;
+    bytes[0x44] = 30;
+    std::fill_n(bytes.begin() + 0x48, 8, 0xff);
+    bytes[0x58] = 1;
+    bytes[0x5c] = 32;
+    std::fill_n(bytes.begin() + 0x70, 16, 0xff);
+    std::fill_n(bytes.begin() + 0xb8, 3, 0xff);
+    bytes[0xbb] = 0x7f;
+    iuwp::Mounts::Membership limits{};
+    auto bad = bytes;
+    bad[0x58] = 2;
+    if (takeManagedLimits(bad, policy, limits, 0, false) != LimitResult::unsupported) return false;
+    bad = bytes;
+    bad[0xc0] = 1;
+    if (takeManagedLimits(bad, policy, limits, 0, false) != LimitResult::ok || defaultExtensions(bad, policy))
+        return false;
+    if (takeManagedLimits(bytes, policy, limits, 0, false) != LimitResult::ok ||
+        limits.jetsamPriority != 30 || limits.threadLimit != 32 || limits.role != 1 ||
+        limits.throttleSeconds != 0x7fffffff || !defaultExtensions(bytes, policy)) return false;
+    policy.taskSecurity = 1;
+    return !policy.proxyApplication() && !policy.managedLaunch();
+}
+
+static bool checkSystemMetalCapabilities() {
+    using namespace iuwp;
+    using system_process::GraphicsAccess;
+    using system_process::graphicsAccess;
+    using system_process::parseGpuMode;
+    using system_process::useCpuCompositor;
+    if (parseGpuMode(L"full") != GpuMode::full || parseGpuMode(L"apps") != GpuMode::apps ||
+        parseGpuMode(L"services") != GpuMode::services || parseGpuMode(L"") || parseGpuMode(L"Apps") ||
+        parseGpuMode(L"gpu") || system_process::gpuModeName(GpuMode(99))) return false;
+    // This test runs in a private child environment.
+    if (!SetEnvironmentVariableW(L"IUWP_BOOT_CPU_COMPOSITOR", L"1")) return false;
+    if (!useCpuCompositor(GpuMode::full, true) ||
+        !SetEnvironmentVariableW(L"IUWP_BOOT_CPU_COMPOSITOR", L"10") ||
+        useCpuCompositor(GpuMode::full, true) ||
+        !SetEnvironmentVariableW(L"IUWP_BOOT_CPU_COMPOSITOR", nullptr)) return false;
+    Mounts paths{};
+    if (paths.gpuMode != GpuMode::full || paths.cpuCompositor || useCpuCompositor(paths.gpuMode, true) ||
+        !useCpuCompositor(paths.gpuMode, false) || !useCpuCompositor(GpuMode::apps, true) ||
+        !useCpuCompositor(GpuMode::services, true)) return false;
+    Mounts::Signing image;
+    image.flags = system_process::PosterDirectory::required;
+    image.identifier = "com.apple.backboardd";
+    constexpr auto compositor = "/usr/libexec/backboardd";
+    if (graphicsAccess(GpuMode::full, false, compositor, image) != GraphicsAccess::metal ||
+        graphicsAccess(GpuMode::full, true, compositor, image) != GraphicsAccess::pixels ||
+        graphicsAccess(GpuMode::apps, true, compositor, image) != GraphicsAccess::pixels ||
+        graphicsAccess(GpuMode::services, true, compositor, image) != GraphicsAccess::pixels) return false;
+    image.identifier = "com.apple.Preferences";
+    constexpr auto app = "/Applications/Preferences.app/Preferences";
+    if (graphicsAccess(GpuMode::apps, true, app, image) != GraphicsAccess::metal ||
+        graphicsAccess(GpuMode::services, true, app, image) != GraphicsAccess::none ||
+        graphicsAccess(GpuMode::apps, true, compositor, image) != GraphicsAccess::none) return false;
+    image.identifier = "com.apple.cameracaptured";
+    constexpr auto camera = "/usr/libexec/cameracaptured";
+    if (graphicsAccess(GpuMode::apps, true, camera, image) != GraphicsAccess::none ||
+        graphicsAccess(GpuMode::services, true, camera, image) != GraphicsAccess::none) return false;
+    using Posters = system_process::PosterDirectory;
+    image.identifier = Posters::boardId;
+    if (graphicsAccess(GpuMode::full, true, Posters::issuer, image) != GraphicsAccess::metal ||
+        graphicsAccess(GpuMode::services, true, Posters::issuer, image) != GraphicsAccess::pixels) return false;
+    image.identifier = Posters::springId;
+    image.cdHash = Posters::springHash;
+    constexpr auto spring = "/System/Library/CoreServices/SpringBoard.app/SpringBoard";
+    if (graphicsAccess(GpuMode::services, true, spring, image) != GraphicsAccess::pixels) return false;
+    image.cdHash[0] ^= 1;
+    if (graphicsAccess(GpuMode::services, true, spring, image) != GraphicsAccess::none) return false;
+    for (const auto& ext : codesign::systemExtensions) {
+        auto path = std::string(codesign::extensionRoot) + std::string(ext.executable) + ".appex/" +
+                    std::string(ext.executable);
+        image.identifier = ext.identifier;
+        image.cdHash = ext.hash;
+        const bool selected = ext.executable == "MercuryPosterExtension" || ext.executable == "CollectionsPoster";
+        if (graphicsAccess(GpuMode::services, true, path, image) !=
+            (selected ? GraphicsAccess::metal : GraphicsAccess::none)) return false;
+        image.cdHash[0] ^= 1;
+        if (graphicsAccess(GpuMode::services, true, path, image) != GraphicsAccess::none) return false;
+        image.serviceProxy = true;
+        if (graphicsAccess(GpuMode::full, false, path, image) != GraphicsAccess::none) return false;
+        image.serviceProxy = false;
+    }
+    paths.systemWidget = true;
+    if (!paths.managedImage() || paths.systemService || paths.systemApplication || paths.foregroundApplication)
+        return false;
+    paths.systemWidget = false;
+    paths.systemService = true;
+    paths.systemParent = 1;
+    paths.signing.flags = codesign::bootStatusPlatform;
+    paths.executableName = "/usr/libexec/backboardd";
+    system_process::applySystemMetalCapabilities(paths);
+    if (!paths.environment.empty()) return false;
+    paths.metalBundle = "iUWPGPU.bundle";
+    paths.signing.serviceProxy = true;
+    system_process::applySystemMetalCapabilities(paths);
+    if (!paths.environment.empty()) return false;
+    paths.signing.serviceProxy = false;
+    paths.environment = {"CA_DISABLE_TILE_SHADERS=0"};
+    system_process::applySystemMetalCapabilities(paths);
+    system_process::applySystemMetalCapabilities(paths);
+    if (paths.environment.size() != 6 || paths.environment.front() != "CA_DISABLE_TILE_SHADERS=0" ||
+        std::ranges::count(paths.environment, "CA_DISABLE_LUMA_COMPUTE=1")) return false;
+    paths.environment.push_back("CA_DISABLE_LUMA_COMPUTE=1");
+    system_process::applySystemMetalCapabilities(paths);
+    if (paths.environment.size() != 7 || paths.environment.back() != "CA_DISABLE_LUMA_COMPUTE=1") return false;
+    paths.environment.clear();
+    paths.executableName = "/System/Library/CoreServices/iconservicesagent";
+    system_process::applySystemMetalCapabilities(paths);
+    if (!paths.environment.empty()) return false;
+    paths.signing.identifier = "com.apple.iconservicesagent";
+    system_process::applySystemMetalCapabilities(paths);
+    return paths.environment == std::vector<std::string>{"RB_DISABLE_GPU=1"};
 }
 
 static bool checkServiceJetsam() {
     using namespace iuwp::spawn_abi;
+    {
+        // launchd -> kbd on 24C69, a mobile system service, not an extension.
+        std::array<uint8_t, ios27AttributeBytes> bytes{};
+        bytes[0x25] = 1;
+        bytes[0x40] = 8;
+        bytes[0x41] = 0x80;
+        bytes[0x44] = 90;
+        bytes[0x48] = 96;
+        bytes[0x4c] = 50;
+        bytes[0xa8] = systemServiceLaunch;
+        auto accepts = [](auto input) {
+            auto policy = readPolicy(input);
+            iuwp::Mounts::Membership limits{};
+            return takeManagedLimits(input, policy, limits, 0, false) == LimitResult::ok &&
+                   defaultExtensions(input, policy);
+        };
+        for (auto offset : {0x25, 0x48, 0x4c}) {
+            auto invalid = bytes;
+            invalid[offset] = 0;
+            if (accepts(invalid)) return false;
+        }
+        auto unknown = bytes;
+        unknown[0x40] |= 0x40;
+        if (accepts(unknown)) return false;
+        auto policy = readPolicy(bytes);
+        iuwp::Mounts::Membership limits{};
+        if (policy.systemApplication() || policy.plugin() || !policy.systemService() ||
+            takeManagedLimits(bytes, policy, limits, 0, false) != LimitResult::ok ||
+            !defaultExtensions(bytes, policy) || limits.jetsamPriority != 90 ||
+            limits.memoryLimitMB != 96 || limits.inactiveMemoryLimitMB != 50 ||
+            limits.activeLimitFatal || !limits.inactiveLimitFatal) return false;
+    }
+    {
+        std::array<uint8_t, ios27AttributeBytes> bytes{};
+        bytes[0x25] = 1;
+        bytes[0x28] = 0xfe;
+        bytes[0x40] = 8;
+        bytes[0x41] = 0x80;
+        bytes[0x44] = 30;
+        bytes[0x48] = 50;
+        bytes[0x4c] = 30;
+        bytes[0xa8] = systemServiceLaunch;
+        auto request = readPolicy(bytes);
+        auto ordinary = bytes;
+        iuwp::Mounts::Membership limits{};
+        if (takeManagedLimits(ordinary, request, limits, 0, false) != LimitResult::ok ||
+            defaultExtensions(ordinary, request)) return false;
+        request.systemExtension = true;
+        if (takeManagedLimits(bytes, request, limits, 0, false) != LimitResult::ok ||
+            !defaultExtensions(bytes, request) || limits.jetsamPriority != 30 ||
+            limits.activeLimitFatal || !limits.inactiveLimitFatal) return false;
+    }
+    for (uint16_t hint : {0x10, 0x20, 0x30}) {
+        uint16_t flags = 0x8008 | hint;
+        auto parsed = serviceRelaunchHint(flags, true);
+        if (parsed != hint || serviceRelaunchHint(flags, false) || serviceRelaunchHint(hint, true) ||
+            !serviceJetsam(flags & ~parsed, true, 200, 65) ||
+            serviceJetsam(flags & ~parsed, false, 200, 65) ||
+            serviceJetsam((flags & ~parsed) | 0x40, true, 200, 65)) return false;
+    }
+    std::array<uint8_t, ios27AttributeBytes> attributes{};
+    attributes[0xc4] = 40;
+    attributes[0xc0] = 1;
+    if (takeConclaveLimit(std::span(attributes).first(xnuAttributeBytes)) ||
+        takeConclaveLimit(attributes) != 40 || attributes[0xc4] || attributes[0xc0] != 1)
+        return false;
+    attributes.fill(0);
+    attributes[0xa8] = systemServiceLaunch;
+    attributes[0xc4] = 5; // Service exec without a new conclave identifier.
+    auto policy = readPolicy(attributes);
+    if (!policy.systemService() || takeConclaveLimit(attributes) != 5 ||
+        !defaultExtensions(attributes, policy)) return false;
     iuwp::Mounts::Membership limits{};
-    return serviceJetsam(0x8008, false, 5, 5) && limits.setMemoryLimits(5, 5) &&
+    return serviceJetsam(0x800c, true, 40, 32) && limits.setMemoryLimits(40, 32) &&
+           limits.memoryLimitMB == 40 && limits.inactiveMemoryLimitMB == 32 &&
+           serviceJetsam(0x800c, true, 4, 4) && !serviceJetsam(0x800c, true, -1, 32) &&
+           !serviceJetsam(0x800c, true, 40, 0) && !serviceJetsam(0x800d, true, 40, 32) &&
+           serviceJetsam(0x8008, false, 5, 5) && limits.setMemoryLimits(5, 5) &&
            limits.memoryLimitMB == 5 && !limits.inactiveMemoryLimitMB && // one limit for both states
            !serviceJetsam(0x8008, false, 5, 4) && !serviceJetsam(0x8008, false, -1, -1) &&
            !serviceJetsam(0x8009, false, 5, 5) && !serviceJetsam(8, false, 5, 5) &&
@@ -456,7 +1008,7 @@ static bool checkPanelButton() {
     return !route() && !other.popButton(14, 24);
 }
 
-static bool checkRestrictMarker() {
+static bool checkEmptyMarkers() {
     using namespace a64;
     constexpr uint64_t base = 0x100000000, next = base + 0x4000;
     using Seg = segment_command_64;
@@ -494,7 +1046,67 @@ static bool checkRestrictMarker() {
     if (accepts(bad)) return false;
     bad = commands;
     bad.section.sectname[2] = 'X';
-    return !accepts(bad);
+    if (accepts(bad)) return false;
+    auto filter = commands;
+    std::memcpy(filter.marker.segname, "__INFO_FILTER", sizeof "__INFO_FILTER");
+    if (accepts(filter)) return false;
+    filter.section = {"__disable", "__INFO_FILTER", next, 0, 0x4000, 0, 0, 0, 0, 0, 0, 0};
+    if (!accepts(filter) || accepts(filter, iuwp::LoadMode::direct)) return false;
+    bad = filter;
+    bad.marker = commands.marker;
+    if (accepts(bad)) return false;
+    bad = filter;
+    ++bad.section.offset;
+    if (accepts(bad)) return false;
+    bad = filter;
+    bad.section.size = 1;
+    if (accepts(bad)) return false;
+    filter.marker.flags = 0;
+    return !accepts(filter);
+}
+
+static bool checkDataMigratorProxy() {
+    using namespace iuwp;
+    using namespace iuwp::codesign;
+    Mounts source{};
+    source.systemService = true;
+    source.systemParent = 1;
+    source.executableName = "/usr/libexec/xpcproxy";
+    source.signing.serviceProxy = true;
+    source.signing.identifier = "com.apple.xpc.proxy";
+    source.signing.cdHash = xpcProxyHash;
+    source.signing.flags = bootStatusPlatform | bootStatusValid | bootStatusSigned;
+    Mounts::Exec request{};
+    request.path = dataMigratorPath;
+    request.systemService = true;
+    request.bootstrap = 0x2303;
+    request.credentials = {501, 501, 4, {501, 250, 299, 286}};
+    BootSigning target{};
+    target.member = StaticTrustEntry{2, 0, 5};
+    target.identity.identifier = "com.apple.datamigrator";
+    target.identity.cdHash = dataMigratorHash;
+    target.identity.flags = source.signing.flags;
+    target.identity.derEntitlementsError = 0;
+    target.identity.derEntitlements = {1};
+    if (target.allowsSystemService(1) || !allowsProxyTarget(source, request, target) ||
+        !allowsDataMigratorProxy(source, request, target)) return false;
+    auto rejects = [&](auto& field, auto value) {
+        auto saved = std::exchange(field, value);
+        bool denied = !allowsDataMigratorProxy(source, request, target);
+        field = std::move(saved);
+        return denied;
+    };
+    return rejects(source.systemParent, 2) && rejects(source.systemService, false) &&
+        rejects(source.signing.serviceProxy, false) && rejects(source.signing.flags, bootStatusSigned) &&
+        rejects(source.signing.identifier, "other") && rejects(source.signing.cdHash, CdHash{}) &&
+        rejects(request.systemService, false) && rejects(request.bootstrap, 0) &&
+        rejects(request.proxyWidget, true) && rejects(request.appContainer, "/tmp") &&
+        rejects(request.credentials, Mounts::Credentials{}) && rejects(request.credentials.groups[1], 0) &&
+        rejects(request.path, "/usr/libexec/datamigrator") && rejects(target.identity.cdHash, CdHash{}) &&
+        rejects(target.identity.identifier, "other") && rejects(target.identity.serviceProxy, true) &&
+        rejects(target.identity.derEntitlementsError, 1) && rejects(target.identity.flags, bootStatusValid) &&
+        rejects(target.member->constraintCategory, 4) && rejects(target.member->flags, 1) &&
+        rejects(target.member->hashType, 1) && rejects(target.embedded, EmbeddedLaunchPolicy::systemServiceFromInit);
 }
 
 static bool checkFixedProxyRoles() {
@@ -518,6 +1130,37 @@ static bool checkFixedProxyRoles() {
         target.identity.identifier = identifier;
         c = {id, id, 1, {id}};
     };
+    role(24, "/usr/libexec/symptomsd", "com.apple.symptomsd");
+    c = {24, 24, 3, {24, 250, 299}};
+    if (!ok()) return false;
+    c.groups[1] = 286;
+    if (ok()) return false;
+    c.groups[1] = 250;
+    request.path = "/usr/libexec/symptomsd-diag";
+    if (ok()) return false;
+    request.path = "/usr/libexec/symptomsd";
+    target.identity.identifier = "com.apple.other";
+    if (ok()) return false;
+    role(278, "/usr/libexec/uarpassetmanagerd", "com.apple.uarpassetmanagerd");
+    c = {278, 278, 3, {278, 286, 299}};
+    if (!ok()) return false;
+    request.path = "/usr/libexec/uarpd";
+    if (ok()) return false;
+    target.identity.identifier = "com.apple.uarpd";
+    if (!ok()) return false;
+    c.groups[1] = 250;
+    if (ok()) return false;
+    role(300, "/usr/libexec/aonsensed", "com.apple.aonsensed");
+    if (!ok()) return false;
+    role(65, "/usr/sbin/mDNSResponder", "com.apple.mDNSResponder");
+    if (!ok()) return false;
+    c = {65, 65, 2, {65, 299}};
+    if (ok()) return false;
+    role(25, "/System/Library/Frameworks/CoreTelephony.framework/Support/CommCenter",
+         "com.apple.coretelephony");
+    if (!ok()) return false;
+    target.identity.identifier = "com.apple.CommCenter";
+    if (ok()) return false;
     role(241, "/usr/sbin/distnoted", "com.apple.distnoted");
     if (!ok()) return false;
     c.gid = 501;
@@ -618,6 +1261,50 @@ static bool checkFixedProxyRoles() {
     source.systemParent = 1;
     source.signing.identifier = "org.example.proxy";
     return !ok();
+}
+
+static bool checkBootOwners() {
+    using namespace iuwp;
+    auto pool = std::make_unique<BootMemory>();
+    BootMemory::Lock lock(*pool);
+    if (!lock.owner) return false;
+    BootMemory::FileOwner key{};
+    for (uint32_t i = 0; i < BootMemory::ownerLimit; ++i) {
+        key.created = i;
+        key.uid = i + 100;
+        if (pool->findOwner(key) || !pool->insertOwner(key)) return false;
+    }
+    key.created = BootMemory::ownerLimit;
+    if (pool->insertOwner(key)) return false;
+    for (uint32_t i = 0; i < BootMemory::ownerLimit; ++i) {
+        key.created = i;
+        auto owner = pool->findOwner(key);
+        if (!owner || owner->uid != i + 100) return false;
+    }
+    auto& directory = pool->owners[0];
+    for (unsigned i = 0; i < BootMemory::identityKeys; ++i) {
+        auto entry = pool->identityFor(directory, i, true);
+        if (!entry || entry->present) return false;
+        entry->present = true;
+        entry->bytes[0] = uint8_t(i + 1);
+    }
+    for (unsigned i = 1; i < BootMemory::identityKeys; ++i) {
+        if (pool->identityFor(directory, i)->bytes[0] != i + 1) return false;
+        pool->removeIdentity(directory, i);
+        pool->removeIdentity(directory, i);
+        if (pool->identityFor(directory, i)) return false;
+    }
+    for (unsigned i = 1; i < BootMemory::identityLimit; ++i) {
+        auto entry = pool->identityFor(pool->owners[i], 0, true);
+        if (!entry || entry->present || entry->bytes[0]) return false;
+        entry->present = true;
+    }
+    if (pool->identityFor(directory, 1, true) || pool->identityFor(directory, 0)->bytes[0] != 1) return false;
+    key.id.VolumeSerialNumber = 1ull << 32;
+    if (pool->findOwner(key)) return false;
+    key.id.VolumeSerialNumber = 0;
+    key.id.FileId.Identifier[15] = 1;
+    return !pool->findOwner(key);
 }
 
 static bool checkBootSemaphores() {
@@ -726,6 +1413,11 @@ static bool checkPreferenceWrite() {
     info.uid = 0;
     if (!PreferenceWrite::readable(mobile, info)) return false;
     info.mode = 0040755;
+    if (PreferenceWrite::canCreate(mobile, info)) return false;
+    info.uid = mobile.uid;
+    if (!PreferenceWrite::canCreate(mobile, info)) return false;
+    info.mode = 0040600;
+    if (PreferenceWrite::canCreate(mobile, info)) return false;
     return !PreferenceWrite::writable(mobile, info) && !PreferenceWrite::readable(mobile, info);
 }
 
@@ -743,16 +1435,128 @@ static bool checkPeerImage() {
     image.serviceProxy = false;
     image.cdHash.front() = 0x41;
     image.cdHash.back() = 0x12;
-    auto bytes = PeerImage::encode(image, 2, 3, 200);
+    using namespace idroid::darwin;
+    auto absent = QueryIdentity::from(image, SigningQuery::teamId, 3);
+    if (absent.selectTeamId(7).value != ERANGE_ || absent.selectTeamId(8).value != ENOENT_) return false;
+    absent.teamId.fill('X');
+    if (absent.selectTeamId(128).value != ENOTSUP_) return false;
+    absent.flags &= ~codesign::bootStatusValid;
+    if (absent.selectTeamId(128).value != EINVAL_) return false;
+    std::memcpy(image.teamId.data(), "EXAMPLE123", 10);
+    constexpr std::string_view executable = "/usr/libexec/example";
+    auto bytes = PeerImage::encode(image, 2, 3, 200, executable);
+    {
+        ProcBsdInfo bsd{};
+        bsd.pid = 222;
+        bsd.parentPid = 1;
+        bsd.status = 2;
+        bsd.credentials = {501, 501, 501, 501, 501, 501};
+        bsd.startSeconds = 31337;
+        bsd.group = 222;
+        const BootAudit peer{222, 501, 501, 405};
+        auto published = PeerImage::encode(image, 222, 405, 200, executable, bsd);
+        const auto shortInfo = PeerImage::pidInfo(published, peer, 0, 0, 13, 64,
+            [&](const void* data, size_t length) {
+                auto& value = *static_cast<const ProcShortInfo*>(data);
+                return length == 64 && value.pid == peer.pid && value.group == bsd.group &&
+                    value.parentPid == 1 && value.status == 2 && value.credentials.uid == peer.uid &&
+                    value.credentials.gid == peer.gid && value.command == bsd.command && value.flags == bsd.flags;
+            });
+        if (shortInfo.error || shortInfo.value != 64 ||
+            PeerImage::pidInfo(published, peer, 0, 0, 13, 63,
+                [](const void*, size_t) { return false; }).value != ENOMEM_) return false;
+        unsigned writes = 0;
+        auto query = [&](BootAudit sender, uint32_t uid, uint32_t gid, uint32_t flavor, uint32_t size) {
+            return PeerImage::pidInfo(published, sender, uid, gid, flavor, size,
+                [&](const void* data, size_t length) {
+                    ++writes;
+                    if (flavor == 3) return length == sizeof bsd && !std::memcmp(data, &bsd, length);
+                    auto p = static_cast<const char*>(data);
+                    return length == 1024 && std::string_view(p, executable.size()) == executable &&
+                           std::all_of(p + executable.size(), p + length, [](char c) { return !c; });
+                });
+        };
+        auto info = query(peer, 501, 501, 3, 136);
+        if (info.error || info.value != 136 || query(peer, 501, 501, 11, 1024).error ||
+            query(peer, 501, 501, 3, 135).value != ENOMEM_ ||
+            query(peer, 501, 501, 11, 1023).value != ENOMEM_ ||
+            query(peer, 502, 501, 11, 1024).value != ESRCH_ ||
+            query(peer, 501, 502, 3, 136).value != ESRCH_ ||
+            query({222, 501, 501, 404}, 501, 501, 11, 1024).value != ESRCH_ ||
+            query({221, 501, 501, 405}, 501, 501, 3, 136).value != ESRCH_ ||
+            query({222, 502, 501, 405}, 0, 0, 3, 136).value != ESRCH_ ||
+            PeerImage::pidInfo(published, peer, 501, 501, 3, 136,
+                [](const void*, size_t) { return false; }).value != EFAULT_) return false;
+        published.clear();
+        if (query(peer, 501, 501, 3, 136).value != ESRCH_ || writes != 2) return false;
+    }
+    for (const auto& app : codesign::removableApplications) {
+        const auto installed = std::string(codesign::bundleRoot) + "AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE/" +
+                               std::string(app.executable);
+        auto mobileImage = image;
+        mobileImage.flags = codesign::bootStatusSigned | codesign::bootStatusValid | codesign::bootStatusPlatform;
+        mobileImage.identifier = app.identifier;
+        mobileImage.cdHash = app.hash;
+        auto published = PeerImage::encode(mobileImage, 8, 29, 200, installed);
+        if (!tccImagePath(installed, published, 8, 29) || tccImagePath(installed, published, 8, 30) ||
+            tccImagePath(installed, published, 7, 29) || tccImagePath(installed + "/..", published, 8, 29) ||
+            tccImagePath(installed, bytes, 2, 3)) return false;
+        mobileImage.cdHash[0] ^= 1;
+        if (tccImagePath(installed, PeerImage::encode(mobileImage, 8, 29, 200, installed), 8, 29)) return false;
+    }
     QueryIdentity result{};
+    std::string path;
+    auto large = image;
+    large.identifier.resize(PeerImage::maxIdentifier, 'a');
+    large.derEntitlements.resize(Mounts::Signing::maxDerEntitlements);
+    auto full = PeerImage::encode(large, 2, 3, 200, "/" + std::string(4094, 'b'));
+    if (full.size() > SessionIpc::maxPeerImage ||
+        !PeerImage::decode(full, 2, 3, SigningQuery::derEntitlements, result, &path) ||
+        !path.empty() || result.derEntitlements != large.derEntitlements) return false;
+    if (!PeerImage::decode(bytes, 2, 3, SigningQuery::status, result, &path) || path != executable ||
+        !PeerImage::encode(image, 2, 3, 200, "C:\\host").empty() ||
+        !PeerImage::encode(image, 2, 3, 200, std::string_view("/a\0b", 4)).empty()) return false;
+    unsigned copies = 0;
+    auto copy = [&](const char* data, size_t n) {
+        ++copies;
+        return n == 4096 && std::string_view(data, path.size()) == path &&
+               std::all_of(data + path.size(), data + n, [](char c) { return !c; });
+    };
+    if (PidPath::write(4096, 3, 3, path, copy).error ||
+        PidPath::write(4096, 0x100000003ull, 3, path, copy).value != ESRCH_ ||
+        PidPath::write(4096, 3, 4, path, copy).value != ESRCH_ ||
+        PidPath::write(1023, 3, 3, path, copy).value != ENOMEM_ ||
+        PidPath::write(4097, 3, 3, path, copy).value != EOVERFLOW_ ||
+        PidPath::write(4096, 0, 0, path, copy).value != ESRCH_ || copies != 1 ||
+        PidPath::write(1024, 3, 3, path, [](auto, auto) { return false; }).value != EFAULT_) return false;
     if (!PeerImage::decode(bytes, 2, 3, SigningQuery::cdHash, result) ||
         result.launchPersona != 200 || result.cdHash != image.cdHash) return false;
     auto updates = std::make_unique<IdentityUpdates>();
+    auto lastExec = [&] { return IdentityUpdates::load(updates->lastExecVersion); };
+    if (lastExec()) return false;
     updates->publish(image, 3, {});
+    ProcShortInfo proxy{};
+    proxy.credentials.gid = 501;
+    updates->publish(image, 3, proxy);
+    proxy.credentials.uid = 501;
+    updates->publish(image, 3, proxy);
+    if (lastExec()) return false;
+    if (!PeerImage::decode(bytes, 2, 3, SigningQuery::teamId, result) ||
+        result.selectTeamId(128).error || result.identifier != "EXAMPLE123" ||
+        result.identifierBytes != 10 || !result.derEntitlements.empty() ||
+        PeerImage::decode(bytes, 2, 4, SigningQuery::teamId, result)) return false;
+    if (updates->read(result, SigningQuery::teamId).value != 1 ||
+        result.selectTeamId(128).error || result.identifier != "EXAMPLE123") return false;
+    image.teamId.fill(0);
     image.cdHash.back() = 0x34;
     if (updates->read(result, SigningQuery::cdHash).value != 1 ||
         result.cdHash.back() != 0x12 || result.auditVersion != 3) return false;
-    updates->publish(image, 4, {});
+    updates->publishExec(image, 4, {});
+    if (lastExec() != 4) return false;
+    updates->publish(image, 4, proxy);
+    if (lastExec() != 4) return false;
+    if (updates->read(result, SigningQuery::teamId).value != 1 ||
+        result.auditVersion != 4 || result.selectTeamId(128).value != ENOENT_) return false;
     if (updates->read(result, SigningQuery::cdHash).value != 1 ||
         result.cdHash != image.cdHash || result.auditVersion != 4) return false;
     if (!PeerImage::decode(bytes, 2, 3, SigningQuery::derEntitlements, result) ||
@@ -766,9 +1570,46 @@ static bool checkPeerImage() {
     return !PeerImage::decode(bytes, 2, 3, SigningQuery::status, result);
 }
 
+static bool checkPersonaPublication() {
+    using namespace iuwp::persona;
+    Table table{};
+    std::atomic<bool> done{false};
+    bool inserted = true;
+    std::thread writer([&] {
+        for (uint32_t i = 1; i <= Table::capacity; ++i) {
+            Info info{};
+            info.version = 2;
+            info.id = i;
+            info.uid = 1000 + i;
+            info.type = 6;
+            info.name[0] = char(i);
+            if (table.insert(info)) { inserted = false; break; }
+            std::this_thread::yield();
+        }
+        done.store(true);
+    });
+    bool valid = true;
+    size_t seen = 0;
+    do {
+        auto snapshot = table.published();
+        if (snapshot.size() < seen) valid = false;
+        seen = snapshot.size();
+        for (size_t i = 0; i < seen; ++i) {
+            const auto& entry = snapshot[i];
+            if (entry.id != i + 1 || entry.uid != 1001 + i || entry.name[0] != char(i + 1) ||
+                table.find(entry.id) != &entry) valid = false;
+        }
+    } while (!done.load());
+    writer.join();
+    return inserted && valid && table.published().size() == Table::capacity;
+}
+
 static bool checkPersonas() {
     using namespace iuwp::persona;
     Table table{};
+    // An insertion in progress must be invisible to both read paths.
+    table.records[0].id = 123;
+    if (!table.published().empty() || table.find(123)) return false;
     Info first{};
     first.version = 2;
     first.type = 6;
@@ -777,6 +1618,7 @@ static bool checkPersonas() {
     first.name[0] = 'a';
     first.gid = 42;
     if (table.insert(first) || first.gid || !table.find(511) || table.find(511)->uid != 501) return false;
+    auto snapshot = table.published();
     auto second = first;
     second.id = UINT32_MAX;
     if (table.insert(second) != 17) return false;
@@ -793,7 +1635,11 @@ static bool checkPersonas() {
         second.id = 0;
         if (table.insert(second) || second.id != 501 + 10 * i) return false;
     }
-    return table.insert(second) == 28 && !table.find(1141);
+    if (table.insert(second) != 28 || table.find(1141) ||
+        table.published().size() != Table::capacity ||
+        snapshot.size() != 1 || snapshot.front().id != 511 || snapshot.front().uid != 501) return false;
+    table.count = Table::capacity + 1;
+    return table.published().empty() && !table.find(511);
 }
 
 static bool checkPeerRequirement() {
@@ -995,10 +1841,285 @@ static int verifyTrustCache(const std::filesystem::path& cachePath, const std::f
     return 0;
 }
 
+static bool checkServicePolicy() {
+    using iuwp::system_process::LaunchdActivations;
+    using iuwp::system_process::ServicePolicy;
+    std::istringstream input("iNT-iPhone-1\n"
+        "1\tcom.apple.disabled\t/usr/libexec/removed\n"
+        "14\tcom.apple.client\t/usr/libexec/shared\n"
+        "1\tcom.apple.disabled2\t/usr/libexec/shared\n"
+        "0\tcom.apple.lsd\t/usr/libexec/lsd\n"
+        "12\tcom.apple.mobiletimerd\t/usr/libexec/mobiletimerd\n");
+    // Synthetic 24C69 pending list at a slid guest address. Spawn can run
+    // on another dispatch queue long before launchd flushes its console.
+    constexpr std::array<uint8_t, 16> uuid{0xed, 0x03, 0xd2, 0x31, 0xc4, 0x7d, 0x3f, 0x71,
+                                            0xbe, 0xc8, 0xd9, 0xa7, 0xd8, 0xa6, 0xe2, 0xbc};
+    constexpr uint64_t base = 0x123450000, head = base + 0x86130;
+    constexpr uint64_t first = head + 0x100, second = head + 0x800;
+    std::array<uint8_t, 4096> data{};
+    auto put = [&](uint64_t address, auto value) {
+        std::memcpy(data.data() + (address - head), &value, sizeof value);
+    };
+    auto name = [&](uint64_t job, const char* label) {
+        std::memcpy(data.data() + (job - head) + 0x5a0, label, std::strlen(label) + 1);
+    };
+    unsigned reads = 0;
+    auto read = [&](uint64_t address, void* out, size_t n) {
+        ++reads;
+        if (address < head || n > data.size() || address - head > data.size() - n) return false;
+        std::memcpy(out, data.data() + (address - head), n);
+        return true;
+    };
+    put(head, first);
+    put(first + 0x18, second);
+    put(first + 0x20, head);
+    put(first + 0x4ac, 4u);
+    name(first, "com.apple.mobiletimerd");
+    put(second + 0x20, first + 0x18);
+    name(second, "com.apple.client");
+    LaunchdActivations source(uuid, base);
+    ServicePolicy policy(input, source);
+    using Args = std::vector<std::string>;
+    const auto proxy = "/usr/libexec/xpcproxy";
+    const Args a{proxy, "com.apple.client"};
+    unsigned polls = 0;
+    bool queued = true;
+    auto pending = [&] { ++polls; return queued; };
+    if (!policy.supportsActivations() ||
+        !policy.check(proxy, Args{proxy, "com.apple.disabled"}, {}, read, pending).removed ||
+        !policy.check("/usr/libexec/removed", {}, {}, read, pending).removed ||
+        !policy.check(proxy, {}, Args{"XPC_SERVICE_NAME=com.apple.disabled2"}, read, pending).removed ||
+        !policy.check("/usr/libexec/shared", {}, {}, read, pending).label.empty() ||
+        policy.check("/usr/libexec/lsd", {}, {}, read, pending).deferred || reads || polls) return false;
+    auto client = [&](unsigned flags, bool unresolved = false, bool demand = false) {
+        auto decision = policy.check(proxy, a, {}, read, pending);
+        return decision.label == a[1] && !decision.removed && decision.deferred == flags &&
+               decision.unresolved == unresolved && decision.demand == demand;
+    };
+    queued = false;
+    for (uint32_t reason = 0; reason <= 17; ++reason) {
+        put(second + 0x4ac, reason);
+        if (!client(reason == 4 ? 2 : reason == 6 ? 4 : reason == 8 ? 8 : 0,
+                    !reason || reason == 17)) return false;
+    }
+    if (polls != 3) return false;
+    // An event retry after a synchronous XPC request must let the service
+    // check in. No exception is cached for the next undemanded activation.
+    for (uint32_t reason : {4u, 6u, 8u}) {
+        put(second + 0x4ac, reason);
+        queued = true;
+        if (!client(0, false, true)) return false;
+        queued = false;
+    }
+    put(second + 0x4ac, 8u);
+    if (!client(8) || policy.check("/usr/libexec/mobiletimerd", {}, {}, read, pending).deferred) return false;
+    put(second + 0x4ac, 1u); // New Mach request for the same service.
+    if (!client(0)) return false;
+    name(first, "com.apple.client");
+    if (!client(0, true)) return false; // Ambiguous domain.
+    put(first + 0x4a8, 41u);
+    if (!client(0)) return false; // Completed dispatch awaiting removal.
+    name(second, "com.apple.client2");
+    put(second + 0x4ac, 8u);
+    if (!client(0, true)) return false;
+    name(second, "com.apple.client");
+    if (!client(8)) return false;
+    for (uint64_t next : std::array<uint64_t, 3>{first, head + data.size(), UINT64_MAX - 7}) {
+        put(second + 0x18, next);
+        if (!client(0, true)) return false;
+    }
+    put(second + 0x18, uint64_t(0));
+    put(second + 0x20, head);
+    if (!client(0, true)) return false;
+    reads = 0;
+    auto different = uuid;
+    different.back() ^= 1;
+    std::istringstream original(input.str());
+    ServicePolicy other(original, {different, base});
+    if (other.supportsActivations() || !other.check(proxy, a, {}, read, pending).unresolved ||
+        !other.check("/usr/libexec/removed", {}, {}, read, pending).removed || reads) return false;
+    // Once the dictionary has been projected, do not cancel a legitimate
+    // request on a stale activation reason. Disabled jobs remain guarded.
+    std::istringstream projected("iNT-iPhone-2\n8\tcom.apple.client\t\n1\tcom.apple.disabled\t\n"
+                                 "@registration\t1\n8\tcom.apple.client\t/System/Library/LaunchDaemons/client.plist\n");
+    ServicePolicy applied(projected, source);
+    if (applied.rules().size() != 1) return false;
+    applied.registrationComplete();
+    if (!applied.rules().empty() || applied.check(proxy, a, {}, read, pending).deferred ||
+        !applied.check(proxy, Args{proxy, "com.apple.disabled"}, {}, read, pending).removed || reads) return false;
+    for (auto bad : {"", "iNT-iPhone-1\n", "iNT-iPhone-1\n1\tfoo\t\n0\tfoo\t\n",
+                     "iNT-iPhone-1\n3\tbad\t\n", "iNT-iPhone-1\n0\tbad path\t\n"}) {
+        std::istringstream invalid(bad);
+        try { ServicePolicy unexpected(invalid, source); return false; }
+        catch (const std::runtime_error&) {}
+    }
+    return true;
+}
+
+static bool checkIdleExit() {
+    using namespace iuwp;
+    using namespace iuwp::system_process;
+    using namespace proc_dirty;
+    constexpr auto small = 13ull << 29, large = small + 1;
+    const auto normal = IdleExitPolicy::select(90000, 14999, 81, large);
+    const auto hidden = IdleExitPolicy::select(90000, 15000, 66, large);
+    const auto low = IdleExitPolicy::select(60000, 0, 61, small);
+    const auto lowHidden = IdleExitPolicy::select(60000, 15000, 51, small);
+    if (IdleExitPolicy::select(59999, 0, 170, large, 1, 60).budget ||
+        IdleExitPolicy::select(60000, 0, 170, large, 5).budget != 16 ||
+        IdleExitPolicy::select(60000, 0, 141, large, 27, 45).budget != 4 ||
+        IdleExitPolicy::select(60000, 0, 140, large, 27, 45).pressure ||
+        IdleExitPolicy::select(60000, 30000, 76, small, 34, 20).budget != 6 ||
+        IdleExitPolicy::select(60000, 29999, 76, small, 34, 20).pressure) return false;
+    if (normal.minimumMs != 120000 || normal.budget != 2 || hidden.minimumMs != 30000 ||
+        hidden.budget != 3 || low.minimumMs != 45000 || low.budget != 4 ||
+        lowHidden.minimumMs != 20000 || lowHidden.budget != 4 ||
+        IdleExitPolicy::select(89999, 15000, 200, large).budget ||
+        IdleExitPolicy::select(59999, 15000, 200, small).budget ||
+        IdleExitPolicy::select(90000, 0, 80, large).budget ||
+        IdleExitPolicy::select(90000, 15000, 65, large).budget ||
+        IdleExitPolicy::select(60000, 15000, 50, small).budget) return false;
+    constexpr auto path = "/usr/libexec/example";
+    if (!idleExitDaemon(path, 0) || !idleExitDaemon(path, 0x10) ||
+        idleExitDaemon(path, 0x20) || idleExitDaemon(path, 0x30)) return false;
+    for (auto core : {"/usr/libexec/lsd", "/usr/libexec/profiled", "/System/Library/Foo/budd",
+                      "/System/Library/Foo.app/Foo", "/System/Library/Foo.appex/Foo",
+                      "/Applications/Setup.app/Setup", "/usr/libexec/xpcproxy", "/tmp/example"})
+        if (idleExitDaemon(core, 0)) return false;
+    BootWorkers workers;
+    if (!workers.publish(8, GetCurrentProcessId())) return false;
+    auto* slot = workers.idleSlot(8);
+    if (!slot) return false;
+    constexpr uint32_t flags = tracked | allowsIdleExit;
+    slot->begin(path, 1000);
+    slot->restartGrace(8, 2000);
+    if (slot->candidate(300000, normal, flags)) return false;
+    slot->transition(flags, 10000);
+    if (slot->candidate(129999, normal, flags) || slot->candidate(130000, normal, flags) != 10000 ||
+        slot->candidate(130000, normal, tracked) || slot->candidate(130000, normal, flags | dirty))
+        return false;
+    for (auto policy : {defer, deferAlways}) {
+        auto deferred = flags | (policy << policyShift);
+        if (slot->candidate(249999, normal, deferred) ||
+            slot->candidate(250000, normal, deferred) != 10000) return false;
+    }
+    if (!slot->grant(10000, 130000)) return false;
+    slot->transition(flags | dirty, 130001);
+    if (slot->accept(130002, 8, flags, false) || slot->grant(10000, 130002)) return false;
+    slot->transition(flags, 130010);
+    if (!slot->grant(130010, 260000) || slot->accept(262000, 8, flags, false) ||
+        !slot->grant(130010, 270000) || slot->accept(270001, 8, flags, true)) return false;
+    if (slot->update(8, IdleExitSlot::assertion, 60, 275000) ||
+        !slot->update(8, IdleExitSlot::managed, IdleExitSlot::managed, 276000) ||
+        !slot->grant(130010, 280000) || !slot->update(8, IdleExitSlot::assertion, 60, 280001) ||
+        !slot->update(8, IdleExitSlot::assertion, 0, 280002) ||
+        slot->accept(280003, 8, flags, false) || slot->candidate(400001, normal, flags) ||
+        slot->candidate(400002, normal, flags) != 280002) return false;
+    if (!slot->update(8, IdleExitSlot::elevated, IdleExitSlot::elevated, 400003) ||
+        !workers.protectedRole(*slot, 8) || !slot->update(8, IdleExitSlot::elevated, 0, 400004) ||
+        slot->candidate(520003, normal, flags) || slot->candidate(520004, normal, flags) != 400004 ||
+        workers.role(8, 1).error || !workers.protectedRole(*slot, 8) || workers.role(8, 0).error ||
+        workers.protectedRole(*slot, 8)) return false;
+    slot->transition(flags, 130010);
+    if (!slot->grant(130010, 290000) || !slot->accept(290001, 8, flags, false) ||
+        slot->accept(290002, 8, flags, false) || slot->update(8, IdleExitSlot::assertion, 40, 290002)) return false;
+    IdleExitHistory history;
+    history.record(slot->image, slot->accepted);
+    if (!history.eligible(slot->image, 1000) || !history.eligible(slot->image, 590001) ||
+        history.eligible(slot->image, 590000) || history.eligible(slot->image, 900000)) return false;
+    workers.retire(8);
+    if (!workers.publish(9, GetCurrentProcessId()) || slot != workers.idleSlot(9) ||
+        slot->update(8, IdleExitSlot::managed, IdleExitSlot::managed, 300000) || slot->accepted || slot->clean ||
+        slot->image || slot->granted || slot->request || workers.protectedRole(*slot, 9)) return false;
+    return true;
+}
+
+static bool checkChildLookup() {
+    using namespace iuwp::system_process;
+    for (const auto& app : iuwp::codesign::removableApplications) {
+        QueryIdentity current{};
+        current.auditVersion = 343;
+        current.info.pid = 186;
+        current.info.parentPid = 1;
+        current.info.credentials.uid = current.info.credentials.gid = 501;
+        current.flags = iuwp::codesign::bootStatusSigned | iuwp::codesign::bootStatusPlatform |
+                        iuwp::codesign::bootStatusValid;
+        current.cdHash = app.hash;
+        current.image = ProcessImage::from({}, app.executable);
+        if (!foregroundReplacement(current, 186, 343) || foregroundReplacement(current, 186, 342) ||
+            foregroundReplacement(current, 187, 343)) return false;
+        current.cdHash[0] ^= 1;
+        if (foregroundReplacement(current, 186, 343)) return false;
+        current.cdHash = app.hash;
+        current.info.credentials.uid = 0;
+        if (foregroundReplacement(current, 186, 343)) return false;
+        current.info.credentials.uid = 501;
+        current.image.name[0] = 0;
+        if (foregroundReplacement(current, 186, 343)) return false;
+    }
+    std::vector<Child> records;
+    records.reserve(BootWorkers::capacity);
+    auto matches = [&](uint32_t pid) {
+        auto it = std::ranges::find(records, pid, &Child::pid);
+        auto* expected = it == records.end() ? nullptr : &*it;
+        const auto& view = records;
+        static_assert(std::is_same_v<decltype(childByPid(std::span(view), pid)), const Child*>);
+        static_assert(std::is_same_v<decltype(childByPid(std::span(records), pid)), Child*>);
+        return childByPid(std::span(records), pid) == expected && childByPid(std::span(view), pid) == expected;
+    };
+    auto check = [&] {
+        for (uint32_t pid = 0; pid <= 3u * BootWorkers::capacity; ++pid)
+            if (!matches(pid)) return false;
+        constexpr uint32_t last = INT32_MAX;
+        return matches(last - 2) && matches(last - 1) && matches(last) &&
+               matches(last + 1u) && matches(UINT32_MAX);
+    };
+    if (!check()) return false;
+    // Interleaved parents and failed creations leave holes in the sequence.
+    for (uint32_t i = 0; i < BootWorkers::capacity - 1; ++i)
+        records.emplace_back().pid = 2 + 3 * i;
+    if (!check()) return false;
+    records.erase(records.begin() + records.size() / 2);
+    if (!check()) return false;
+    records.erase(records.begin());
+    if (!check()) return false;
+    records.pop_back();
+    records.emplace_back().pid = INT32_MAX - 1;
+    records.emplace_back().pid = INT32_MAX;
+    // Exec updates the audit generation without changing the table key.
+    auto& edge = records.back();
+    edge.auditVersion = 7;
+    if (!check() || childByPid(std::span(records), edge.pid) != &edge || edge.auditVersion != 7) return false;
+    records.clear();
+    return check();
+}
+
 // Two lookups for one guest process must remain bound to the same
 // Windows process object even when launchd reaps and reuses the slot.
 static bool checkBootWorkers() {
+    if (!checkChildLookup()) return false;
     using namespace iuwp::system_process;
+    static_assert(BootWorkers::capacity > MAXIMUM_WAIT_OBJECTS);
+    BootWorkers full;
+    for (uint32_t i = 0; i < BootWorkers::capacity; ++i)
+        if (!full.publish(i + 2, GetCurrentProcessId())) return false;
+    if (full.publish(999, GetCurrentProcessId())) return false;
+    full.retire(BootWorkers::capacity + 1);
+    if (!full.publish(999, GetCurrentProcessId()) || !full.open(999)) return false;
+    // Reuse holes in publication order without disturbing adjacent workers
+    // or inheriting the previous occupant's suspension count or role.
+    for (uint32_t pid : {2u, 97u, 192u}) {
+        auto count = full.suspendCounter(pid);
+        if (!count || full.role(pid, iuwp::spawn_abi::uiFocal).error) return false;
+        std::atomic_ref(*count).store(3);
+        full.retire(pid);
+        if (!full.publish(pid + 1000, GetCurrentProcessId())) return false;
+        full.retire(pid);
+        auto role = full.role(pid + 1000);
+        if (full.suspendCounter(pid) || full.suspendCounter(pid + 1000) != count ||
+            std::atomic_ref(*count).load() || role.error || role.value ||
+            !full.open(pid + 1) || full.publish(2000, GetCurrentProcessId())) return false;
+    }
     BootWorkers workers;
     if (workers.open(1) || workers.open(16) || workers.publish(1, GetCurrentProcessId())) return false;
 
@@ -1013,17 +2134,44 @@ static bool checkBootWorkers() {
     if (!CreateProcessW(path.c_str(), command.data(), nullptr, nullptr, FALSE,
                         CREATE_NO_WINDOW | CREATE_SUSPENDED, nullptr, nullptr, &startup, &info))
         return false;
-    Handle child(info.hProcess), thread(info.hThread);
+    Child record{};
+    record.process.reset(info.hProcess);
+    auto& child = record.process;
+    Handle thread(info.hThread);
+    record.unique = {{1}, 123, 99, 4, 1, {}};
+    QueryIdentity identity{};
+    identity.auditVersion = 4;
+    identity.info = shortInfo(16, 1, 16, 16, "/usr/libexec/xpcproxy", {});
+    identity.image = ProcessImage::from({1}, "/usr/libexec/xpcproxy");
+    iuwp::ProcShortInfo brief{};
+    iuwp::ProcBsdWithUniqueInfo before{}, after{};
+    auto checkExec = [&] {
+        if (record.describe(identity, false, brief, &before).error ||
+            before.bsd.pid != 16 || before.bsd.parentPid != 1 || before.bsd.status != 2 ||
+            before.unique.version != 4 || before.unique.uuid[0] != 1 || !before.bsd.startSeconds) return false;
+        auto updates = std::make_unique<IdentityUpdates>();
+        updates->publishExec({}, 5, shortInfo(16, 1, 16, 16, "/bin/chronod", {501, 501}),
+                             ProcessImage::from({2}, "/bin/chronod"));
+        return updates->read(identity, SigningQuery::status).value == 1 &&
+               !record.describe(identity, true, brief, &after).error &&
+               after.bsd.credentials.uid == 501 && std::string_view(after.bsd.name.data()) == "chronod" &&
+               after.unique.version == 5 && after.unique.uuid[0] == 2 && after.unique.parent == 99 &&
+               after.unique.unique == before.unique.unique && after.bsd.startMicros == before.bsd.startMicros &&
+               after.bsd.startSeconds == before.bsd.startSeconds;
+    };
     const bool registered = workers.publish(16, info.dwProcessId);
     auto first = workers.open(16), second = workers.open(16);
     DWORD code = 0;
-    if (!registered || !first || !second || GetExitCodeProcess(first.get(), &code) ||
+    if (!checkExec() || !registered || !first || !second || GetExitCodeProcess(first.get(), &code) ||
         WaitForSingleObject(second.get(), 0) != WAIT_TIMEOUT || ResumeThread(thread.get()) == DWORD(-1)) {
         TerminateProcess(child.get(), 1);
         return false;
     }
     if (WaitForSingleObject(first.get(), 10000) != WAIT_OBJECT_0 || workers.open(16) ||
         !GetExitCodeProcess(child.get(), &code) || code != 41) return false;
+    if (record.describe(identity, false, brief, &after).value != idroid::darwin::ESRCH_ ||
+        record.describe(identity, true, brief, &after).error || after.bsd.status != 5 ||
+        after.unique.version != 5 || after.unique.unique != before.unique.unique) return false;
     workers.retire(16);
     child.reset();
     if (!workers.publish(17, GetCurrentProcessId()) || workers.open(16)) return false;
@@ -1032,17 +2180,329 @@ static bool checkBootWorkers() {
            WaitForSingleObject(second.get(), 0) == WAIT_OBJECT_0;
 }
 
+static bool checkFileSandboxEntitlements(const auto& makePair, const auto& makeBlob) {
+    using namespace iuwp::codesign;
+    constexpr std::string_view manager = "com.apple.private.security.container-manager";
+    constexpr std::string_view alternate = "com.apple.private.sandbox.container-manager";
+    constexpr std::string_view noSandbox = "com.apple.private.security.no-sandbox";
+    constexpr std::string_view appData = "com.apple.private.security.storage.AppDataContainers";
+    constexpr auto ro = "com.apple.security.temporary-exception.files.absolute-path.read-only";
+    constexpr auto rw = "com.apple.security.temporary-exception.files.absolute-path.read-write";
+    auto rejected = [](const auto& blob) {
+        auto grants = fileSandboxEntitlements(blob);
+        return !grants.manager && !grants.bypass && grants.read.empty() && grants.write.empty();
+    };
+    for (auto key : {manager, alternate, noSandbox, appData}) {
+        auto grants = fileSandboxEntitlements(makeDerBooleanBlob(key, true));
+        if (!grants.bypass || grants.manager != (key == manager || key == alternate) ||
+            !rejected(makeDerBooleanBlob(key, false))) return false;
+    }
+    auto read = makePair(ro, 0x30, {12, 1, '/', 12, 4, '/', 'v', 'a', 'r'});
+    auto write = makePair(rw, 0x30, {12, 3, '/', 0xc3, 0xa9});
+    auto yes = makePair(manager, 1, {0xff});
+    auto blob = makeBlob({read, write, makePair("other", 1, {0xff})});
+    auto grants = fileSandboxEntitlements(blob);
+    if (grants.manager || grants.bypass || grants.read != std::vector<std::string>{"/", "/var"} ||
+        grants.write != std::vector<std::string>{"/\xc3\xa9"}) return false;
+    for (size_t i = 0; i < blob.size(); ++i)
+        if (!rejected(iuwp::Bytes(blob).first(i))) return false;
+    blob[0] ^= 1;
+    if (!rejected(blob)) return false;
+    // An invalid second field must also discard an earlier privilege.
+    for (auto& bad : {yes, makePair(appData, 1, {1}), makePair(noSandbox, 2, {0xff}),
+                      makePair(ro, 0x0c, {'/'}), makePair(ro, 0x30, {2, 1, 1}),
+                      makePair(ro, 0x30, {12, 2, '/'}), makePair(rw, 0x30, {12, 1, 'x'}),
+                      makePair(rw, 0x30, {12, 2, '/', 0}), makePair(rw, 0x30, {12, 2, '/', 0xff})})
+        if (!rejected(makeBlob({yes, bad}))) return false;
+    return rejected(makeBlob({read, read}));
+}
+
+static bool checkBooleanEntitlementsSinglePass() {
+    using namespace iuwp::codesign;
+    auto pushDer = [](std::vector<uint8_t>& out, uint8_t tag, const std::vector<uint8_t>& payload) {
+        out.push_back(tag);
+        if (payload.size() < 128) {
+            out.push_back(uint8_t(payload.size()));
+        } else {
+            out.push_back(0x81);
+            out.push_back(uint8_t(payload.size()));
+        }
+        out.insert(out.end(), payload.begin(), payload.end());
+    };
+    auto makePair = [&](std::string_view key, uint8_t tag, std::initializer_list<uint8_t> val) {
+        std::vector<uint8_t> inner, pair;
+        pushDer(inner, 0x0c, std::vector<uint8_t>(key.begin(), key.end()));
+        pushDer(inner, tag, std::vector<uint8_t>(val));
+        pushDer(pair, 0x30, inner);
+        return pair;
+    };
+    auto makeBlob = [&](std::initializer_list<std::vector<uint8_t>> pairs) {
+        std::vector<uint8_t> dict, body, wrapped, blob{0xfa, 0xde, 0x71, 0x72, 0, 0, 0, 0};
+        for (const auto& p : pairs) dict.insert(dict.end(), p.begin(), p.end());
+        pushDer(body, 0x02, {1});
+        pushDer(body, 0xb0, dict);
+        pushDer(wrapped, 0x70, body);
+        blob.insert(blob.end(), wrapped.begin(), wrapped.end());
+        const uint32_t total = uint32_t(blob.size());
+        blob[4] = uint8_t(total >> 24);
+        blob[5] = uint8_t(total >> 16);
+        blob[6] = uint8_t(total >> 8);
+        blob[7] = uint8_t(total);
+        return blob;
+    };
+    constexpr std::array<std::string_view, 3> names{"a", "b", "c"};
+    auto good = makeBlob({makePair("a", 1, {0xff}), makePair("b", 1, {0x00}), makePair("x", 1, {0xff})});
+    auto r1 = booleanEntitlementsFromBlob(iuwp::Bytes(good), names);
+    if (!r1[0] || r1[1] || r1[2]) return false;
+    auto dup = makeBlob({makePair("a", 1, {0xff}), makePair("a", 1, {0xff}), makePair("c", 1, {0xff})});
+    auto r2 = booleanEntitlementsFromBlob(iuwp::Bytes(dup), names);
+    if (r2[0] || r2[1] || !r2[2]) return false;
+    auto nonCanon = makeBlob({makePair("a", 1, {0x01}), makePair("c", 1, {0xff})});
+    auto r3 = booleanEntitlementsFromBlob(iuwp::Bytes(nonCanon), names);
+    if (r3[0] || r3[1] || !r3[2]) return false;
+    auto trunc = good;
+    trunc.pop_back();
+    auto r4 = booleanEntitlementsFromBlob(iuwp::Bytes(trunc), names);
+    if (r4[0] || r4[1] || r4[2]) return false;
+    return checkFileSandboxEntitlements(makePair, makeBlob);
+}
+
+// Opt-in offline check of real, unmodified 24C69 app images on a prepared volume.
+static int verifyWidgetRenderers(std::filesystem::path root) {
+    using namespace iuwp;
+    root = std::filesystem::canonical(root);
+    auto cache = codesign::BootTrust::open(root);
+    if (!cache->matchesSystemLaunchProfile()) return 43;
+    unsigned verified = 0;
+    for (const auto& app : codesign::systemApplications) {
+        if (!app.widgetRenderer) continue;
+        auto bytes = readImage(root / app.executable.substr(1));
+        auto image = parse(bytes, LoadMode::dynamic);
+        auto checked = codesign::bootSigning(image, bytes, cache.get(), app.executable, root);
+        if (!checked.allowsSystemApplication(app.executable, 1, "", app.identifier) ||
+            checked.allowsSystemApplication(app.executable, 2) ||
+            checked.allowsSystemApplication(app.executable, 1, "", "com.apple.Preferences") ||
+            checked.allowsSystemApplication(std::string(app.executable) + ".old", 1) ||
+            checked.allowsSystemService(1)) return 57;
+        ++verified;
+    }
+    return verified == 2 ? 0 : 58;
+}
+
+static int verifySystemExtensions(std::filesystem::path root, std::filesystem::path data, bool postersOnly) {
+    using namespace iuwp;
+    root = std::filesystem::canonical(root);
+    data = std::filesystem::canonical(data);
+    auto cache = codesign::BootTrust::open(root);
+    if (!cache->matchesSystemLaunchProfile()) return 43;
+    for (const auto& provider : codesign::systemExtensions) {
+        if (postersOnly && (!provider.cryptexBundle.empty() || provider.nonUi)) continue;
+        std::string name(provider.executable);
+        std::string bundle = provider.cryptexBundle.empty() ? name : std::string(provider.cryptexBundle);
+        std::string guest = std::string(codesign::extensionRoot) + bundle + ".appex/" + name;
+        if (!codesign::extensionProfile(guest, provider.cryptexBundle.empty() ? "plugin" : provider.identifier) ||
+            codesign::extensionProfile(guest, "default") || codesign::extensionProfile(guest, "")) return 56;
+        auto bytes = readImage(root / guest.substr(1));
+        auto image = parse(bytes, LoadMode::dynamic);
+        auto checked = codesign::bootSigning(image, bytes, cache.get(), guest, root);
+        if (!provider.cryptexBundle.empty() &&
+            (codesign::bootSigning(image, bytes, cache.get()).member ||
+             codesign::bootSigning(image, bytes, cache.get(), guest).member ||
+             codesign::bootSigning(image, bytes, cache.get(), guest + ".old", root).member)) return 55;
+        if (!checked.allowsSystemExtension(guest, 1, provider.identifier) ||
+            checked.allowsSystemExtension(guest, 2, provider.identifier) ||
+            checked.allowsSystemExtension(guest, 1, "com.apple.Preferences") ||
+            checked.allowsSystemExtension(guest + ".old", 1, provider.identifier) ||
+            checked.allowsSystemApplication(guest, 1) || checked.allowsSystemService(1)) return 51;
+        checked.identity.cdHash[0] ^= 1;
+        if (checked.allowsSystemExtension(guest, 1, provider.identifier)) return 52;
+        unsigned found = 0;
+        for (const auto& entry : std::filesystem::directory_iterator(data / "mobile/Containers/Data/PluginKitPlugin")) {
+            if (!entry.is_directory()) continue;
+            auto path = std::string(mobile::pluginContainers) + entry.path().filename().string();
+            std::vector<std::string> env{"HOME=" + path.substr(8)};
+            if (system_process::verifyPluginContainer(data, path, provider.identifier, env).error) continue;
+            for (auto inherited : {std::vector<std::string>{}, std::vector<std::string>{"HOME=/var/mobile"},
+                                   std::vector<std::string>{"HOME=" + path.substr(8) + "/"}}) {
+                if (!system_process::preparePluginHome(inherited, path) ||
+                    !system_process::preparePluginHome(inherited, path) || inherited.size() != 1 ||
+                    system_process::verifyPluginContainer(data, path, provider.identifier, inherited).error) return 64;
+            }
+            auto duplicate = env;
+            duplicate.push_back("HOME=/private/var/mobile");
+            std::vector<std::string> wrong{"HOME=" + path + "/../other"};
+            if (system_process::preparePluginHome(duplicate, path) ||
+                system_process::preparePluginHome(wrong, path) ||
+                system_process::preparePluginHome(env, "/var/mobile")) return 65;
+            bool testedSafari = false, testedOther = false;
+            for (const auto& app : std::filesystem::directory_iterator(data / "mobile/Containers/Data/Application")) {
+                if (!app.is_directory()) continue;
+                auto source = std::string(mobile::mobileContainers) + app.path().filename().string();
+                if (!mobile::applicationContainer(source)) continue;
+                bool safari = !system_process::verifyApplicationContainerMetadata(data, source, "com.apple.mobilesafari").error;
+                if (safari ? testedSafari : testedOther) continue;
+                (safari ? testedSafari : testedOther) = true;
+                std::vector<std::string> inherited{"HOME=" + source.substr(8) + "/", "TMPDIR=" + source + "/tmp/",
+                                                   "CFFIXED_USER_HOME=" + source};
+                auto hostile = inherited;
+                hostile[1] = "TMPDIR=" + source + "/../tmp/";
+                if (system_process::preparePluginHome(hostile, path, false, guest, data)) return 66;
+                bool allow = safari && !provider.cryptexBundle.empty();
+                if (system_process::preparePluginHome(inherited, path, false, guest, data) != allow) return 67;
+                if (allow && (inherited != std::vector<std::string>{"HOME=" + path, "TMPDIR=" + path + "/tmp/",
+                                                                     "CFFIXED_USER_HOME=" + path} ||
+                    system_process::verifyPluginContainer(data, path, provider.identifier, inherited).error)) return 68;
+            }
+            if (!postersOnly && (!testedSafari || !testedOther)) return 69;
+            if (!system_process::verifyPluginContainer(data, path, "com.apple.Preferences", env).error ||
+                !system_process::verifyPluginContainer(data, path, provider.identifier, {"HOME=/var/mobile"}).error ||
+                !system_process::verifyApplicationContainerMetadata(data, path, provider.identifier).error ||
+                !system_process::verifyContainerMetadata(data, path, provider.identifier, {}).error) return 53;
+            ++found;
+        }
+        std::cerr << "Matched " << found << " data containers for " << name << '\n';
+        if (found != 1) return 54;
+    }
+    return 0;
+}
+
+static int verifyStagedApps(std::filesystem::path root, std::filesystem::path data, bool registered = false) {
+    using namespace iuwp;
+    root = std::filesystem::canonical(root);
+    data = std::filesystem::canonical(data);
+    auto cache = codesign::BootTrust::open(root);
+    if (!cache->matchesSystemLaunchProfile()) return 43;
+    for (const auto& app : codesign::removableApplications) {
+        unsigned found = 0;
+        for (const auto& dir : std::filesystem::directory_iterator(data / "containers/Bundle/Application")) {
+            if (!std::filesystem::exists(dir.path() / app.executable)) continue;
+            std::string guest = std::string(codesign::bundleRoot) + dir.path().filename().string() +
+                                "/" + std::string(app.executable);
+            std::filesystem::path target;
+            if (!system_process::systemExecutable(root, data, guest, false, target).error ||
+                system_process::systemExecutable(root, data, guest, true, target).error) return 44;
+            auto bytes = readImage(target);
+            auto image = parse(bytes, LoadMode::dynamic);
+            auto checked = codesign::bootSigning(image, bytes, cache.get());
+            constexpr std::string_view container =
+                "/private/var/mobile/Containers/Data/Application/A0123456-1234-ABCD-9876-123456789ABC";
+            std::string home(app.requiresContainer ? container : std::string_view{});
+            if (registered && app.requiresContainer) {
+                unsigned matches = 0;
+                for (auto& entry : std::filesystem::directory_iterator(data / "mobile/Containers/Data/Application")) {
+                    auto candidate = std::string(mobile::mobileContainers) + entry.path().filename().string();
+                    if (!mobile::applicationContainer(candidate) ||
+                        system_process::verifyApplicationContainerMetadata(data, candidate, app.identifier).error)
+                        continue;
+                    if (!system_process::verifyApplicationContainerMetadata(data, candidate, "other").error) return 52;
+                    home = candidate;
+                    ++matches;
+                }
+                if (matches != 1) {
+                    std::cerr << "Expected one MCM data container for " << app.identifier << ", got " << matches << '\n';
+                    return 53;
+                }
+            }
+            Mounts source{};
+            source.systemService = true;
+            source.systemParent = 1;
+            source.signing.serviceProxy = true;
+            source.signing.identifier = "com.apple.xpc.proxy";
+            source.executableName = "/usr/libexec/xpcproxy";
+            Mounts::Exec request{};
+            request.proxyApplication = true;
+            request.path = guest;
+            request.appContainer = home;
+            request.appSigningId = app.identifier;
+            request.credentials = {501, 501, 4, {501, 250, 286, 299}};
+            request.bootstrap = 1;
+            if (registered) {
+                for (const auto& widget : codesign::widgets) {
+                    if (app.identifier != widget.owner) continue;
+                    auto id = std::string(codesign::bundleRoot) + dir.path().filename().string() +
+                        "/" + std::string(widget.executable);
+                    if (!system_process::systemExecutable(root, data, id, false, target).error ||
+                        !system_process::systemExecutable(root, data, id, true, target).error ||
+                        !system_process::systemExecutable(root, data, id + ".copy", false, target, true).error ||
+                        system_process::systemExecutable(root, data, id, false, target, true).error) return 57;
+                    auto file = readImage(target);
+                    auto signedWidget = codesign::bootSigning(parse(file, LoadMode::dynamic), file, cache.get());
+                    auto plugin = request;
+                    plugin.proxyApplication = false;
+                    plugin.proxyWidget = true;
+                    plugin.path = id;
+                    plugin.appSigningId = widget.identifier;
+                    auto permit = [&] { return codesign::allowsProxyTarget(source, plugin, signedWidget); };
+                    if (permit() || !codesign::extensionProfile(id, "plugin") ||
+                        codesign::extensionProfile(id, "com.apple.WebKit.WebContent")) return 58;
+                    unsigned count = 0;
+                    for (const auto& entry : std::filesystem::directory_iterator(data / "mobile/Containers/Data/PluginKitPlugin")) {
+                        auto path = std::string(mobile::pluginContainers) + entry.path().filename().string();
+                        if (system_process::verifyPluginContainer(data, path, widget.identifier, {"HOME=" + path}).error)
+                            continue;
+                        plugin.appContainer = path;
+                        ++count;
+                    }
+                    if (count != 1 || !permit() || signedWidget.allowsSystemService(1) ||
+                        signedWidget.allowsWidget(id, 2, widget.identifier) ||
+                        signedWidget.allowsWidget(id, 1, app.identifier)) {
+                        std::cerr << "widget " << widget.identifier << " containers=" << count <<
+                            " embedded=" << unsigned(signedWidget.embedded) << " id=" << signedWidget.identity.identifier << '\n';
+                        return 59;
+                    }
+                    plugin.proxyApplication = true;
+                    if (permit()) return 60;
+                    plugin.proxyApplication = false;
+                    plugin.credentials.uid = 0;
+                    if (permit()) return 61;
+                    plugin.credentials.uid = 501;
+                    signedWidget.identity.cdHash[0] ^= 1;
+                    if (permit()) return 62;
+                    signedWidget.identity.cdHash[0] ^= 1;
+                    signedWidget.embedded = codesign::EmbeddedLaunchPolicy::unsupported;
+                    if (permit()) return 63;
+                    std::cout << "Verified installed widget " << widget.identifier << '\n';
+                }
+            }
+            auto allowed = [&] { return codesign::allowsProxyTarget(source, request, checked); };
+            if (!allowed()) return 48;
+            request.credentials.uid = 0;
+            if (allowed()) return 49;
+            request.credentials.uid = 501;
+            source.signing.serviceProxy = false;
+            if (allowed()) return 50;
+            source.signing.serviceProxy = true;
+            request.bootstrap = 0;
+            if (allowed()) return 51;
+            if (!checked.allowsSystemApplication(guest, 1, home, app.identifier) ||
+                checked.allowsSystemApplication(guest, 2, home, app.identifier) ||
+                checked.allowsSystemApplication(guest, 1, home, "other") ||
+                checked.allowsSystemApplication(guest, 1, home.empty() ? container : std::string_view{}, app.identifier))
+                return 45;
+            checked.member->constraintCategory = 14;
+            if (checked.allowsSystemApplication(guest, 1, home, app.identifier)) return 46;
+            std::cout << "Verified staged app " << app.identifier << '\n';
+            ++found;
+        }
+        if (found != 1) return 47;
+    }
+    return 0;
+}
+
 int wmain(int argc, wchar_t** argv) {
+    if (!checkSystemMetalCapabilities()) return 52;
     if (argc == 2 && std::wstring_view(argv[1]) == L"--exit-watch-worker") return 41;
+    if (!checkIdleExit()) return 69;
+    if (!checkServicePolicy()) return 70;
     if (!checkBootWorkers()) return 26;
     if (!checkSelfConstraint()) return 11;
     if (!checkPeerImage()) return 12;
     if (!checkPreferenceWrite()) return 40;
-    if (!checkBootSemaphores()) return 41;
-    if (!checkPersonas()) return 13;
+    if (!checkBootOwners() || !checkBootSemaphores()) return 41;
+    if (!checkPersonas() || !checkPersonaPublication()) return 13;
     if (!checkPeerRequirement()) return 14;
-    if (!checkFixedProxyRoles()) return 15;
-    if (!checkRestrictMarker()) return 16;
+    if (!checkFixedProxyRoles() || !checkDataMigratorProxy()) return 15;
+    if (!checkEmptyMarkers()) return 16;
     if (!checkBootPanel()) return 17;
     if (!checkPanelPointers()) return 18;
     if (!checkPanelTestInput()) return 27;
@@ -1051,14 +2511,37 @@ int wmain(int argc, wchar_t** argv) {
     if (!checkPanelButton()) return 21;
     if (!checkSpawnPolicyLayout()) return 22;
     if (!checkSystemApplications()) return 23;
+    if (!checkBackgroundLaunches()) return 71;
+    if (!checkTccSandbox()) return 42;
     if (!checkApplicationContainer()) return 24;
+    if (!checkApplicationContainerMetadataVerification()) return 28;
     if (!checkApplicationConstraint()) return 25;
+    if (!checkBooleanEntitlementsSinglePass()) return 29;
     if (iuwp::system_process::BootSession::create().uuid ==
         iuwp::system_process::BootSession::create().uuid) return 13;
     if (!checkPlaintextLibrary()) {
         std::cerr << "Plaintext framework signature checks failed\n";
         return 21;
     }
+    if (argc == 3 && std::wstring_view(argv[1]) == L"--widget-renderers")
+        return verifyWidgetRenderers(argv[2]);
+    if (argc == 3 && std::wstring_view(argv[1]) == L"--spotlight") {
+        using namespace iuwp;
+        auto root = std::filesystem::canonical(argv[2]);
+        auto cache = codesign::BootTrust::open(root);
+        auto path = codesign::spotlightPath;
+        auto bytes = readImage(root / path.substr(1));
+        auto checked = codesign::bootSigning(parse(bytes, LoadMode::dynamic), bytes, cache.get(), path, root);
+        return cache->matchesSystemLaunchProfile() && checked.allowsSystemApplication(path, 1, "", "") &&
+               !checked.allowsSystemService(1) ? 0 : 72;
+    }
+    if (argc == 4 && (std::wstring_view(argv[1]) == L"--poster-providers" ||
+                      std::wstring_view(argv[1]) == L"--system-extensions"))
+        return verifySystemExtensions(argv[2], argv[3], std::wstring_view(argv[1]) == L"--poster-providers");
+    if (argc == 4 && std::wstring_view(argv[1]) == L"--staged-apps")
+        return verifyStagedApps(argv[2], argv[3]);
+    if (argc == 4 && std::wstring_view(argv[1]) == L"--registered-apps")
+        return verifyStagedApps(argv[2], argv[3], true);
     if (argc == 4 && std::wstring_view(argv[1]) == L"--static-trust") {
         try { return verifyTrustCache(argv[2], argv[3]); }
         catch (const std::exception& error) {

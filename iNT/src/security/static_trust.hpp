@@ -57,10 +57,11 @@ class StaticTrustIndex {
     }
 
 public:
-    static std::optional<StaticTrustIndex> parse(Bytes input) {
+    enum class Volume { system, systemCryptex };
+    static std::optional<StaticTrustIndex> parse(Bytes input, Volume volume = Volume::system) {
         auto sequence = derField(input, 0x30);
         if (!sequence || !input.empty() || !identifier(*sequence, "IM4P") ||
-            !identifier(*sequence, "trst") || !derField(*sequence, 0x16)) return {};
+            !identifier(*sequence, volume == Volume::system ? "trst" : "trcs") || !derField(*sequence, 0x16)) return {};
         auto payload = derField(*sequence, 0x04);
         if (!payload || !sequence->empty() || payload->size() < headerBytes ||
             little32(payload->data()) != 2) return {};
@@ -103,10 +104,10 @@ struct VerifiedCodeDirectory {
 inline std::optional<VerifiedCodeDirectory> verifiedCodeDirectory(Bytes image) {
     auto sig = signature(image);
     if (!sig) return {};
-    auto verified = signedRange(image, sig->dataoff, sig->datasize);
-    if (!verified) return {};
     auto superblob = image.subspan(sig->dataoff, sig->datasize);
     auto cd = directory(superblob);
+    auto verified = verifiedPages(image.first(sig->dataoff), cd, false);
+    if (!verified) return {};
     std::array<uint8_t, 32> digest{};
     if (BCryptHash(BCRYPT_SHA256_ALG_HANDLE, nullptr, 0, const_cast<PUCHAR>(cd.data()),
                    ULONG(cd.size()), digest.data(), ULONG(digest.size())) < 0) return {};

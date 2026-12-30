@@ -12,22 +12,28 @@ const BUF: u64 = 0x2_0010_0000;
 const STAGING: u64 = 5 * GUEST_PAGE_SIZE;
 const INVALID: u32 = 4;
 // ports_session.inc clears this byte on ordinary guest OOL descriptors.
-// Only the host's live memory entries and IOSurfaces can preserve a mapping.
+// Only host-tagged live objects can preserve a mapping.
 const ENTRY_READER: u8 = 0x41;
 const ENTRY_NAMED: u8 = 0x43;
 const ENTRY_SURFACE: u8 = 0x45;
 const ENTRY_DISPLACED_READER: u8 = 0x49;
 const ENTRY_READ_WRITE: u8 = 0x4b;
+const ENTRY_NECP_POLICY: u8 = 0x53;
 // File readers use the separate read-only lease path in wsapple_ipc.
 const LIVE_ENTRIES: &[u8] = &[
-    ENTRY_READER, ENTRY_NAMED, ENTRY_SURFACE, ENTRY_DISPLACED_READER, ENTRY_READ_WRITE,
+    ENTRY_READER, ENTRY_NAMED, ENTRY_SURFACE, ENTRY_DISPLACED_READER, ENTRY_READ_WRITE, ENTRY_NECP_POLICY,
 ];
+// Older bridges would snapshot a policy, breaking its process lock.
+#[unsafe(no_mangle)]
+pub extern "C" fn phase3_boot_necp_policy_v1() -> u32 {
+    ENTRY_NECP_POLICY.into()
+}
 const RW: u32 = PROT_READ | PROT_WRITE;
 
-pub struct Task(Client, VmSpace);
+pub struct Task(Client, VmSpace, Option<boot::ServerReserve>);
 
 fn staging() -> Result<VmSpace, String> {
-    let mut vm = VmSpace::new();
+    let mut vm = VmSpace::new_staging();
     vm.map_anon_fixed(BUF, STAGING, PROT_READ, RW)?;
     vm.protect(BUF, STAGING, RW)?;
     Ok(vm)
@@ -41,7 +47,7 @@ pub extern "C" fn phase3_open() -> *mut Task {
     let (Ok(client), Ok(vm)) = (Client::connect(conn), staging()) else {
         return std::ptr::null_mut();
     };
-    Box::into_raw(Box::new(Task(client, vm)))
+    Box::into_raw(Box::new(Task(client, vm, None)))
 }
 
 /// # Safety
@@ -95,7 +101,16 @@ pub unsafe extern "C" fn phase3_v2_control(task: &mut Task, op: u32, port: u32, 
         13 => u32::from(client.disconnected()),
         14 => client.service_generation(arg != 0),
         15 => client.status(port).map(|s| s[4]).unwrap_or(0),
-        16 => u32::from(client.process_alive(port)),
+        // Materialize a local send-once name while this task still owns
+        // the receiver. The IPC kernel checks the receive right.
+        16 => match client.extract(port, 21) {
+            Ok((name, 18)) => name,
+            _ => 0,
+        },
+        17 => client.boot_cancel_extract_once(port, arg),
+        // Older controls return INVALID on unknown opcodes, not a port.
+        18 => 1,
+        19 => u32::from(client.process_alive(port)),
         12 => std::env::var("IUWP_IPC_SERVICE")
             .ok()
             .and_then(|key| client.check_in(&key).ok())
@@ -137,7 +152,7 @@ pub unsafe extern "C" fn phase3_v3_message(
     let mut aux = Vec::new();
     if !(24..=65536).contains(&len) || ptr.is_null() { return INVALID; }
     let data = unsafe { std::slice::from_raw_parts_mut(ptr, len as usize) };
-    let Task(client, vm) = task;
+    let Task(client, vm, _) = task;
     if port == 0 {
         if !vm.guest_write_bytes(BUF, data) { return INVALID; }
         if *aux_len != 0 {
@@ -208,6 +223,19 @@ pub unsafe extern "C" fn phase3_section(
     view
 }
 
+/// Duplicate a complete outgoing live section for a registered spawn port.
+/// The host owns the returned handle. The transport VM retains its mapping.
+#[unsafe(no_mangle)]
+pub extern "C" fn phase3_clone_section(
+    task: &Task, addr: u64, len: u32,
+) -> std::os::windows::io::RawHandle {
+    use std::os::windows::io::IntoRawHandle;
+    if len == 0 || len > 16 << 20 { return std::ptr::null_mut(); }
+    task.1.shared_mapping(addr, len as usize)
+        .and_then(|m| m.clone_page_section())
+        .map_or(std::ptr::null_mut(), IntoRawHandle::into_raw_handle)
+}
+
 /// Export only an existing readable system-data file view. The receiver
 /// adopts the same read-only mapping and never falls back to a copy.
 ///
@@ -261,6 +289,16 @@ pub unsafe extern "C" fn phase3_release_section(
 }
 
 #[test]
+fn only_cpu_spaces_commit_a_direct_page_table() {
+    let mut vm = staging().unwrap();
+    assert!(vm.page_table_ptr().is_null());
+    assert!(vm.guest_write_bytes(BUF, &[1, 2, 3, 4]));
+    assert_eq!(vm.read_u32(BUF), Some(0x04030201));
+    #[cfg(windows)]
+    assert!(!VmSpace::new().page_table_ptr().is_null());
+}
+
+#[test]
 fn maximum_protection() {
     let mut vm = staging().unwrap();
     assert!(vm.protect(BUF, GUEST_PAGE_SIZE, vm::PROT_EXEC).is_err());
@@ -276,8 +314,24 @@ fn maximum_protection() {
 }
 
 #[test]
+fn spawn_clones_only_complete_live_sections() {
+    use std::os::windows::io::{FromRawHandle, OwnedHandle};
+    let mut task = Task(Client::default(), staging().unwrap(), None);
+    let page = GUEST_PAGE_SIZE as u32;
+    let section = Arc::new(SharedMapping::create(2 * page as usize).unwrap());
+    let base = task.1.import_shared(section).unwrap();
+    assert!(phase3_clone_section(&task, BUF, page).is_null());
+    assert!(phase3_clone_section(&task, base, page).is_null());
+    assert!(phase3_clone_section(&task, base + GUEST_PAGE_SIZE, page).is_null());
+    let handle = phase3_clone_section(&task, base, 2 * page);
+    assert!(!handle.is_null());
+    drop(unsafe { OwnedHandle::from_raw_handle(handle) });
+    assert!(task.1.guest_write_bytes(base, &[42]));
+}
+
+#[test]
 fn only_staged_live_entries_follow_writes_after_send() {
-    let mut task = Task(Client::default(), staging().unwrap());
+    let mut task = Task(Client::default(), staging().unwrap(), None);
     let port = task.0.allocate(1).unwrap();
     assert_eq!(task.0.insert(port, port, 20), 0);
     let section = Arc::new(SharedMapping::create(GUEST_PAGE_SIZE as usize).unwrap());
@@ -290,11 +344,13 @@ fn only_staged_live_entries_follow_writes_after_send() {
         (ENTRY_SURFACE, false, 17),
         (ENTRY_DISPLACED_READER, false, 17),
         (ENTRY_READ_WRITE, false, 17),
+        (ENTRY_NECP_POLICY, false, 17),
         (ENTRY_READER, true, 42),
         (ENTRY_NAMED, true, 42),
         (ENTRY_SURFACE, true, 42),
         (ENTRY_DISPLACED_READER, true, 42),
         (ENTRY_READ_WRITE, true, 42),
+        (ENTRY_NECP_POLICY, true, 42),
     ] {
         let mut bytes = [0u8; 128];
         let words = [0x80000013, 44, port, 0, 0, 1, 1, base as u32, (base >> 32) as u32,
@@ -316,7 +372,7 @@ fn only_staged_live_entries_follow_writes_after_send() {
         let alias = task.1.read_u64(BUF + 28).unwrap();
         assert!(task.1.guest_write_bytes(base, &[42]));
         assert_eq!(task.1.read_u32(alias), Some(expected));
-        if tag == ENTRY_READ_WRITE {
+        if tag == ENTRY_READ_WRITE || tag == ENTRY_NECP_POLICY {
             assert!(task.1.guest_write_bytes(alias, &[73]));
             assert_eq!(task.1.read_u32(base), Some(if staged { 73 } else { 42 }));
         }

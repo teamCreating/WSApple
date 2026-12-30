@@ -183,6 +183,7 @@ func extractDirectory(r volumeReader, id uint64, dir, dest string, files bool) e
 	valid := regexp.MustCompile(`^dyld_shared_cache_arm64e?(\.[0-9]+(\.dyld[a-z]+)?)?$`)
 	selected := make([]apfs.Entry, 0, len(entries))
 	names := make(map[string]bool)
+	hasTables := false
 	for _, item := range entries {
 		if files && item.Type != uint16(types.DT_REG) || !files && !valid.MatchString(item.Name) {
 			continue
@@ -193,6 +194,7 @@ func extractDirectory(r volumeReader, id uint64, dir, dest string, files bool) e
 		}
 		names[key] = true
 		selected = append(selected, item)
+		hasTables = hasTables || strings.HasSuffix(item.Name, ".loctable")
 	}
 	if !files && len(selected) == 0 {
 		return fmt.Errorf("no ARM64 shared cache in %s", dir)
@@ -202,6 +204,11 @@ func extractDirectory(r volumeReader, id uint64, dir, dest string, files bool) e
 		return err
 	}
 	defer out.Close()
+	if hasTables {
+		if err := preserveLocalizations(entries, out, names); err != nil {
+			return err
+		}
+	}
 	var group errgroup.Group
 	group.SetLimit(6)
 	for _, item := range selected {
@@ -215,9 +222,66 @@ func extractDirectory(r volumeReader, id uint64, dir, dest string, files bool) e
 	return group.Wait()
 }
 
+// CFBundle discovers supported languages from the immediate .lproj
+// directories, even when all translations live in sibling .loctables.
+// Preserve their names only. Nested files still require explicit paths.
+func preserveLocalizations(entries []apfs.Entry, out *outputDir, names map[string]bool) error {
+	var locales []string
+	for _, item := range entries {
+		if item.Type != uint16(types.DT_DIR) || !strings.HasSuffix(item.Name, ".lproj") {
+			continue
+		}
+		key := strings.ToUpper(item.Name)
+		if !validFilename(item.Name) || names[key] {
+			return fmt.Errorf("unsafe or duplicate localization directory %q", item.Name)
+		}
+		names[key] = true
+		locales = append(locales, item.Name)
+	}
+	for _, name := range locales {
+		if !out.existing[name] {
+			if err := out.Mkdir(name, 0700); err != nil {
+				return err
+			}
+			continue
+		}
+		info, err := out.Lstat(name)
+		if err != nil || !info.IsDir() || isReparse(info) {
+			return fmt.Errorf("expected a plain localization directory %q", name)
+		}
+	}
+	return nil
+}
+
+// Service trees also arrive as explicit file lists. Only read the parent
+// listing for a table that was actually found in this volume.
+func tableLocalizations(r volumeReader, parent, dest string) error {
+	entry, err := r.Lookup(parent)
+	if err != nil {
+		return err
+	}
+	if entry.Type != uint16(types.DT_DIR) {
+		return fmt.Errorf("expected an APFS directory: %s", parent)
+	}
+	entries, err := r.ReadDirID(entry.ID)
+	if err != nil {
+		return err
+	}
+	out, err := openOutput(dest)
+	if err != nil {
+		return err
+	}
+	defer out.Close()
+	return preserveLocalizations(entries, out, make(map[string]bool))
+}
+
 // Resolve the complete list before writing any files. Each path is also used
 // as a Windows destination under dest, so validate it before filepath.Join.
 func extractPaths(r volumeReader, paths []string, dest string) error {
+	return extractAvailable(r, paths, dest, nil)
+}
+
+func extractAvailable(r volumeReader, paths []string, dest string, absent io.Writer) error {
 	if dest == "" || len(paths) == 0 {
 		return fmt.Errorf("expected an output directory and at least one relative path")
 	}
@@ -238,6 +302,12 @@ func extractPaths(r volumeReader, paths []string, dest string) error {
 	for i, path := range paths {
 		entry, err := r.Lookup(path)
 		if err != nil {
+			if absent != nil && strings.HasPrefix(err.Error(), "APFS path component missing: ") {
+				if _, err := fmt.Fprintln(absent, path); err != nil {
+					return err
+				}
+				continue
+			}
 			return fmt.Errorf("%s: %w", path, err)
 		}
 		if entry.Type != uint16(types.DT_DIR) && entry.Type != uint16(types.DT_REG) {
@@ -245,7 +315,11 @@ func extractPaths(r volumeReader, paths []string, dest string) error {
 		}
 		entries[i] = entry
 	}
+	localized := make(map[string]bool)
 	for i, entry := range entries {
+		if entry.Type == 0 {
+			continue
+		}
 		path := paths[i]
 		target := filepath.Join(dest, filepath.FromSlash(path))
 		var err error
@@ -253,6 +327,13 @@ func extractPaths(r volumeReader, paths []string, dest string) error {
 			err = extractDirectory(r, entry.ID, path, target, true)
 		} else {
 			err = extractFile(r, entry.ID, path, target)
+			if slash := strings.LastIndexByte(path, '/'); err == nil && slash > 0 && strings.HasSuffix(path, ".loctable") {
+				parent := path[:slash]
+				if !localized[parent] && !seen[strings.ToUpper(parent)] {
+					err = tableLocalizations(r, parent, filepath.Dir(target))
+					localized[parent] = true
+				}
+			}
 		}
 		if err != nil {
 			return fmt.Errorf("%s: %w", path, err)
@@ -262,20 +343,33 @@ func extractPaths(r volumeReader, paths []string, dest string) error {
 }
 
 func run() error {
-	trust := flag.Bool("static-trust-cache", false, "copy the manifest-verified StaticTrustCache IM4P to -out")
+	models := flag.Bool("framework-models", false, "list Core Data resources and Trial defaults relative to a framework collection")
+	listFiles := flag.Bool("list-files", false, "list regular files below the requested APFS directories")
+	trust := flag.Bool("static-trust-cache", false, "copy the manifest-verified OS or Cryptex1,SystemOS trust cache to -out")
 	caches := flag.Bool("cache-set", false, "copy the original ARM64 dyld cache and subcaches to -out")
 	files := flag.Bool("files", false, "copy regular files directly in the specified directory to -out")
 	paths := flag.Bool("paths", false, "copy files or directory contents under -out, preserving relative paths")
+	available := flag.Bool("available-paths", false, "with -paths, report absent paths on stdout and copy the rest")
 	cache := flag.String("cache", ".cache/ipsw", "directory for HTTP range cache")
 	device := flag.String("device", "", "BuildManifest DeviceClass")
 	component := flag.String("volume", "OS", "BuildManifest component, e.g. Cryptex1,SystemOS")
 	output := flag.String("out", "", "output file, or directory with -files, -paths or -cache-set")
 	flag.Parse()
+	if *listFiles && (*models || *trust || *files || *caches || *paths || *output != "") {
+		return fmt.Errorf("-list-files only lists paths")
+	}
+	if *models && (*trust || *files || *caches || *paths || *output != "") {
+		return fmt.Errorf("-framework-models only lists paths")
+	}
+	if *available && !*paths {
+		return fmt.Errorf("-available-paths requires -paths")
+	}
 	if *trust {
-		if flag.NArg() != 1 || *output == "" || *files || *caches || *paths || *component != "OS" {
-			return fmt.Errorf("usage: iuwp-firmware -static-trust-cache [-device class] -out file <local IPSW or Apple URL>")
+		if flag.NArg() != 1 || *output == "" || *files || *caches || *paths ||
+			(*component != "OS" && *component != "Cryptex1,SystemOS") {
+			return fmt.Errorf("usage: iuwp-firmware -static-trust-cache [-volume OS|Cryptex1,SystemOS] [-device class] -out file <local IPSW or Apple URL>")
 		}
-	} else if flag.NArg() < 2 || (!*paths && flag.NArg() != 2) {
+	} else if flag.NArg() < 2 || (!*paths && !*listFiles && flag.NArg() != 2) {
 		return fmt.Errorf("usage: iuwp-firmware [options] <local IPSW or Apple URL> <path in volume> [more paths with -paths]")
 	}
 	if (*files && *caches) || (*paths && (*caches || *files)) {
@@ -290,7 +384,11 @@ func run() error {
 	}
 	defer a.close()
 	if *trust {
-		data, err := a.staticTrustCache(*device)
+		name := "StaticTrustCache"
+		if *component == "Cryptex1,SystemOS" {
+			name = "Cryptex1,SystemTrustCache"
+		}
+		data, err := a.trustCache(name, *device)
 		if err != nil {
 			return err
 		}
@@ -299,7 +397,7 @@ func run() error {
 			return err
 		}
 		defer out.Close()
-		return writeOutput(bytes.NewReader(data), int64(len(data)), "StaticTrustCache", out, filepath.Base(*output))
+		return writeOutput(bytes.NewReader(data), int64(len(data)), name, out, filepath.Base(*output))
 	}
 	volume, err := a.volume(*component, *device)
 	if err != nil {
@@ -309,7 +407,21 @@ func run() error {
 	if err != nil {
 		return err
 	}
+	if *listFiles {
+		for _, dir := range flag.Args()[1:] {
+			if err := listFilesBelow(reader, dir, os.Stdout); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	if *models {
+		return listModels(reader, flag.Arg(1), os.Stdout)
+	}
 	if *paths {
+		if *available {
+			return extractAvailable(reader, flag.Args()[1:], *output, os.Stdout)
+		}
 		return extractPaths(reader, flag.Args()[1:], *output)
 	}
 	if *caches || *files {

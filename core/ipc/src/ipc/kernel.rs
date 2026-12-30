@@ -27,6 +27,8 @@ pub struct Kernel {
 }
 #[derive(Default)]
 struct State {
+    // One-shot hints, keyed by port object then task. Never pin either endpoint.
+    send_watches: BTreeMap<Id, BTreeMap<Id, u32>>,
     next_asid: u32,
     // A typed session port pins metadata and the first exporter's audit
     // mask while any task, queued message or staged spawn holds a send.
@@ -48,6 +50,9 @@ struct State {
     next_id: Id,
     tasks: BTreeMap<Id, Task>,
     ports: BTreeMap<Id, Port>,
+    // Source object -> (notification target, make-send threshold). Key by
+    // object so the request follows its receive right across task transfers.
+    no_senders: BTreeMap<Id, (Id, u32)>,
     services: BTreeMap<String, Id>,
     // A parked service still owns its receive right and in-flight queue.
     parked: BTreeSet<Id>,
@@ -72,6 +77,7 @@ struct Task {
     image: Option<(String, u32, u32)>,
     exec_generation: u32,
     worker: Option<std::os::windows::io::OwnedHandle>,
+    boot_file_worker: Option<std::os::windows::io::OwnedHandle>,
     ports: TaskPorts,
     staged: Option<(SpawnTicket, TaskPorts, Option<Id>)>,
     space: Space,
@@ -137,7 +143,8 @@ enum Right {
         sends: u16,
         sets: BTreeSet<u32>,
     },
-    Once(Id),
+    // The second word is a host-only request serial, zero for untraced rights.
+    Once(Id, Id),
     Set,
     Dead(u16),
 }
@@ -157,6 +164,9 @@ enum NotificationKind {
 
 #[derive(Default)]
 struct Port {
+    // A hint only. None for the name means a stashed right. Neither ID
+    // keeps an object alive, and every hit is checked under the state lock.
+    sender_hint: Option<(Id, Option<u32>)>,
     boot: BootPort,
     // A port-destroyed notification restores the service manager's strict
     // guard. The running service installs its own context in the meantime.
@@ -169,7 +179,6 @@ struct Port {
     // originating service object across task-local port name translations.
     service: Option<Id>,
     make_send_count: u32,
-    no_senders: Option<(Id, u32)>,
     limit: Option<u32>,
     importance_donation: bool,
     kernel_owner: Option<Id>,
@@ -178,16 +187,29 @@ struct Port {
     // A receive right in transit is owned by its destination queue.
     transit: Option<Id>,
     wake: std::sync::Weak<std::os::windows::io::OwnedHandle>,
+    watch_depth: bool,
 }
 impl Port {
+    fn set_wake(&mut self, wake: std::sync::Weak<std::os::windows::io::OwnedHandle>) {
+        self.watch_depth = false;
+        self.wake = wake;
+    }
     fn enqueue(&mut self, message: Message) {
-        use std::os::windows::io::AsRawHandle;
         self.queue.push_back(message);
-        // Events are hints, never substitutes for queue or rights checks.
-        if self.queue.len() == 1 && let Some(event) = self.wake.upgrade() {
-            unsafe { windows_sys::Win32::System::Threading::SetEvent(event.as_raw_handle()); }
+        if std::mem::take(&mut self.watch_depth) || self.queue.len() == 1 {
+            self.signal_receiver();
         }
     }
+    fn signal_receiver(&self) {
+        if let Some(event) = self.wake.upgrade() {
+            signal_boot_event(&event);
+        }
+    }
+}
+// Events are hints, never substitutes for queue or rights checks.
+fn signal_boot_event(event: &std::os::windows::io::OwnedHandle) {
+    use std::os::windows::io::AsRawHandle;
+    unsafe { windows_sys::Win32::System::Threading::SetEvent(event.as_raw_handle()); }
 }
 struct Semaphore {
     count: u32,
@@ -204,6 +226,7 @@ enum TransferSlot {
 #[derive(Default)]
 struct Sender {
     task: Id,
+    reply_to: Id,
     pid: u32,
     credentials: Credentials,
     boot_audit: Option<BootAudit>,
@@ -229,14 +252,14 @@ impl Right {
     fn counts(&self) -> [u32; 5] {
         match self {
             Self::Port { sends, receive, .. } => [(*sends).into(), (*receive).into(), 0, 0, 0],
-            Self::Once(_) => [0, 0, 1, 0, 0],
+            Self::Once(..) => [0, 0, 1, 0, 0],
             Self::Set => [0, 0, 0, 1, 0],
             Self::Dead(n) => [0, 0, 0, 0, (*n).into()],
         }
     }
     fn object(&self) -> Option<Id> {
         match self {
-            Self::Port { object, .. } | Self::Once(object) => Some(*object),
+            Self::Port { object, .. } | Self::Once(object, _) => Some(*object),
             _ => None,
         }
     }
@@ -296,8 +319,11 @@ impl Space {
         }
     }
     fn grant(&mut self, t: Transfer) -> u32 {
+        self.grant_with_serial(t, 0)
+    }
+    fn grant_with_serial(&mut self, t: Transfer, serial: Id) -> u32 {
         if t.kind == 18 {
-            return self.add(Right::Once(t.id));
+            return self.add(Right::Once(t.id, serial));
         }
         for (&n, r) in &mut self.names {
             if let Right::Port {
@@ -344,7 +370,7 @@ impl Space {
                 }
                 17
             }
-            (18, Right::Once(_)) => {
+            (18, Right::Once(..)) => {
                 self.remove(n);
                 18
             }
@@ -366,6 +392,19 @@ impl Space {
     fn insert(&mut self, n: u32, source: u32, d: u32) -> Kr<u32> {
         if n == 0 || n == u32::MAX {
             return Err(INVALID_NAME);
+        }
+        // MAKE_SEND on the receive name cannot move or rename the right.
+        // Validate first so the common bootstrap case needs no Space clone.
+        if n == source && d == 20 {
+            let right = self.names.get_mut(&n).ok_or(INVALID_NAME)?;
+            let Right::Port { object, receive: true, sends, .. } = right else {
+                return Err(INVALID_RIGHT);
+            };
+            if self.reserved.get(&n).is_some_and(|id| id != object) {
+                return Err(13);
+            }
+            *sends = sends.saturating_add(1);
+            return Ok(0);
         }
         let mut space = self.clone();
         let t = space.take(source, d)?;
@@ -391,7 +430,7 @@ impl Space {
                 return Err(13);
             }
             let r = if t.kind == 18 {
-                Right::Once(t.id)
+                Right::Once(t.id, 0)
             } else {
                 Right::Port {
                     object: t.id,
@@ -442,7 +481,7 @@ impl Space {
         Ok(0)
     }
     fn notify(&mut self, n: u32, notify: u32, d: u32, kind: NotificationKind) -> Kr<u32> {
-        if !matches!(self.get(n)?, Right::Port { .. } | Right::Once(_)) {
+        if !matches!(self.get(n)?, Right::Port { .. } | Right::Once(..)) {
             return Err(INVALID_RIGHT);
         }
         let old = if notify == 0 {
@@ -512,6 +551,7 @@ impl State {
                 if next.is_none() && self.ports.contains_key(&target) {
                     let seq = self.serial();
                     let port = self.ports.get_mut(&id).unwrap();
+                    port.set_wake(Default::default());
                     port.transit = Some(target);
                     port.context = guard.unwrap_or_default();
                     port.guarded = guard.is_some();
@@ -519,8 +559,7 @@ impl State {
                     self.ports
                         .get_mut(&target)
                         .unwrap()
-                        .queue
-                        .push_back(Message::port_destroyed(seq, id));
+                        .enqueue(Message::port_destroyed(seq, id));
                     continue;
                 }
             }
@@ -531,9 +570,11 @@ impl State {
             self.display.drop_port(id);
             self.memory_entries.remove(&id);
             self.timers.remove(&id);
+            self.wake_boot_senders(id);
             let Some(p) = self.ports.remove(&id) else {
                 continue;
             };
+            self.no_senders.remove(&id);
             self.advance_generation(id);
             self.parked.remove(&id);
             self.services.retain(|_, v| *v != id);
@@ -610,7 +651,7 @@ impl State {
                     }
                 }
             }
-            (2, Right::Once(id)) => {
+            (2, Right::Once(id, _)) => {
                 let id = *id;
                 s.remove(n);
                 self.abandoned_reply(id);
@@ -678,8 +719,9 @@ impl State {
         for (&id, arm) in &mut self.timers {
             if arm.is_some_and(|(when, _)| when <= now) {
                 *arm = None;
-                let queue = &mut self.ports.get_mut(&id).unwrap().queue;
-                if queue
+                let port = self.ports.get_mut(&id).unwrap();
+                if port
+                    .queue
                     .iter()
                     .any(|msg| msg.sender.task == 0 && msg.packet.bytes.len() == 48)
                 {
@@ -689,7 +731,8 @@ impl State {
                 message::put(&mut bytes, 0, 17 << 8);
                 message::put(&mut bytes, 4, 48);
                 self.next_id += 1;
-                queue.push_back(Message {
+                let seq = self.next_id;
+                port.enqueue(Message {
                     sender: Sender::default(),
                     packet: Packet {
                         bytes,
@@ -697,7 +740,7 @@ impl State {
                     },
                     transfers: vec![],
                     mappings: vec![],
-                    sequence: self.next_id,
+                    sequence: seq,
                 });
             }
         }
@@ -1185,7 +1228,8 @@ impl State {
                 Ok(0)
             }
             Request::TimerCreate => {
-                let id = self.port(Port::default());
+                let wake = self.tasks[&t].wake.as_ref().map(Arc::downgrade).unwrap_or_default();
+                let id = self.port(Port { wake, ..Port::default() });
                 self.timers.insert(id, None);
                 Ok(self.space(t).grant(Transfer { id, kind: 16 }))
             }
@@ -1223,7 +1267,7 @@ impl State {
             Request::Allocate(4) => Ok(s.add(Right::Dead(1))),
             Request::Modify(n, r, d) => self.modify(t, n, r, d),
             Request::Destroy(n) => {
-                if matches!(s.get(n)?, Right::Once(_)) {
+                if matches!(s.get(n)?, Right::Once(..)) {
                     return self.modify(t, n, 2, -1);
                 }
                 if matches!(s.get(n)?, Right::Set) {
@@ -1239,7 +1283,7 @@ impl State {
                     return Ok(0);
                 }
                 let r = match s.get(n)? {
-                    Right::Once(_) => 2,
+                    Right::Once(..) => 2,
                     Right::Dead(_) => 4,
                     _ => 0,
                 };
@@ -1264,15 +1308,15 @@ impl State {
                 .ok_or(INVALID_RIGHT),
             Request::NoSenders(n, target, d, sync) => {
                 let id = s.get(n)?.receiver()?;
-                let next = if target == 0 {
-                    None
+                let old = if target == 0 {
+                    self.no_senders.remove(&id)
                 } else {
                     if !matches!(d, 18 | 21) {
                         return Err(INVALID_RIGHT);
                     }
-                    Some((s.take(target, d)?.id, sync))
+                    let target = s.take(target, d)?.id;
+                    self.no_senders.insert(id, (target, sync))
                 };
-                let old = std::mem::replace(&mut self.ports.get_mut(&id).unwrap().no_senders, next);
                 Ok(old.map_or(0, |(old, _)| {
                     self.space(t).grant(Transfer { id: old, kind: 18 })
                 }))
@@ -1327,7 +1371,7 @@ impl State {
                 if possible && immediate && target != 0 {
                     let right = self.tasks[&t].space.get(n)?;
                     let id = right.object().ok_or(INVALID_RIGHT)?;
-                    let once = matches!(right, Right::Once(_));
+                    let once = matches!(right, Right::Once(..));
                     let port = &self.ports[&id];
                     if once || port.kernel_owner.is_some() || !port.full() {
                         let request = self.space(t).notifications.remove(&n).unwrap();
@@ -1424,6 +1468,20 @@ impl State {
     }
 }
 impl Kernel {
+    // Roll back a bridge-local MAKE_SEND_ONCE if the handoff failed. A
+    // normal deallocate would queue MACH_NOTIFY_SEND_ONCE even though the
+    // guest still holds its original right. Never cancel a remote reply.
+    pub(crate) fn cancel_extract_once(&self, t: Id, receiver: u32, alias: u32) -> Kr<u32> {
+        let mut state = self.state.lock().unwrap();
+        let space = &mut state.tasks.get_mut(&t).ok_or(INVALID_NAME)?.space;
+        let id = space.get(receiver)?.receiver()?;
+        if !matches!(space.get(alias)?, Right::Once(object, 0) if *object == id) {
+            return Err(INVALID_RIGHT);
+        }
+        space.remove(alias);
+        Ok(0)
+    }
+
     // Observe the state without allocating an observer task. Even a brief
     // connection before launchd claims init would consume task 100.
     pub(crate) fn wait_for_boot(&self, jobs: &[(&str, &str)]) {
@@ -1501,6 +1559,10 @@ impl Kernel {
     fn detach_task(&self, t: Id, revoked: bool) {
         let mut state = self.state.lock().unwrap();
         if let Some(task) = state.tasks.remove(&t) {
+            state.send_watches.retain(|_, entries| {
+                entries.remove(&t);
+                !entries.is_empty()
+            });
             if task.boot_image.parent.is_some() {
                 state.end_boot_image(t);
             }
@@ -1534,7 +1596,7 @@ impl Kernel {
             state.park_service(&task.access, &mut dead);
             state.kill(dead);
             for right in task.space.names.values() {
-                if let Right::Once(id) = right {
+                if let Right::Once(id, _) = right {
                     state.abandoned_reply(*id);
                 }
             }
@@ -1548,16 +1610,25 @@ impl Kernel {
         if !state.tasks.contains_key(&t) {
             return Reply::Value(Err(INVALID_NAME));
         }
-        state.expire_timers();
+        // Pure read-only task/namespace lookups never inspect timers or queues.
+        if !matches!(
+            req,
+            Request::Pid | Request::Type(_) | Request::Refs(_, _) | Request::ProcessGeneration(_)
+        ) {
+            state.expire_timers();
+        }
         let result = match req {
             // Only a host-created private pipe can dispatch boot requests.
             Request::BootExec(_)
+            | Request::BootCancelExtractOnce(..)
+            | Request::BootAttach(_)
             | Request::BootDropIds(..)
             | Request::BootServicePort(..)
             | Request::BootPublishImage(..)
             | Request::BootPeerImage(..)
             | Request::BootStatuses(_) | Request::BootPoll(..)
             | Request::BootEnableTaskNameBroker | Request::BootForegroundTask(_)
+            | Request::BootLaunchTask(..)
             | Request::BootEnableForegroundReceiver | Request::BootValidForegroundReply(..) => return Reply::Value(Err(INVALID_RIGHT)),
             Request::MapInto(task, entry, range) => {
                 return Reply::Mapped(self.remote_map(state, t, task, entry, range));
@@ -1988,6 +2059,112 @@ mod queue;
 mod tests {
     use super::*;
 
+    fn receive_packet(client: &mut Client, name: u32) -> Packet {
+        let Reply::Message(packet, ..) = client.call(Request::Receive(name, 128, Some(0), 0)) else {
+            panic!("expected queued message");
+        };
+        assert_eq!(client.code(Request::FinishReceive(true)), 0);
+        packet
+    }
+
+    #[test]
+    fn rollback_only_cancels_own_matching_send_once_mirror() {
+        let kernel = Arc::new(Kernel::default());
+        let mut client = Client::local(kernel);
+        let port = client.allocate(1).unwrap();
+        let other = client.allocate(1).unwrap();
+        let (alias, 18) = client.extract(port, 21).unwrap() else { panic!() };
+        // Generic clients cannot suppress the normal abandonment message.
+        assert_eq!(client.code(Request::BootCancelExtractOnce(port, alias)), INVALID_RIGHT);
+        assert_eq!(client.boot_cancel_extract_once(other, alias), INVALID_RIGHT);
+        assert_eq!(client.port_type(alias), Ok(1 << 18));
+        assert_eq!(client.boot_cancel_extract_once(port, alias), 0);
+        assert_eq!(client.port_type(alias), Err(INVALID_NAME));
+        assert_eq!(client.status(port).unwrap()[4], 0);
+        let (unused, _) = client.extract(port, 21).unwrap();
+        assert_eq!(client.deallocate(unused), 0);
+        let notice = receive_packet(&mut client, port);
+        assert_eq!(message::word(&notice.bytes, 20), 71);
+        assert_eq!(client.status(port).unwrap()[4], 0);
+    }
+
+    #[test]
+    fn no_senders_replacement_cancel_and_sync() {
+        let kernel = Arc::new(Kernel::default());
+        let mut client = Client::local(kernel.clone());
+        let source = client.allocate(1).unwrap();
+        let first = client.allocate(1).unwrap();
+        let second = client.allocate(1).unwrap();
+        assert_eq!(client.notify_no_senders(source, first, 21, 1), Ok(0));
+        assert!(client.notify_no_senders(source, second, 19, 1).is_err());
+        let previous = client.notify_no_senders(source, second, 21, 1).unwrap();
+        assert_eq!(client.port_type(previous), Ok(1 << 18));
+        let cancelled = client.notify_no_senders(source, 0, 0, 0).unwrap();
+        assert_eq!(client.port_type(cancelled), Ok(1 << 18));
+        assert!(kernel.state.lock().unwrap().no_senders.is_empty());
+
+        // Rearm using the returned send-once right. The threshold has
+        // not been reached until the first send right is made and dropped.
+        assert_eq!(client.notify_no_senders(source, cancelled, 18, 1), Ok(0));
+        assert_eq!(client.status(second).unwrap()[4], 0);
+        assert_eq!(client.insert(source, source, 20), 0);
+        assert_eq!(client.status(second).unwrap()[4], 0);
+        assert_eq!(client.deallocate(source), 0);
+        let notice = receive_packet(&mut client, second);
+        assert_eq!(message::word(&notice.bytes, 20), 70);
+        assert_eq!(message::word(&notice.bytes, 32), 1);
+        assert_eq!(client.status(first).unwrap()[4], 0);
+        assert_eq!(client.status(second).unwrap()[4], 0);
+        assert!(kernel.state.lock().unwrap().no_senders.is_empty());
+    }
+
+    #[test]
+    fn no_senders_waits_for_in_flight_remote_and_registered_rights() {
+        let kernel = Arc::new(Kernel::default());
+        let mut owner = Client::local(kernel.clone());
+        let mut peer = Client::local(kernel);
+        let inbox = peer.check_in("test.no-senders").unwrap();
+        let dest = owner.lookup("test.no-senders").unwrap();
+        let source = owner.allocate(1).unwrap();
+        let target = owner.allocate(1).unwrap();
+        assert_eq!(owner.insert(source, source, 20), 0);
+        assert_eq!(owner.notify_no_senders(source, target, 21, 1), Ok(0));
+        // MOVE_SEND the only send right as the message's reply port.
+        let words = [0x1113, 24, dest, source, 0, 42];
+        let packet = Packet {
+            bytes: words.into_iter().flat_map(u32::to_le_bytes).collect(),
+            ..Default::default()
+        };
+        assert_eq!(owner.code(Request::Send(packet, Some(0), false)), 0);
+        assert_eq!(owner.status(target).unwrap()[4], 0);
+        let alias = message::word(&receive_packet(&mut peer, inbox).bytes, 8);
+        assert_eq!(owner.status(target).unwrap()[4], 0);
+        assert_eq!(peer.register_ports([alias, 0, 0]), 0);
+        assert_eq!(peer.deallocate(alias), 0);
+        assert_eq!(owner.status(target).unwrap()[4], 0);
+        assert_eq!(peer.register_ports([0; 3]), 0);
+        assert_eq!(message::word(&receive_packet(&mut owner, target).bytes, 20), 70);
+        assert_eq!(owner.status(target).unwrap()[4], 0);
+    }
+
+    #[test]
+    fn no_senders_survives_backup_until_recursive_destruction() {
+        let kernel = Arc::new(Kernel::default());
+        let mut client = Client::local(kernel.clone());
+        let source = client.allocate(1).unwrap();
+        let backup = client.allocate(1).unwrap();
+        let target = client.allocate(1).unwrap();
+        assert_eq!(client.notify_no_senders(source, target, 21, 1), Ok(0));
+        assert_eq!(client.notify_port_destroyed(source, backup, 21, 0), Ok(0));
+        assert_eq!(client.destroy(source), 0);
+        assert_eq!(client.status(backup).unwrap()[4], 1);
+        assert_eq!(kernel.state.lock().unwrap().no_senders.len(), 1);
+        // Destroy the queue holding the transferred receive right.
+        assert_eq!(client.destroy(backup), 0);
+        assert!(kernel.state.lock().unwrap().no_senders.is_empty());
+        assert_eq!(client.status(target).unwrap()[4], 0);
+    }
+
     #[test]
     fn boot_requires_live_init_port_and_init_children() {
         let kernel = Arc::new(Kernel::default());
@@ -2013,5 +2190,305 @@ mod tests {
         assert_ne!(Client::local(kernel.clone()).bootstrap().unwrap(), 0);
         assert_eq!(init.destroy(port), 0);
         assert!(!ready());
+    }
+
+    #[cfg(windows)]
+    fn wake_event() -> Arc<std::os::windows::io::OwnedHandle> {
+        use std::os::windows::io::FromRawHandle;
+        let handle = unsafe {
+            windows_sys::Win32::System::Threading::CreateEventW(
+                std::ptr::null(),
+                0, // auto-reset so each signal edge is observed independently
+                0,
+                std::ptr::null(),
+            )
+        };
+        assert!(!handle.is_null());
+        Arc::new(unsafe { std::os::windows::io::OwnedHandle::from_raw_handle(handle) })
+    }
+
+    #[cfg(windows)]
+    fn event_signaled(event: &std::os::windows::io::OwnedHandle) -> bool {
+        use std::os::windows::io::AsRawHandle;
+        unsafe {
+            windows_sys::Win32::System::Threading::WaitForSingleObject(event.as_raw_handle(), 0)
+                == 0
+        }
+    }
+
+    #[cfg(windows)]
+    fn set_task_wake(kernel: &Kernel, client: &mut Client, event: Arc<std::os::windows::io::OwnedHandle>) -> Id {
+        let tid = client.pid() as Id;
+        kernel.state.lock().unwrap().tasks.get_mut(&tid).unwrap().wake = Some(event);
+        tid
+    }
+
+    #[cfg(windows)]
+    fn send_empty_msg(client: &mut Client, dest: u32, id: u32) -> u32 {
+        let words = [19u32, 24, dest, 0, 0, id];
+        let packet = Packet {
+            bytes: words.into_iter().flat_map(u32::to_le_bytes).collect(),
+            ..Default::default()
+        };
+        client.code(Request::Send(packet, Some(0), false))
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn notify_no_senders_signals_receiver_on_zero_to_one_only() {
+        let kernel = Arc::new(Kernel::default());
+        let mut client = Client::local(kernel.clone());
+        let event = wake_event();
+        set_task_wake(&kernel, &mut client, event.clone());
+
+        let target = client.allocate(1).unwrap();
+        let first = client.allocate(1).unwrap();
+        let second = client.allocate(1).unwrap();
+        assert_eq!(client.insert(first, first, 20), 0);
+        assert_eq!(client.insert(second, second, 20), 0);
+        assert_eq!(client.notify_no_senders(first, target, 21, 1), Ok(0));
+        assert_eq!(client.notify_no_senders(second, target, 21, 1), Ok(0));
+        assert!(!event_signaled(&event));
+
+        // 0 -> 1 must signal the wake event.
+        assert_eq!(client.deallocate(first), 0);
+        assert_eq!(client.status(target).unwrap()[4], 1);
+        assert!(event_signaled(&event));
+        assert!(!event_signaled(&event));
+
+        // 1 -> 2 must not emit another edge signal.
+        assert_eq!(client.deallocate(second), 0);
+        assert_eq!(client.status(target).unwrap()[4], 2);
+        assert!(!event_signaled(&event));
+
+        assert_eq!(message::word(&receive_packet(&mut client, target).bytes, 20), 70);
+        assert_eq!(message::word(&receive_packet(&mut client, target).bytes, 20), 70);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn send_possible_signals_receiver_on_zero_to_one_only() {
+        let kernel = Arc::new(Kernel::default());
+        let mut client = Client::local(kernel.clone());
+        let event = wake_event();
+        set_task_wake(&kernel, &mut client, event.clone());
+
+        let source = client.allocate(1).unwrap();
+        let target = client.allocate(1).unwrap();
+        let immediate_src = client.allocate(1).unwrap();
+        assert_eq!(client.insert(source, source, 20), 0);
+        assert_eq!(client.insert(immediate_src, immediate_src, 20), 0);
+        assert_eq!(client.code(Request::Limit(source, 1)), 0);
+
+        // Fill `source`, then consume the 0->1 signal from the data message itself.
+        assert_eq!(send_empty_msg(&mut client, source, 1), 0);
+        assert!(event_signaled(&event));
+        assert_eq!(client.notify_send_possible(source, target, 21, false), Ok(0));
+        assert_eq!(send_empty_msg(&mut client, source, 2), 0x10000004);
+        assert_eq!(client.status(target).unwrap()[4], 0);
+        assert!(!event_signaled(&event));
+
+        // Wait via a non-notify send? Use notify=true so the request is armed.
+        let words = [19u32, 24, source, 0, 0, 3];
+        let packet = Packet {
+            bytes: words.into_iter().flat_map(u32::to_le_bytes).collect(),
+            ..Default::default()
+        };
+        assert_eq!(client.code(Request::Send(packet, Some(0), true)), 0x10000004);
+        assert!(!event_signaled(&event));
+
+        // Draining `source` wakes senders and queues SEND_POSSIBLE (0 -> 1).
+        let _ = receive_packet(&mut client, source);
+        assert_eq!(client.status(target).unwrap()[4], 1);
+        assert!(event_signaled(&event));
+        assert!(!event_signaled(&event));
+
+        // Immediate SEND_POSSIBLE on an already non-empty `target` (1 -> 2) must not re-signal.
+        assert_eq!(client.notify_send_possible(immediate_src, target, 21, true), Ok(0));
+        assert_eq!(client.status(target).unwrap()[4], 2);
+        assert!(!event_signaled(&event));
+
+        // Empty `target`, then verify immediate SEND_POSSIBLE signals on 0 -> 1.
+        assert_eq!(message::word(&receive_packet(&mut client, target).bytes, 20), 66);
+        assert_eq!(message::word(&receive_packet(&mut client, target).bytes, 20), 66);
+        assert_eq!(client.notify_send_possible(immediate_src, target, 21, true), Ok(0));
+        assert_eq!(client.status(target).unwrap()[4], 1);
+        assert!(event_signaled(&event));
+        assert_eq!(message::word(&receive_packet(&mut client, target).bytes, 20), 66);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn kill_backup_clears_port_wake_and_signals_backup_receiver() {
+        let kernel = Arc::new(Kernel::default());
+        let mut owner = Client::local(kernel.clone());
+        let mut backup_owner = Client::local(kernel.clone());
+        let owner_event = wake_event();
+        let backup_event = wake_event();
+        let owner_tid = set_task_wake(&kernel, &mut owner, owner_event.clone());
+        let backup_tid = set_task_wake(&kernel, &mut backup_owner, backup_event.clone());
+
+        let source = owner.allocate(1).unwrap();
+        assert_eq!(owner.insert(source, source, 20), 0);
+        let backup = backup_owner.allocate(1).unwrap();
+        let (source_id, backup_id) = {
+            let state = kernel.state.lock().unwrap();
+            (
+                state.tasks[&owner_tid].space.get(source).unwrap().receiver().unwrap(),
+                state.tasks[&backup_tid].space.get(backup).unwrap().receiver().unwrap(),
+            )
+        };
+
+        // Grant `owner` a send-once right to `backup` and register it as backup.
+        let backup_so = kernel
+            .state
+            .lock()
+            .unwrap()
+            .space(owner_tid)
+            .grant(Transfer { id: backup_id, kind: 18 });
+        assert_eq!(owner.notify_port_destroyed(source, backup_so, 18, 0), Ok(0));
+        {
+            let state = kernel.state.lock().unwrap();
+            assert!(
+                state.ports[&source_id]
+                    .wake
+                    .upgrade()
+                    .is_some_and(|w| Arc::ptr_eq(&w, &owner_event))
+            );
+        }
+        assert!(!event_signaled(&backup_event));
+
+        // Destroying `source`'s receive right transfers it to `backup`: preserves the
+        // local send right, clears `source.wake`, and signals `backup`.
+        assert_eq!(owner.modify(source, 1, -1), 0);
+        {
+            let state = kernel.state.lock().unwrap();
+            let port = &state.ports[&source_id];
+            assert_eq!(port.wake.strong_count(), 0);
+            assert_eq!(port.transit, Some(backup_id));
+        }
+        assert_eq!(backup_owner.status(backup).unwrap()[4], 1);
+        assert!(event_signaled(&backup_event));
+        assert!(!event_signaled(&owner_event));
+
+        // A message sent while in transit must not signal the old owner's event.
+        assert_eq!(send_empty_msg(&mut owner, source, 99), 0);
+        assert!(!event_signaled(&owner_event));
+        assert!(!event_signaled(&backup_event));
+
+        // Receiving `port_destroyed` restores `source.wake` to `backup_owner` and signals
+        // because `source` already has a queued message.
+        let notice = receive_packet(&mut backup_owner, backup);
+        assert_eq!(message::word(&notice.bytes, 20), 69);
+        assert!(event_signaled(&backup_event));
+        {
+            let state = kernel.state.lock().unwrap();
+            let port = &state.ports[&source_id];
+            assert_eq!(port.transit, None);
+            assert!(
+                port.wake
+                    .upgrade()
+                    .is_some_and(|w| Arc::ptr_eq(&w, &backup_event))
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn expire_timers_wires_wake_and_signals_receiver_on_zero_to_one() {
+        let kernel = Arc::new(Kernel::default());
+        let mut client = Client::local(kernel.clone());
+        let event = wake_event();
+        let tid = set_task_wake(&kernel, &mut client, event.clone());
+
+        let timer = client.timer_create();
+        assert_ne!(timer, 0);
+        let timer_id = kernel
+            .state
+            .lock()
+            .unwrap()
+            .tasks[&tid]
+            .space
+            .get(timer)
+            .unwrap()
+            .receiver()
+            .unwrap();
+        assert!(
+            kernel.state.lock().unwrap().ports[&timer_id]
+                .wake
+                .upgrade()
+                .is_some_and(|w| Arc::ptr_eq(&w, &event))
+        );
+
+        assert_eq!(client.timer_arm(timer, 0, 0), 0);
+        assert!(!event_signaled(&event));
+        kernel.state.lock().unwrap().expire_timers();
+        assert_eq!(client.status(timer).unwrap()[4], 1);
+        assert!(event_signaled(&event));
+        assert!(!event_signaled(&event));
+
+        // Re-arming while the 48-byte expire message is still queued must not re-signal.
+        assert_eq!(client.timer_arm(timer, 0, 0), 0);
+        kernel.state.lock().unwrap().expire_timers();
+        assert_eq!(client.status(timer).unwrap()[4], 1);
+        assert!(!event_signaled(&event));
+
+        let msg = receive_packet(&mut client, timer);
+        assert_eq!(msg.bytes.len(), 48);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn check_in_and_park_service_update_and_clear_port_wake() {
+        let kernel = Arc::new(Kernel::default());
+        let name = "org.test.wake.park";
+        kernel.manage(name.into());
+
+        let mut worker1 = Client::local(kernel.clone());
+        let event1 = wake_event();
+        let tid1 = set_task_wake(&kernel, &mut worker1, event1.clone());
+        kernel.state.lock().unwrap().tasks.get_mut(&tid1).unwrap().access =
+            Access::Listener(name.into());
+        let rx1 = worker1.check_in(name).unwrap();
+        let id = kernel.state.lock().unwrap().tasks[&tid1]
+            .space
+            .get(rx1)
+            .unwrap()
+            .receiver()
+            .unwrap();
+        assert!(
+            kernel.state.lock().unwrap().ports[&id]
+                .wake
+                .upgrade()
+                .is_some_and(|w| Arc::ptr_eq(&w, &event1))
+        );
+
+        let mut sender = Client::local(kernel.clone());
+        let sender_tid = sender.pid() as Id;
+        kernel.state.lock().unwrap().tasks.get_mut(&sender_tid).unwrap().access =
+            Access::Client(Arc::from([name.into()]));
+        let tx = sender.lookup(name).unwrap();
+
+        // Dropping worker1 parks the service and clears the stale wake handle.
+        drop(worker1);
+        assert_eq!(kernel.state.lock().unwrap().ports[&id].wake.strong_count(), 0);
+        assert_eq!(send_empty_msg(&mut sender, tx, 7), 0);
+        assert!(!event_signaled(&event1));
+
+        // worker2 checking in installs its wake handle and receives the queued-message signal.
+        let mut worker2 = Client::local(kernel.clone());
+        let event2 = wake_event();
+        let tid2 = set_task_wake(&kernel, &mut worker2, event2.clone());
+        kernel.state.lock().unwrap().tasks.get_mut(&tid2).unwrap().access =
+            Access::Listener(name.into());
+        let rx2 = worker2.check_in(name).unwrap();
+        assert!(
+            kernel.state.lock().unwrap().ports[&id]
+                .wake
+                .upgrade()
+                .is_some_and(|w| Arc::ptr_eq(&w, &event2))
+        );
+        assert!(event_signaled(&event2));
+        assert_eq!(message::word(&receive_packet(&mut worker2, rx2).bytes, 20), 7);
     }
 }

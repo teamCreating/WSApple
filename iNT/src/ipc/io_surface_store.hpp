@@ -17,7 +17,11 @@ namespace iuwp {
 // All store operations run on the guest scheduler. Only backing leases outlive it.
 class IOSurfaceStore {
 public:
-    using Output = std::array<uint8_t, 0x120>;
+    static constexpr uint32_t singleSize = 0x120;
+    using Output = std::array<uint8_t, singleSize + 0x98>;
+    static uint32_t wireSize(const Output& out) {
+        return out[0x58] == 2 ? uint32_t(out.size()) : singleSize;
+    }
     struct Shared {
         std::shared_ptr<void> view;
         uint64_t address;
@@ -58,21 +62,25 @@ private:
         FILETIME created;
         uint64_t gpuKey = 0;
         bool gpuDirty = false;
+        LONG purgeability = 0;
     };
     static const Header* checked(const std::shared_ptr<void>& view, uint32_t length) {
         if (!view || uintptr_t(view.get()) % alignof(Header) || length < 3 * page ||
             length > maxShared || length % page) return nullptr;
         auto h = static_cast<const Header*>(view.get());
-        if (h->tag != magic || !h->creator || !h->serial || !validSurfaceLayout(h->layout) ||
+        if (h->tag != magic || !h->creator || !h->serial || biPlanar(h->layout.format) || !validSurfaceLayout(h->layout) ||
             ((h->layout.allocSize + page - 1) & ~(page - 1)) != length - 2 * page) return nullptr;
         return h;
     }
     struct Entry {
         IOSurfaceLayout layout{};
+        IOSurfacePlaneStorage storage{};
         std::shared_ptr<void> pixels, state;
         uint64_t base = 0, status = 0;
         uint32_t refs = 1, pending = 0;
+        uint32_t localTarget = 0;
         bool locked = false;
+        LONG privatePurgeability = 0;
         std::shared_ptr<Shared> shared;
         Header* header() const { return static_cast<Header*>(shared->view.get()); }
         bool held() const { return refs > pending; }
@@ -92,7 +100,18 @@ private:
     };
     std::map<uint32_t, Entry> entries;
     std::shared_ptr<gpu::Client> graphics;
+    // A CPU compositor may lock an imported, GPU-dirty backing. This client
+    // can only synchronize those pixels, never bind a texture or take a ticket.
+    std::shared_ptr<gpu::Client> surfaceSync;
     std::map<uint32_t, std::shared_ptr<Shared>> attachments;
+    // Standalone apps have a task-local command client, no broker keys or
+    // shared sections. Keep a single resident target per private IOSurface.
+    struct LocalTarget {
+        GpuCommand submit;
+        uint32_t surface, format, refs = 1;
+        mutable bool dirty = false;
+    };
+    std::map<uint32_t, LocalTarget> localTargets;
     struct SurfaceLock {
         Header* h;
         explicit SurfaceLock(const Shared& s) : h(static_cast<Header*>(s.view.get())) {
@@ -104,13 +123,40 @@ private:
     // the initial CPU contents need a transfer; resident draws stay on the GPU.
     bool transfer(Header& h, bool upload) const {
         if (!h.gpuKey || (!upload && !h.gpuDirty)) return true;
-        if (!graphics) return false;
+        const auto& client = graphics ? graphics : surfaceSync;
+        if (!client) return false;
         const auto& p = h.layout;
         gpu::Request q{upload ? gpu::upload : gpu::download, 0, 0, p.width, p.height};
         q.key = h.gpuKey;
         auto pixels = reinterpret_cast<uint8_t*>(&h) + 2 * page + p.offset;
-        if (!graphics->command(q, {}, {pixels, p.allocSize - p.offset}, p.stride).result) return false;
+        if (!client->command(q, {}, {pixels, p.allocSize - p.offset}, p.stride).result) return false;
         h.gpuDirty = false;
+        return true;
+    }
+    bool transfer(const Entry& e, bool upload) const {
+        if (e.shared) return transfer(*e.header(), upload);
+        if (!e.localTarget) return true;
+        const auto& target = localTargets.at(e.localTarget);
+        if (!upload && !target.dirty) return true;
+        const auto& p = e.layout; // validated by validateScanout at bind time
+        const size_t row = size_t(p.width) * 4;
+        auto base = static_cast<uint8_t*>(e.pixels.get()) + p.offset;
+        std::vector<uint8_t> staging;
+        if (p.stride != row) {
+            staging.resize(row * p.height);
+            if (upload) {
+                for (size_t y = 0; y < p.height; ++y)
+                    std::memcpy(staging.data() + y * row, base + y * p.stride, row);
+            }
+        }
+        auto pixels = staging.empty() ? std::span(base, row * p.height) : std::span(staging);
+        if (!target.submit(upload ? IuwpWriteAspect : IuwpReadAspect, e.localTarget, 0, {},
+                           p.width, p.height, pixels)) return false;
+        if (!upload && !staging.empty()) {
+            for (size_t y = 0; y < p.height; ++y)
+                std::memcpy(base + y * p.stride, staging.data() + y * row, row);
+        }
+        target.dirty = false;
         return true;
     }
     uint32_t last = 0;
@@ -156,6 +202,32 @@ private:
         put(out.data(), 0x48, p.format);
         put(out.data(), 0x60, 0x01010000u | p.bytesPerElement);
         put(out.data(), 0x78, e.shared ? e.header()->serial : 0x100001000ull + n);
+        if (biPlanar(p.format)) {
+            put(out.data(), 0x58, 2u);
+            const auto& s = e.storage;
+            const auto pitch = s.pitch ? s.pitch : p.stride;
+            const auto luma = s.pitch ? s.lumaSize : pitch * p.height;
+            const auto bytes = p.format == surfaceXf20 ? 2u : 1u;
+            if (s.pitch) out[0x6c] = 3; // kIOSurfaceSubsampling
+            for (unsigned i = 0; i < 2; ++i) {
+                auto plane = out.data() + 0x88 + 0x98 * i;
+                put(plane, 0, uint64_t(p.width >> i));
+                put(plane, 8, uint64_t(p.height >> i));
+                put(plane, 0x18, uint64_t(s.offset) + i * luma);
+                put(plane, 0x20, uint64_t(pitch));
+                put(plane, 0x28, uint64_t(luma >> i));
+                put(plane, 0x30, 0x01010000u | (bytes << i));
+                if (s.pitch) {
+                    plane[0x34] = uint8_t(i + 1);
+                    for (unsigned c = 0; c <= i; ++c) {
+                        plane[0x38 + c] = bytes == 2 ? 10 : 8;
+                        plane[0x3c + c] = uint8_t(c * bytes * 8 + (bytes == 2 ? 6 : 0));
+                        plane[0x40 + c] = uint8_t(i ? 7 - c : 5);
+                        plane[0x48 + c] = 1;
+                    }
+                }
+            }
+        }
     }
     template<class Guest>
     static constexpr bool maps = requires(Guest& g, uint64_t& base, uint32_t len, const std::shared_ptr<void>& owner) {
@@ -186,12 +258,70 @@ public:
     IOSurfaceStore& operator=(const IOSurfaceStore&) = delete;
 
     void enableMetal(std::shared_ptr<gpu::Client> client) { graphics = std::move(client); }
+    void enableSurfaceSync(std::shared_ptr<gpu::Client> client) { surfaceSync = std::move(client); }
+    uint32_t localGpuCommand(const GpuCommand& submit, uint32_t op, uint32_t a, uint32_t b,
+                             std::span<const uint8_t> data, uint32_t w, uint32_t h, std::span<uint8_t> pixels) {
+        if (!submit || graphics || surfaceSync) return 0;
+        if (op == IuwpSurfaceAttachment) {
+            if ((b && b != IUWP_GPU_SURFACE_SRGB) || !data.empty() || !pixels.empty() ||
+                validateScanout(a, w, h, size_t(w) * 4)) return 0;
+            auto& e = entries.at(a);
+            if (e.shared) return 0;
+            if (e.localTarget) {
+                auto& t = localTargets.at(e.localTarget);
+                // A second format would need an alias of the same GPU storage.
+                if (t.format != b || t.refs == UINT32_MAX) return 0;
+                ++t.refs;
+                return e.localTarget;
+            }
+            const uint32_t size[] = {w, h};
+            const auto handle = submit(IuwpAttachment, b ? b : 80, 0,
+                {reinterpret_cast<const uint8_t*>(size), sizeof size}, 0, 0, {});
+            if (!handle) return 0;
+            localTargets.emplace(handle, LocalTarget{submit, a, b});
+            e.localTarget = handle;
+            if (transfer(e, true)) return handle;
+            e.localTarget = 0;
+            localTargets.erase(handle);
+            submit(IuwpRelease, handle, 0, {}, 0, 0, {});
+            return 0;
+        }
+        auto it = localTargets.find(a);
+        if (it == localTargets.end()) return submit(op, a, b, data, w, h, pixels);
+        auto& t = it->second;
+        auto entry = entries.find(t.surface);
+        if (op == IuwpRelease) {
+            if (b || !data.empty() || w || h || !pixels.empty()) return 0;
+            if (t.refs > 1) { --t.refs; return 1; }
+            // A texture can be released before the CPU locks its IOSurface.
+            // Deallocation cannot retry, so always retire the target, even
+            // when the final readback fails.
+            const bool synced = entry == entries.end() || transfer(entry->second, false);
+            const auto released = submit(op, a, b, data, w, h, pixels);
+            if (entry != entries.end()) entry->second.localTarget = 0;
+            localTargets.erase(it);
+            return synced && released;
+        }
+        if (op == IuwpDrawQueued) return 0;
+        if (op == IuwpDrawResident || op == IuwpWriteAspect || op == IuwpReadAspect) {
+            if (entry == entries.end() || !entry->second.held() || entry->second.busy()) return 0;
+            const auto& p = entry->second.layout;
+            if (op == IuwpDrawResident) {
+                if (b & IUWP_GPU_CONTINUE_PASS) return 0;
+            } else if (b || w != p.width || h != p.height) return 0;
+            auto result = submit(op, a, b, data, w, h, pixels);
+            if (result && op != IuwpReadAspect) t.dirty = true;
+            return result;
+        }
+        return submit(op, a, b, data, w, h, pixels);
+    }
     uint32_t gpuCommand(uint32_t op, uint32_t a, uint32_t b, std::span<const uint8_t> data,
                         uint32_t w, uint32_t h, std::span<uint8_t> pixels) {
-        if (!graphics || !op || op > IuwpSurfaceAttachment) return 0;
+        if (!graphics || !op || (op > IuwpSurfaceAttachment && op != IuwpDispatch)) return 0;
         gpu::Request q{op, a, b, w, h};
         if (op == IuwpSurfaceAttachment) {
-            if (b || !data.empty() || !pixels.empty() || validateScanout(a, w, h, size_t(w) * 4)) return 0;
+            if ((b && b != IUWP_GPU_SURFACE_SRGB) || !data.empty() || !pixels.empty() ||
+                validateScanout(a, w, h, size_t(w) * 4)) return 0;
             auto backing = share(a);
             if (!backing) return 0;
             SurfaceLock lock(*backing);
@@ -239,19 +369,21 @@ public:
     }
 
     // Selector 0. The dispatcher checks the parent scalar and reply capacity.
-    uint32_t create(auto& guest, std::span<const uint8_t> serialized, Output& out) {
+    uint32_t create(auto& guest, std::span<const uint8_t> serialized, Output& out, uint32_t capacity = sizeof(Output)) {
         if constexpr (!maps<decltype(guest)>) return unsupported;
         else {
-            auto p = ioSurfaceLayout(serialized);
-            if (!p) return bad;
+            IOSurfacePlaneStorage storage;
+            auto p = ioSurfaceLayout(serialized, &storage);
+            if (!p || capacity < (biPlanar(p->format) ? sizeof(Output) : singleSize)) return bad;
             const auto size = (p->allocSize + page - 1) & ~(page - 1);
             if (last == UINT32_MAX || entries.size() >= 256 ||
                 size + page > maxBytes - charged->load()) return noMemory;
             const auto n = ++last;
             auto& e = entries[n];
+            e.storage = storage;
             if constexpr (requires(uint64_t& a) { guest.sharedSurface(a, size); }) {
                 const auto length = size + 2 * page;
-                if (length <= maxShared && length <= maxBytes - charged->load()) {
+                if (!biPlanar(p->format) && length <= maxShared && length <= maxBytes - charged->load()) {
                     uint64_t address = 0;
                     auto view = guest.sharedSurface(address, length);
                     if (view && address && !(uintptr_t(view.get()) % alignof(Header))) {
@@ -312,10 +444,27 @@ public:
         ++it->second.refs;
         return 0;
     }
+    // Selector 20: volatile is a hint. Preserve pixels, seed and GPU ownership
+    // across state changes. Empty would require discarding every resident copy.
+    uint32_t setPurgeable(uint32_t n, uint32_t requested, uint32_t& previous) {
+        constexpr uint32_t empty = 2, keepCurrent = 3;
+        auto it = entries.find(n);
+        if (it == entries.end() || !it->second.held()) return missing;
+        if (requested > keepCurrent) return bad;
+        if (requested == empty) return unsupported;
+        auto& e = it->second;
+        auto& state = e.shared ? e.header()->purgeability : e.privatePurgeability;
+        previous = uint32_t(requested == keepCurrent ? InterlockedCompareExchange(&state, 0, 0)
+                                                     : InterlockedExchange(&state, LONG(requested)));
+        return 0;
+    }
     // Selector 4 returns the same task's mapping, with another reference.
-    uint32_t lookup(uint32_t n, Output& out) {
+    uint32_t lookup(uint32_t n, Output& out, uint32_t capacity = sizeof(Output)) {
+        auto it = entries.find(n);
+        if (it == entries.end() || !it->second.held()) return missing;
+        if (capacity < (biPlanar(it->second.layout.format) ? sizeof(Output) : singleSize)) return bad;
         if (auto rc = retain(n)) return rc;
-        describe(entries.at(n), n, out);
+        describe(it->second, n, out);
         return 0;
     }
     uint32_t release(auto& guest, uint32_t n) {
@@ -398,8 +547,8 @@ public:
         const uint64_t pitch = uint64_t(width) * 4;
         auto& e = entries.at(id);
         if (e.shared && InterlockedCompareExchange(&e.header()->lock, 1, 0)) return busy;
-        if (e.shared && !transfer(*e.header(), false)) {
-            InterlockedExchange(&e.header()->lock, 0);
+        if (!transfer(e, false)) {
+            if (e.shared) InterlockedExchange(&e.header()->lock, 0);
             return busy;
         }
         auto src = source->backing.get() + p.offset;
@@ -436,7 +585,7 @@ public:
             if (options & ~3ull) return unsupported;
             if (index == 2 && !e.acquire()) return busy;
             if (index == 3 && !e.locked) return bad;
-            if (e.shared && index == 2 && !transfer(*e.header(), false)) {
+            if (index == 2 && !transfer(e, false)) {
                 e.unlock();
                 return busy;
             }
@@ -452,7 +601,7 @@ public:
                     return error;
                 }
             }
-            if (e.shared && index == 3 && !(options & 1) && !transfer(*e.header(), true)) return busy;
+            if (index == 3 && !(options & 1) && !transfer(e, true)) return busy;
             put(state, 12, seed);
             if (index == 3) e.unlock();
             return 0;

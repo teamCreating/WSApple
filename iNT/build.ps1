@@ -1,10 +1,10 @@
 #requires -Version 7.0
 [CmdletBinding()]
-param([switch]$Test, [switch]$NativeArm64, [switch]$Arm64, [string]$Sysroot, [switch]$Library, [switch]$SystemGpu)
+param([switch]$Test, [switch]$NativeArm64, [switch]$Arm64, [string]$Sysroot, [switch]$Library, [switch]$SystemGpu, [switch]$Launcher)
 $ErrorActionPreference = 'Stop'
 Push-Location $PSScriptRoot
 try {
-    if ($NativeArm64 -and ($Test -or $Library -or $SystemGpu -or $Sysroot)) {
+    if ($NativeArm64 -and ($Test -or $Library -or $SystemGpu -or $Sysroot -or $Launcher)) {
         throw "Use -NativeArm64 alone to build the standalone Windows ARM64 host and UIKit runtime."
     }
     if ([System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture -eq 'Arm64') {
@@ -37,19 +37,38 @@ try {
         Invoke-BuildTool uv venv --python 3.13 .venv
     }
     Invoke-BuildTool uv pip install --python .venv/Scripts/python.exe ziglang==0.14.1
-    if ($Test -or $Sysroot -or $Library -or $NativeArm64) {
+    if ($Test -or $Sysroot -or $Library -or $NativeArm64 -or $Launcher) {
         Invoke-BuildTool uv pip install --python .venv/Scripts/python.exe Pillow==13.0.0
     }
     $packages = '.venv/Lib/site-packages'
     $zig = "$packages/ziglang/zig.exe"
     New-Item -ItemType Directory -Force build | Out-Null
     if ($SystemGpu) {
+        # Package the workspace GPU bridge with the system host. An explicit
+        # WSM_REIMS_DLL remains an external runtime override.
+        $workspaceBridge = Join-Path $PSScriptRoot '../wsm/target/wsm-vgpu/release/wsm_reims.dll'
+        if (!$env:WSM_REIMS_DLL -and (Test-Path -LiteralPath $workspaceBridge -PathType Leaf)) {
+            Copy-Item -LiteralPath $workspaceBridge -Destination build/wsm_reims.dll
+        }
         if (!$Sysroot) { Invoke-BuildTool .venv/Scripts/python.exe tests/gpu_bundle.py }
         if ($Test) {
-            if (!$env:WSM_REIMS_DLL) { throw 'Set WSM_REIMS_DLL to the absolute path of wsm_reims.dll' }
+            if (!$env:WSM_REIMS_DLL -and !(Test-Path -LiteralPath build/wsm_reims.dll -PathType Leaf)) {
+                throw 'Build the workspace GPU bridge or set WSM_REIMS_DLL to its absolute path.'
+            }
             foreach ($testName in 'system_gpu', 'system_gpu_panel') {
                 Invoke-BuildTool $zig c++ -target x86_64-windows-gnu -std=c++20 -O2 -Wall -Wextra -municode "tests/$testName.cpp" -luser32 -lole32 -luuid -o "build/$testName.exe"
-                Invoke-BuildTool "./build/$testName.exe"
+                if ($testName -eq 'system_gpu_panel' -and !$env:WSM_REIMS_DLL) {
+                    # This test also exercises the standalone application API,
+                    # which still requires an explicit bridge.
+                    try {
+                        $env:WSM_REIMS_DLL = (Resolve-Path -LiteralPath build/wsm_reims.dll).Path
+                        Invoke-BuildTool "./build/$testName.exe"
+                    } finally {
+                        $env:WSM_REIMS_DLL = $null
+                    }
+                } else {
+                    Invoke-BuildTool "./build/$testName.exe"
+                }
             }
         }
     }
@@ -66,6 +85,20 @@ try {
             $pollTest = "build/$architecture/unicorn_budget.exe"
             Invoke-BuildTool $zig cc -target $target -O2 -Wall -Wextra "-Ibuild/$architecture/include" tests/unicorn_budget.c "build/$architecture/unicorn.a" -o $pollTest
             Invoke-BuildTool "./$pollTest"
+            if ($architecture -eq 'x64') {
+                $registrationTest = "build/$architecture/unicorn_launchd.exe"
+                Invoke-BuildTool $zig c++ -target $target -std=c++20 -O2 -Wall -Wextra -Isrc "-Ibuild/$architecture/include" tests/unicorn_launchd.cpp "build/$architecture/unicorn.a" -o $registrationTest
+                Invoke-BuildTool "./$registrationTest"
+                $svcTest = "build/$architecture/unicorn_svc.exe"
+                Invoke-BuildTool $zig cc -target $target -O2 -Wall -Wextra "-Ibuild/$architecture/include" tests/unicorn_svc.c "build/$architecture/unicorn.a" -o $svcTest
+                Invoke-BuildTool "./$svcTest"
+                $resultTest = "build/$architecture/unicorn_svc_result.exe"
+                Invoke-BuildTool $zig cc -target $target -O2 -Wall -Wextra "-Ibuild/$architecture/include" tests/unicorn_svc_result.c "build/$architecture/unicorn.a" -o $resultTest
+                Invoke-BuildTool "./$resultTest"
+                $branchTest = "build/$architecture/unicorn_indirect.exe"
+                Invoke-BuildTool $zig cc -target $target -O2 -Wall -Wextra "-Ibuild/$architecture/include" tests/unicorn_indirect.c "build/$architecture/unicorn.a" -o $branchTest
+                Invoke-BuildTool "./$branchTest"
+            }
         }
     }
     if (!$NativeArm64) { Build-TranslatedHost x64 x86_64-windows-gnu build/iuwp.exe }
@@ -76,7 +109,7 @@ try {
         Invoke-BuildTool $zig c++ -target aarch64-windows-gnu @desktop -DIUWP_NATIVE_BACKEND -Isrc ../engines/ios/native.cpp -lws2_32 -liphlpapi -lcrypt32 -o build/iuwp-native-arm64.exe
         if (!$NativeArm64) { Build-TranslatedHost arm64 aarch64-windows-gnu build/iuwp-arm64.exe }
     }
-    if ($Test -or $Sysroot -or $Library -or $NativeArm64) {
+    if ($Test -or $Sysroot -or $Library -or $NativeArm64 -or $Launcher) {
         Invoke-BuildTool $zig cc -target aarch64-ios -c -O2 -ffreestanding -mno-red-zone -fno-stack-protector src/guest/present.c -o build/submit.o
         foreach ($unit in 'snapshot', 'touch', 'keyboard') {
             Invoke-BuildTool $zig clang -target arm64-apple-ios17.0 -isystem "$packages/ziglang/lib/include" -c -O2 -ffreestanding -mno-red-zone -fno-stack-protector "third_party/ioswine/$unit.m" -o "build/$unit.o"
@@ -130,6 +163,8 @@ try {
         Invoke-BuildTool ./build/inbox.exe
         Invoke-BuildTool $zig c++ -std=c++20 -O2 -Wall -Wextra -Ithird_party/idroid tests/mutations.cpp -lntdll -lbcrypt -o build/mutations.exe
         Invoke-BuildTool ./build/mutations.exe
+        Invoke-BuildTool $zig c++ -std=c++20 -O2 -Wall -Wextra -municode -Isrc -Ithird_party/idroid tests/firmware_index.cpp -lbcrypt -o build/firmware-index.exe
+        Invoke-BuildTool ./build/firmware-index.exe
         Invoke-BuildTool $zig c++ -std=c++20 -O2 -Wall -Wextra -Ithird_party/idroid tests/volume.cpp -lntdll -o build/volume.exe
         Invoke-BuildTool ./build/volume.exe
         Invoke-BuildTool $zig c++ -std=c++20 -O2 -Wall -Wextra -Ithird_party/idroid tests/flock.cpp -o build/test-flock.exe

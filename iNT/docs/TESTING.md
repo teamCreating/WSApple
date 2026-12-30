@@ -47,7 +47,7 @@
 
 `$bootRoot` 指向包含原版 `/sbin/launchd`、`/usr/lib/dyld` 和启动所需系统服务的完整只读固件目录。x64 的原版启动回归使用已有 WSM 桥，关闭来宾网络，在本次总报告的 `original-boot/var` 创建可写卷。`original-boot/boot.json` 记录实际宿主摘要、固件 launchd UUID、预算、进程退出码和早期检查点结果。原始输出保存在同目录。只跑原版启动时，可直接调用 `tests/userspace.py` 并传入 `--evidence-dir`、`--timeout-ms 180000` 和 `--instruction-limit 1500000000`。完整桌面启动另由实际服务与图形会话的证据验收。
 
-默认 System Mode 进程预算为 9，包含 PID 1。测试较大进程树时可给统一入口传入 `-BootProcessLimit 16`，或给原版启动探针和宿主传入 `--boot-process-limit 16`。有效范围为 2 到 64。预算减去 PID 1 后成为 Windows Job 的并发进程上限，客体父子进程通过 `kern.maxproc` 读取同一会话预算。报告的 `bootProcessLimit` 记录是否显式给了上限。[Windows Job 进程上限](https://learn.microsoft.com/windows/win32/api/winnt/ns-winnt-jobobject_basic_limit_information)
+默认 System Mode 进程预算为 9，包含 PID 1。测试较大进程树时可给统一入口传入 `-BootProcessLimit 16`，或给原版启动探针和宿主传入 `--boot-process-limit 16`。Phase 5A 采集和宿主支持 2 到 224。预算减去 PID 1 后成为 Windows Job 的并发进程上限，客体父子进程通过 `kern.maxproc` 读取同一会话预算。报告的 `bootProcessLimit` 记录是否显式给了上限。[Windows Job 进程上限](https://learn.microsoft.com/windows/win32/api/winnt/ns-winnt-jobobject_basic_limit_information)
 
 使用 `--evidence-dir` 时，`boot.json` 的 `observedMilestones` 按实际检查顺序保留已完成检查点。`spawnDiagnostics` 按已记录的拒绝原因、扩展编号和子进程表饱和比例列出计数，可随原始日志比较不同引导设置。每个计数对应一次日志事件，常驻服务的就绪状态需另有客体验收证据。
 
@@ -80,6 +80,55 @@ $guestModel = Read-Host 'Guest device, board and iOS build'
 ```
 
 在 WSApple 根目录用 `./build.ps1 -Target iNT -Bridge` 配套构建 x64 宿主和私有桥。`$bootRoot` 应包含 SpringBoard、backboardd、原始 launchd.plist、账户和组文件及配套系统服务。每次使用固件目录外的新输出目录。
+
+#### 窗口与 GPU
+
+在根目录执行 `./build.ps1 -Target iNT -Bridge -SystemGpu` 构建带系统 Metal 插件的宿主。未指定 `WSM_REIMS_DLL` 时，构建会将已生成的 `wsm/target/wsm-vgpu/release/wsm_reims.dll` 放到宿主旁。窗口启动时优先使用 `WSM_REIMS_DLL` 指定的绝对路径，再查找宿主同目录的 `wsm_reims.dll`。独立应用和无窗口模式仍需显式配置 GPU。
+
+在采集日志中查看 `system-gpu adapter=` 和 `scanout=1`。进程预算超过 64 的窗口还会检查 `boot-gpu-probe clear=1`。桥接、插件或探测失败时记录原因并使用 CPU。GPU 探测成功只证明清屏和读回可用。确认真实送显还要检查合成器的 `system-scanout` 和对应的 `system-paint`。
+
+#### iDroid 服务配置
+
+从根目录离线生成本机固件的服务清单。此命令不启动客体，输出目录必须是新路径。
+
+```powershell
+./iNT/.venv/Scripts/python.exe -B iNT/tests/idroid_services.py $bootRoot --output ./build/ios-service-plan
+```
+
+规则来自 [iDroid f8799cc](../third_party/idroid/README.md)。`idroid-services.json` 列出每组标签、固件未包含的标签和任务条数。`idroid-jobs.plist` 是便于检查的独立任务字典。`idroid-services.tsv` 是宿主读取的启动策略。原有固件和独立签名保持不变。
+
+| 本机 24C69 的 738 条任务定义 | 条数 | 处理方式 |
+| --- | ---: | --- |
+| 核心服务 | 38 | 保留固件配置，包括 SpringBoard、runningboardd、lsd 等 |
+| chronod | 1 | 保留原有启动触发 |
+| remindd、mobiletimerd | 2 | 保留 RunAtLoad，去掉 KeepAlive 和 LaunchEvents |
+| 按需处理 | 534 | 保留 Mach 服务，移除主动触发，weatherd 和 osanalyticshelper 保留 LaunchEvents |
+| 移除 | 163 | 清单有 163 个独立标签，命中 161 个，两个标签各有两条记录 |
+
+日常启动默认使用 iDroid。给 `./wsapple.ps1 ios --boot` 追加 `--sysroot $bootRoot --system-data $idroidData --boot-process-limit 192`。首次使用新路径或空目录，后续只能复用已标记的独立卷。192 仅为该设备的测试预算。
+
+iDroid 默认跳过 Setup，关闭客体锁屏，由 SpringBoard 直接进入主屏幕。准备器在独立数据卷写入 `com.apple.purplebuddy.plist` 的完成标记和 `ForceNoBuddy`，在 `Managed Preferences/mobile/com.apple.springboard.plist` 设置 `SBDontLockEver`。日常入口会同步这些标记，保留已有语言、地区和迁移记录。新卷默认使用 `en-US` 和 `en_US`。这些设置不影响 Windows 锁屏。
+
+Phase 5A 新卷也默认使用 iDroid 和 `skip-setup`。报告中的 `preparedIdroidHome` 和 `preparedSkipSetup` 表示本次已准备偏好，实际显示仍需查看窗口。完整设置向导使用独立新卷和 `--service-profile full --boot-mode manual`。单独指定 `--boot-mode manual` 会保留 iDroid 的精简服务，仅用于诊断。完整服务验收可在 `./test.ps1 -Suite Phase5A-iOS` 采集时指定 `-ServiceProfile full`。精简配置不参与完整服务验收。显式的 `--disable-missing-jobs` 仍使用独立诊断清单，不能与显式的 `--service-profile idroid` 混用。
+
+新卷在 `iUWP/ios-boot-mode` 记录选择。日常入口复用 `manual` 或 `diagnostic-home` 卷时保留原有向导和锁屏状态。旧版已标记 iDroid 卷缺少模式文件时，日常入口继续按默认主屏配置同步。日常入口也会恢复缺失的服务覆盖项，清理上游已重新启用的旧禁用项。`--boot-mode reuse-data` 仅检查原有配置，不补写。报告的 `idroidVolumeMode` 是创建时的模式，历史卷可能为 `null`。`idroidSetupFlags` 列出启动前实际存在的布尔值，空字典表示没有读到这些标记。
+
+iDroid 在托管全局偏好中补齐 `CAEnableDeepFramebuffer=false` 和 `com.apple.arkit.planeEstimation.mlOnANEDevices=false`，保留已有选择。托管 `com.apple.coreanimation.plist` 设置 `CAEnableMedina=false`。默认主屏模式还会清理旧版强制纯色时钟和灵动岛填充选项。新卷准备容器、缓存、日志和空的 `keybags/persona.kb` 用户清单，保留已有 persona。固件提供 UTC 数据且客体尚未设置本地时区时，会话用虚拟链接提供 UTC。不会在 Windows 创建符号链接。
+
+**Windows 注册流程**　原版加载器校验原始清单和独立签名。iDroid 准备器生成 `iNT-iPhone-2` 策略，按字典完整路径和 Label 记录删除项。新策略需要重新构建宿主。旧版 `iNT-iPhone-1` 文件仍可用，只执行启动限制。完整服务配置不安装注册策略。
+
+- 仅在通过身份检查的 PID 1 中启用。翻译执行器核对 24C69 的 launchd UUID、取得 `LaunchDaemons` 字典的位置及四个 libxpc 导入入口。原版 launchd 完成解码并持有字典后，先核对全部目标定义、标签和键，再通过[客体 XPC 字典接口](https://developer.apple.com/documentation/xpc/xpc_dictionary_set_value(_:_:_:))删除并逐项回读。原始清单、签名和代码保持不变。
+- 删除禁用任务及按需任务的主动触发。只对 `com.apple.spaceattributiond` 移除 `_LimitLoadToDeviceTree`，只对 `com.apple.fitcore` 去掉 `MachServices/com.apple.aps.seymour`，保留其余端点。24C69 预期修改 523 条定义，其中整项移除 163 条。保留 575 条定义，实际启动数由 launchd 决定。
+- `servicePlan.registrationPlan` 是准备器计划。`serviceRegistration.status` 为 `applied` 才表示执行器已回读确认，`ready` 仅表示找到匹配位置，`unobserved` 表示缺少运行证据。`hardwareRejectedServices` 记录 launchd 导入时明确返回错误 138 的服务和第一条日志行号。
+- 版本不支持（`unsupported`）或写入前核对失败（`mismatch`）时保留原字典，沿用 `posix_spawn` 限制。旧路径只延后能确认的主动触发，受监视端口有消息时放行，按标签计入 `servicePolicyDemand`。注册成功后关闭这项延后，保留禁用项拦截。若删除后回读仍有该键，停止本轮，避免部分配置被发布。
+
+`iNT/build.ps1 -Test` 中的 x64 注册夹具使用模拟 XPC 返回值。单独运行 `iNT/build/x64/unicorn_launchd.exe <策略.tsv> <固件目录>/sbin/launchd` 可离线检查该版本的调用位置并输出删除明细，不启动 iOS。
+
+检查 `phase5a.json` 中的 `servicePolicyActivations`。值为 `24C69` 表示匹配到已支持的布局，`unsupported` 表示只执行禁用清单。按服务查看 `servicePolicyRemoved`（拒绝）、`servicePolicyDeferred`（延后）和 `servicePolicyUnresolved`（原因未确定而放行）。这些字段按请求计数，同一服务可能重复请求。`ignoredServiceOverrides` 记录 launchd 忽略的禁用覆盖。
+
+精简配置自动启用 `--idle-exit`。PID 1 依照进程数、空闲时长和内存压力分配退出请求。Worker 在等待点复核忙闲、消息、角色及断言，退出后仍由父进程 wait4 回收。查看 `idleExitRequests` 和 `idleExitReaps` 区分退出请求和实际回收。
+
+#### 完整服务采集
 
 ```powershell
 ./iNT/.venv/Scripts/python.exe -B iNT/tests/phase5a.py $bootRoot --host iNT/build/iuwp.exe `
@@ -214,7 +263,7 @@ SpringBoard 也会发出 92 字节的同步 `0x9c42`，在消息头指定一次�
 
 在 24C69 上，`iNT/tools/firmware/phase5a.paths` 是已有系统根及 `uikit.paths`、`home.paths` 以外的补充清单，含设备服务、SpringBoard 资源、原版 Spotlight 和“设置”。`-paths` 只提取目录顶层普通文件，此清单没有覆盖整套固件。可用 `$files = Get-Content iNT/tools/firmware/phase5a.paths` 及 `./build/iuwp-firmware.exe -paths -out build/ios-5a-extra $ipsw @files` 提取到新的临时目录，再按相对路径补充同一版本的只读测试根。另从同版 OS Cryptex 补充 `pkd` 依赖的 `PlugInKitDaemon` 二进制：`./build/iuwp-firmware.exe -device d27ap -volume 'Cryptex1,SystemOS' -paths -out build/ios-5a-extra/System/Cryptexes/OS $ipsw System/Library/PrivateFrameworks/PlugInKitDaemon.framework`。若 backboardd 在查询 `com.apple.wirelessperception.session` 后等待，检查 user/501 域的 wirelessperceptiond 是否真正启动并返回消息。加入该可执行文件后需使用新的诊断目录，避免沿用缺失任务清单。
 
-`--prepare-log-dirs` 在新卷创建 `db/diagnostics`、`db/uuidtext`、`log/com.apple.xpc.launchd` 和 `logs`。`--prepare-user-dirs` 创建空的 `root/Library/Preferences`、`mobile/Library/MobileContainerManager`、`mobile/Library/Caches`、`boot`、`keybags`、`run` 和 `tmp`。由 launchd 自行创建 utmpx，移动用户的偏好目录仍交给原版服务创建。容器管理服务有时早于 SpringBoard 启动，需有缓存父目录才能创建自己的子目录。由客体生成容器、应用索引、测试会话和 persona 清单。虚拟数据卷使用宿主文件系统，没有 iOS 硬件加密。只用于隔离的测试数据。报告记录目录和私有桥摘要。原始日志、数据卷和固件留在本机。
+`--prepare-log-dirs` 在新卷创建 `db/diagnostics`、`db/uuidtext`、`log/com.apple.xpc.launchd` 和 `logs`。`--prepare-user-dirs` 创建 `root/Library/Preferences`、`mobile/Library/MobileContainerManager`、`mobile/Library/Caches`、`boot`、`keybags`、`run` 和 `tmp`。iDroid 新卷自动执行这两项，完整服务卷按参数选择。由 launchd 自行创建 utmpx。容器管理服务有时早于 SpringBoard 启动，需有缓存父目录才能创建自己的子目录。由客体生成容器、应用索引和测试会话。虚拟数据卷使用宿主文件系统，没有 iOS 硬件加密。只用于隔离的测试数据。报告记录目录和私有桥摘要。原始日志、数据卷和固件留在本机。
 
 排查 LaunchServices 时先核对 `ContainerManagerCommon.framework/User.plist` 及同目录引用的配置。24C69 上缺少配置会使容器服务返回错误 149，lsd 随后因取不到用户容器而中止。若容器服务进入 ICU 后在 libc++abi 的 LDRAA 指令中断，请重新运行构建脚本并执行 `tests/cache.py Cache.test_auth_page`，确认使用了配套的 Unicorn 和客体探针。
 
@@ -223,3 +272,19 @@ SpringBoard 也会发出 92 字节的同步 `0x9c42`，在消息头指定一次�
 - `firstBootReadiness`：列出 13 项首次启动关键服务（含 `SpringBoard`、`backboardd`、`runningboardd`、`lsd`、`containermanagerd`、`usermanagerd`、`keybagd`、`applekeystored`、`configd`、`distnoted`、`profiled`、`budd`）的核验状态、AppleKeyStore 缺失/查找记录、`keybagd` 直接初始化退出码、`lsd` 缓存索引应用，以及基于真实资源与场景事件的界面状态分类（`no-frame`、`welcome-coversheet`、`passcode-gate`、`setup-onboarding`、`app-active-or-home`、`unknown`）。其下的 `setupLifecycle` 分别核对 Setup 的冷启动预热（`warmupReady`）、欢迎层下后台化（`backgroundedUnderLock`、`detached9d0b`、`suspendRequested`/`suspendSucceeded`）、上滑后重返前台（`postSwipeReactivated`，要求无密码页资源加载且具备上滑后的直接 IPC、QuartzCore 同步/提交与新送显）以及 RunningBoard 看门狗 `0x8badf00d` 终止（`watchdogDetected`）。
 - `settingsRoundTrip`：独立追踪“设置”（`com.apple.Preferences`）的往返阶段——前置条件（`lsdIndexed`、`iconStateLocated`，同时识别 `NSIRD_SpringBoard_*` 临时目录原子保存）、启动及首帧 QuartzCore 同步与送显（`launched`、`firstFrameSynced`）、上滑返回主屏与后台化证据（`returnedToHome`），以及再次激活（`reactivated`），并严格区分同 PID/版本恢复的 `warm` 与重新 `posix_spawn` 的 `cold-relaunch`；任一阶段缺失、顺序颠倒、看门狗 `0x8badf00d` 或进程崩溃均判定未通过。
 - `exitClassification`：优先解析宿主在 `--trace` 下输出的结构化 `boot-shutdown reason=... exit=...` 记录，兼容旧日志的 `runtimeExitCode`/`timedOut`/`runtimeDiagnostic`，明确区分正常退出（`window-close`、`guest-exit`、`clean-exit`）与 125 各类原因（`budget-timeout`、`instruction-budget`、`no-frame`、`guest-abort`、`critical-child`、`runtime-error-125`、`collector-timeout`）。
+
+### Phase 5A 低频启动诊断
+
+使用同一份 x64 宿主，在原有 phase5a.py 采集参数后增加 `--boot-metrics`。默认仍采集完整 `--trace`。低频模式仅在宿主环境启用 `IUWP_BOOT_METRICS=1` 和 `IUWP_PROFILE_TRANSLATION=1`，清除额外的逐 PC 和路由采样开关。不会向客体注入这些变量。每次使用独立的新证据目录和新数据卷。
+
+运行 `python iNT/tests/boot_timing.py <证据目录>` 可读取 launchdFirstTick、workerMilestones、workerLoads、cpuSamples 和 launchServices。以 launchdFirstTick 为参考，将客体 tick 差乘时钟除数再除以 24000000 得到宿主秒数。每个映像的首次时钟只说明执行已到达该采样点。创建返回与子进程可以交错，挂起时间也可能计入。低频诊断每个 lsd 映像最多记录 2048 条不同清单路径。只有首次成功打开计入额度，旧日志仍按首次时间去重。触顶标记 manifestLimitReached，分配失败时仅停止采样并标记 manifestAllocationFailed。extensionTicks 同时接受 ExtensionKit 下的直接扩展和 24C69 使用的 ExtensionKit/Extensions 目录中的直接扩展，不统计包内嵌套插件。不要把缺样计作零，或将清单访问计作索引发布。
+
+在 workerMilestones 的每条 spawns 记录里，stages 以宿主壁钟微秒列出成功创建的各阶段。按顺序为路径解析和打开、映像读取及策略检查、身份和 IPC 等启动数据准备、标准流复制及独立日志创建、继承属性及命令行配置、CreateProcessW、绑定及发布。挂起启动不含后续恢复等待。各段含调度等待，不能当成 CPU 用时。旧记录没有 stages，残缺的分段行不参与统计。
+
+可单独使用 `--boot-cpu-headroom` 试验普通服务模拟线程的处理器分配。默认关闭。当前只在无已有亲和性限制的 8 逻辑处理器 x64 宿主上，对扩展 D27AP 启动中 launchd 的普通直属服务模拟线程使用逻辑处理器 1–7。保留 Windows、IPC、代理、前台应用和已验证的建库服务使用全部处理器的能力。经路径、签名和凭据核验的 MobileGestaltHelper 和 usermanagerd 在此模式下按建库服务调度。离开映像时恢复原线程掩码，不改变进程优先级类。报告中的 bootCpuHeadroomRequested 和 bootIpcReserveRequested 只表示请求开关，完整追踪的 boot-cpu-headroom applied=1 才表示该线程实际启用。使用相同构建、新卷和相同采集模式复测，分别比较服务就绪、进程总数及实际界面响应。
+
+此模式省略逐调用身份和输入证据，phase5a.json 的 evidenceMode 为 metrics。boot_acceptance.py 不接受它作为图形或整机验收。正式测量请移除该选项，以新卷复测。
+
+### Phase 5A 首次 IPC 连接实验
+
+构建当前 `iuwp_phase3.dll`，在启动采集器的宿主进程环境设置 `IUWP_BOOT_IPC_RESERVE=1`。默认关闭。只在 PID 1 的本地桥保留最多 8 个已完成启动、尚未获分配的线程，每个线程最多承担一条私有管道。空位不足回退直接创建。对照时使用相同二进制、采证级别和独立新卷，关闭实验可将值设为 0。这个开关与低频计时相互独立，不能通过客体 `--system-env` 启用。

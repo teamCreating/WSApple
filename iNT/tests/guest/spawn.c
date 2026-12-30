@@ -173,6 +173,9 @@ static int registered_memory(long pid, const char *mode) {
     enum { page = 16384, masked_rw = 0x43, vm_share = 0x400000, rpc = 19 | (21 << 8) };
     unsigned task = call(-28, 0, 0, 0, 0, 0, 0), reply = call(-26, 0, 0, 0, 0, 0, 0);
     if (pid != 1) {
+        // The initial spawn inherits the parent's umask. Both execve
+        // replacements retain the child's new mask without changing PID 1.
+        if (call(60, 0077, 0, 0, 0, 0, 0) != (same(mode, "SPAWN_MEMORY=1") ? 0027 : 0077)) return 82;
         unsigned lookup[32] = {rpc, 24, task, reply, 0, 3404};
         if (call(-31, (word)lookup, 3, 24, sizeof lookup, reply, 0) || lookup[5] != 3504 ||
             lookup[6] != 3 || lookup[9] != (17 << 16) || lookup[10] || lookup[13]) return 71;
@@ -219,10 +222,12 @@ static int registered_memory(long pid, const char *mode) {
     actions[4] = task;
     if (spawn(&child, "/sbin/spawn-child", desc, args, env) != -45) return 81;
     actions[4] = entry[7];
+    if (call(60, 0027, 0, 0, 0, 0, 0) != 0022) return 82;
     if (spawn(&child, "/sbin/spawn-child", desc, args, env)) return 76;
     if (call(7, child, (word)&status, 0, 0, 0, 0) != child) return 77;
     if (status) return status >> 8 ? status >> 8 : 78;
     if (data[1] != 0x87654321) return 79;
+    if (call(60, 0022, 0, 0, 0, 0, 0) != 0027) return 82;
     return 0;
 }
 
@@ -345,7 +350,7 @@ static int read_proc_snapshot(unsigned pid, const char *command, struct proc_sna
 static int exec_probe(long pid, int argc, char **argv, char **envp, char **apple) {
     enum { append = 0x8, cloexec = 0x1000000, clofork = 0x8000000 };
     const int spawn_exec = envp[1] && same(envp[1], "EXEC_IMPL=spawn");
-    const char *record = "/var/exec-proc-identity";
+    const char *record = spawn_exec ? "/tmp/exec-proc-identity" : "/var/run/exec-proc-identity";
     if (envp[1] && (!spawn_exec || envp[2])) return 34;
     if (pid == 1) {
         unsigned child, status;
@@ -354,10 +359,21 @@ static int exec_probe(long pid, int argc, char **argv, char **envp, char **apple
         struct proc_snapshot self, before;
         if (!read_proc_snapshot(1, "launchd", &self)) return 83;
         // The child's first open should reuse this descriptor after spawn.
+        // Suspend before registering so both execve and SETEXEC are observed
+        // even when the replacement exits immediately. Reap before enabling.
+        unsigned attrs[64] = {0x80};
+        word desc[18] = {sizeof attrs, (word)attrs};
         if (call(5, (word)"/dev/null", 1 | clofork, 0, 0, 0, 0) != 3 ||
-            spawn(&child, "/sbin/spawn-child", 0, args, env) || child != 2) return 31;
+            spawn(&child, "/sbin/spawn-child", desc, args, env) || child != 2) return 31;
+        struct proc_event watch = {child, -5, 1 | 8, 0, 123, 0xe4000000, 0, -1, {0}}, event;
+        if (register_worker() < 0 || poll_exit(&watch, &event) ||
+            call(37, child, 19, 0, 0, 0, 0)) return 106;
         if (call(7, child, (word)&status, 0, 0, 0, 0) != child) return 32;
         if (status != (43 << 8)) return status >> 8 ? status >> 8 : 42;
+        watch.flags = 4;
+        if (poll_exit(&watch, &event) != 1 || event.ident != child || event.filter != -5 ||
+            event.udata != 123 || event.flags != (0x8000 | 16 | 32) || event.fflags != 0xa4000000 ||
+            event.data != status || poll_exit(0, &event)) return 107;
         if (call(7, -1, (word)&status, 1, 0, 0, 0) != -10) return 33;
         long fd = call(5, (word)record, 0, 0, 0, 0, 0);
         if (fd < 0 || call(3, fd, (word)&before, sizeof before, 0, 0, 0) != sizeof before ||
@@ -368,7 +384,29 @@ static int exec_probe(long pid, int argc, char **argv, char **envp, char **apple
     // Both execve and SETEXEC must retain the launch credentials.
     if (pid != 2 || call(39, 0, 0, 0, 0, 0, 0) != 1 ||
         call(24, 0, 0, 0, 0, 0, 0) || call(47, 0, 0, 0, 0, 0, 0)) return 34;
+    int disk[] = {0, 0, 3};
     if (same(envp[0], "EXEC_PROBE=before")) {
+        unsigned thread = call(-27, 0, 0, 0, 0, 0, 0), reply = call(-26, 0, 0, 0, 0, 0, 0);
+        unsigned query[128] = {19 | (21 << 8), 36, thread, reply, 0, 3614, 0, 1, 0x22};
+        if (call(-31, (word)query, 3, 36, sizeof query, reply, 0) ||
+            query[5] != 3714 || query[1] != 424 || query[6] != 32 || query[104] != 1 || query[105])
+            return 125;
+        for (unsigned i = 0; i < 32; ++i)
+            if (query[7 + 3*i] || query[9 + 3*i] != (17 << 16)) return 126;
+        unsigned invalid[128] = {19 | (21 << 8), 36, thread, reply, 0, 3614, 0, 1, 1};
+        if (call(-31, (word)invalid, 3, 36, sizeof invalid, reply, 0) || invalid[8] != 4) return 127;
+        int pair[2], enabled = 1;
+        char byte;
+        if (call(135, 1, 1, 0, (word)pair, 0, 0) ||
+            call(54, pair[1], 0x8004667e, (word)&enabled, 0, 0, 0) ||
+            call(3, pair[1], (word)&byte, 1, 0, 0, 0) != -35 ||
+            output(pair[0], "x", 1) != 1 || call(3, pair[1], (word)&byte, 1, 0, 0, 0) != 1 || byte != 'x' ||
+            call(133, pair[0], (word)"y", 1, 0, (word)&byte, 1) != -78 ||
+            call(133, pair[0], (word)"y", 1, 0, 0, 0) != 1 ||
+            call(29, pair[1], (word)&byte, 1, 0, 0, 0) != 1 || byte != 'y' ||
+            call(6, pair[0], 0, 0, 0, 0, 0) || call(6, pair[1], 0, 0, 0, 0, 0) ||
+            call(97, 2, 1, 0, 0, 0, 0) != -78) return 121;
+        if (call(322, 2, (word)disk, 0, 0, 0, 0)) return 122;
         char *args[] = {"custom argv0", "new argument", 0};
         char *env[] = {"EXEC_PROBE=after", envp[1], 0};
         if (argc != 1 || !same(argv[0], "before") ||
@@ -383,6 +421,7 @@ static int exec_probe(long pid, int argc, char **argv, char **envp, char **apple
             call(48, 3, (word)&mask, 0, 0, 0, 0)) return 44;
         if (call(5, (word)"/dev/null", 1 | append | clofork, 0, 0, 0, 0) != 3 ||
             call(5, (word)"/dev/null", 1 | cloexec, 0, 0, 0, 0) != 4) return 36;
+        if (call(12, (word)(spawn_exec ? "/tmp" : "/var/run"), 0, 0, 0, 0, 0)) return 88;
         if (spawn_exec) {
             static unsigned attr[64] = {0x4040}; // SETEXEC | CLOEXEC_DEFAULT.
             static struct {
@@ -407,6 +446,11 @@ static int exec_probe(long pid, int argc, char **argv, char **envp, char **apple
     }
     if (!same(envp[0], "EXEC_PROBE=after") || argc != 2 || !same(argv[0], "custom argv0") ||
         !same(argv[1], "new argument") || !same(*apple, "executable_path=/sbin/replacement")) return 39;
+    disk[2] = 0;
+    if (call(322, 1, (word)disk, 0, 0, 0, 0) || disk[2] != 3) return 123;
+    disk[2] = 0;
+    if (call(322, 2, (word)disk, 0, 0, 0, 0) ||
+        call(322, 1, (word)disk, 0, 0, 0, 0) || disk[2] != 1) return 124;
     if (output(3, "after", 5) != 5 || output(4, "closed", 6) != -9 ||
         call(92, 3, 3, 0, 0, 0, 0) != (1 | append)) return 40;
     if (spawn_exec) {
@@ -420,7 +464,7 @@ static int exec_probe(long pid, int argc, char **argv, char **envp, char **apple
         call(49, (word)login, sizeof login, 0, 0, 0, 0) || !same(login, "operator") ||
         call(48, 0, 0, (word)&mask, 0, 0, 0) || mask != (1u << 1)) return 45;
     struct proc_snapshot before, after;
-    long fd = call(5, (word)record, 0, 0, 0, 0, 0);
+    long fd = call(5, (word)"exec-proc-identity", 0, 0, 0, 0, 0);
     if (fd < 0 || call(3, fd, (word)&before, sizeof before, 0, 0, 0) != sizeof before ||
         !read_proc_snapshot(2, "replacement", &after) ||
         before.identity.unique != after.identity.unique || before.identity.parent != after.identity.parent ||
@@ -516,6 +560,7 @@ static int exec_identity_probe(long pid, int argc, char **argv, char **envp) {
             ++token[5];
             if (!query_der_impl(1, -3, 3, token)) return 100;
         }
+        if (register_worker() < 0) return 108;
         for (unsigned i = 0; i < 3; ++i) {
             char stage[] = {(char)('0' + i), 0};
             char *args[] = {"before", stage, 0};
@@ -536,7 +581,10 @@ static int exec_identity_probe(long pid, int argc, char **argv, char **envp) {
                 token[5]++;
                 if (call(170, child, 0, (word)&flags, sizeof flags, (word)token, 0) != -3) return 104;
             }
-            if (call(37, child, 19, 0, 0, 0, 0)) return 91;
+            enum { add = 1, remove = 2, enable = 4, disable = 8, clear = 32, dispatch2 = 0x180 };
+            struct proc_event watch = {child, -5, add | disable | clear | dispatch2,
+                                       0x800008ff, 456, 0xe0000000, 0, -1, {0}}, event;
+            if (poll_exit(&watch, &event) || call(37, child, 19, 0, 0, 0, 0)) return 91;
             unsigned image = trusted && i == 2 ? 0 : i;
             int der_error = !trusted ? -22 : tampered && i == 1 ? -85 : 0;
             if (!identity_marker(stage[0], 'c', 0, timer) || !query_identity(child, identity_name(image), trusted) ||
@@ -546,9 +594,29 @@ static int exec_identity_probe(long pid, int argc, char **argv, char **envp) {
                 info[0] != child || info[1] != 1 || !(info[8] & 16) ||
                 !same((char*)(info + 4), image == 0 ? "identity-before" :
                       image == 1 ? "identity-after" : "identity-unsign")) return 105;
+            // The child waits for our marker. A second udata on this same
+            // loop was registered after the attempt and must see no history.
+            struct proc_event late = watch;
+            late.udata = 789;
+            late.flags = add | enable | clear | dispatch2;
+            if (poll_exit(&late, &event)) return 109;
+            late.flags = remove | enable | dispatch2;
+            if (poll_exit(&late, &event)) return 110;
+            // Re-adding the original disabled subscription keeps its boundary.
+            // Missing or rejected images stay on stage zero and signal nothing.
+            watch.flags = add | enable | clear | dispatch2;
+            if (poll_exit(&watch, &event) != (image ? 1 : 0)) return 111;
+            if (image && (event.ident != child || event.filter != -5 || event.udata != 456 ||
+                          event.flags != (clear | dispatch2) || event.data ||
+                          event.fflags != 0x20000000)) return 112;
+            watch.flags = enable | dispatch2;
+            if (poll_exit(&watch, &event)) return 113;
             if (!identity_marker(stage[0], 'p', 1, timer)) return 92;
             if (call(7, child, (word)&status, 0, 0, 0, 0) != child || status ||
                 call(169, child, 0, (word)&status, sizeof status, 0, 0) != -3) return 93;
+            if (poll_exit(0, &event) != 1 || event.ident != child || event.filter != -5 ||
+                event.udata != 456 || event.flags != (dispatch2 | clear | 16 | 0x8000) ||
+                event.fflags != 0x80000000 || event.data || poll_exit(0, &event)) return 114;
         }
         return 0;
     }

@@ -24,12 +24,17 @@ inline std::vector<uint8_t> selectImage(std::vector<uint8_t> bytes) {
 }
 
 inline std::vector<uint8_t> readImage(const fs::path& path) {
-    std::ifstream input(path, std::ios::binary | std::ios::ate);
-    auto size = input.tellg();
-    if (size < 0 || size > std::streamoff(maxMapped))
+    auto handle = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                              nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (handle == INVALID_HANDLE_VALUE)
         throw std::runtime_error("cannot open image or file exceeds memory budget");
-    std::vector<uint8_t> bytes(static_cast<size_t>(size));
-    if (!input.seekg(0).read(reinterpret_cast<char*>(bytes.data()), size))
+    std::unique_ptr<void, decltype(&CloseHandle)> guard(handle, CloseHandle);
+    LARGE_INTEGER size{};
+    if (!GetFileSizeEx(handle, &size) || size.QuadPart < 0 || uint64_t(size.QuadPart) > maxMapped)
+        throw std::runtime_error("cannot open image or file exceeds memory budget");
+    std::vector<uint8_t> bytes(static_cast<size_t>(size.QuadPart));
+    DWORD read = 0;
+    if (size.QuadPart && (!ReadFile(handle, bytes.data(), DWORD(bytes.size()), &read, nullptr) || read != bytes.size()))
         throw std::runtime_error("cannot read image");
     return selectImage(std::move(bytes));
 }

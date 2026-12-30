@@ -9,3 +9,5 @@ __pycache__/
 /.local/
 *.ipsw
 *.ipsw.fcs.pem
+/launcher/bin/
+/launcher/obj/

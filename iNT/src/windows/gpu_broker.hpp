@@ -18,6 +18,7 @@ struct ScanoutBridge : Bridge {
     }
     using Import = uint32_t (*)(void*, HANDLE, uint32_t, uint32_t);
     Import bind = required<Import>("wsm_reims_import_shared_v1");
+    Import bindSrgb = lookup<Import>("wsm_reims_import_shared_srgb_v1");
     uint64_t luid = required<uint64_t(*)()>("wsm_reims_adapter_luid_v1")();
 };
 
@@ -136,13 +137,15 @@ public:
             std::memcpy(&c, box.data, sizeof c);
             return {uint32_t(!bridge.fill(q.width, q.height, q.width * 4, c.red, c.green, c.blue, c.alpha, box.pixels))};
         }
+        auto bindView = q.b == IUWP_GPU_SURFACE_SRGB ? bridge.bindSrgb : bridge.bind;
+        if (q.op == IuwpSurfaceAttachment && !bindView) return {};
         if (q.op == IuwpSurfaceAttachment && !q.key) {
             if (surfaces.size() >= 1024 || allocated + q.bytes() > (512u << 20)) return {};
             Texture t{};
             if (!make(t, q.width, q.height)) return {};
             t.transfer = bridge.bind(transfer.get(), t.handle.get(), q.width, q.height);
             if (!t.transfer) return {};
-            auto name = bridge.bind(client, t.handle.get(), q.width, q.height);
+            auto name = bindView(client, t.handle.get(), q.width, q.height);
             if (!name) {
                 bridge.submit(transfer.get(), IuwpRelease, t.transfer, 0, nullptr, 0, 0, 0, nullptr);
                 return {};
@@ -157,7 +160,7 @@ public:
             auto& t = src->second;
             if (t.width != q.width || t.height != q.height || !ready(t.pending)) return {};
             if (q.op == IuwpSurfaceAttachment)
-                return {bridge.bind(client, t.handle.get(), q.width, q.height), q.key};
+                return {bindView(client, t.handle.get(), q.width, q.height), q.key};
             if (q.op == snapshot) {
                 // Immutable snapshots let a compositor reuse its render target as soon
                 // as this copy completes. Old unclaimed tickets are dropped, never reused.
@@ -174,7 +177,8 @@ public:
             return {bridge.submit(transfer.get(), q.op == upload ? IuwpWriteAspect : IuwpReadAspect,
                                   t.transfer, 0, nullptr, 0, t.width, t.height, box.pixels)};
         }
-        if (q.op == IuwpDrawResident || q.op == IuwpWriteAspect || q.op == IuwpDraw || q.op == IuwpReadAspect)
+        if (q.op == IuwpDrawResident || q.op == IuwpWriteAspect || q.op == IuwpDraw ||
+            q.op == IuwpReadAspect || q.op == IuwpDispatch)
             if (!ready(sequence)) return {};
         if (q.op == IuwpReadAspect) std::memset(box.pixels, 0, q.bytes());
         return {bridge.submit(client, q.op, q.a, q.b, box.data, q.length, q.width, q.height, box.pixels)};

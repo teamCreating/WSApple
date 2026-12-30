@@ -19,6 +19,7 @@
 #include <windows.h>
 
 namespace iuwp {
+enum class GpuMode : uint32_t { full, apps, services };
 struct BootstrapEndpoint;
 struct NotificationEndpoint;
 struct SharedEntry;
@@ -37,6 +38,13 @@ enum class Backend { automatic, native, translated };
 
 struct Mounts {
     Backend backend = Backend::automatic;
+    struct FileLimits {
+        static constexpr uint64_t capacity = 10240;
+        uint64_t soft = 256, hard = capacity;
+        bool valid() const { return soft <= hard && hard <= capacity; }
+    };
+    FileLimits fileLimits{};
+    uint32_t creationMask = 0022;
     struct Membership {
         std::array<uint64_t, 2> ids{};
         std::array<uint32_t, 2> roles{};
@@ -45,6 +53,10 @@ struct Mounts {
         uint32_t threadLimit = 0, role = 0;
         uint32_t crashCount = 0, throttleSeconds = 0;
         uint32_t portSoftLimit = 0, portHardLimit = 0;
+        uint16_t jetsamRelaunchHint = 0;
+        // The active and inactive limits can be equal in size but differ
+        // in enforcement. Explicit host limits default to hard caps.
+        bool activeLimitFatal = true, inactiveLimitFatal = true;
 
         bool setMemoryLimits(int32_t active, int32_t inactive) {
             // Equal defaults keep the existing uncapped behavior. Mixed
@@ -71,7 +83,8 @@ struct Mounts {
         }
     } credentials{};
     bool registeredBootstrap = false, nanoAllocator = false, foregroundApplication = false;
-    bool systemService = false, systemApplication = false;
+    bool systemService = false, systemApplication = false, systemWidget = false;
+    bool managedImage() const { return systemService || systemApplication || systemWidget; }
     bool init = false;
     uint32_t systemPid = 0, systemParent = 0, systemAuditVersion = 0;
     uint32_t launchPersona = 0;
@@ -83,7 +96,10 @@ struct Mounts {
     system_process::IdentityUpdates* systemIdentity = nullptr;
     using Login = std::array<char, 256>;
     Login systemLogin{};
+    bool throttleDisk = false;
     std::vector<BootDescriptor> systemFiles;
+    std::string systemCwd; // Resolved guest directory for in-process exec only.
+    std::string sandboxContainer; // Verified spawn metadata, never a guest HOME string.
     struct Exec {
         std::string path;
         std::vector<std::string> args, env;
@@ -95,6 +111,12 @@ struct Mounts {
         Credentials credentials{};
         bool systemService = false;
         uint32_t bootstrap = 0, registered = 0;
+        FileLimits fileLimits{};
+        uint32_t creationMask = 0022;
+        bool throttleDisk = false;
+        std::string cwd{};
+        bool proxyApplication = false, nanoAllocator = false, proxyWidget = false;
+        std::string appContainer{}, appSigningId{};
     };
     std::function<Result(Exec)> replaceImage;
     struct ExecutionBudget {
@@ -103,7 +125,12 @@ struct Mounts {
     };
     std::shared_ptr<ExecutionBudget> execBudget;
     std::shared_ptr<system_process::Table> systemChildren;
+    GpuMode gpuMode = GpuMode::full;
+    bool cpuCompositor = false;
     uint32_t bootProcessLimit = 0;
+    bool idleExit = false;
+    std::filesystem::path servicePolicy;
+    std::function<bool()> bootMinimized;
     std::shared_ptr<BootstrapEndpoint> systemBootstrap;
     // An explicitly authorized application can inherit one notification service.
     std::shared_ptr<NotificationEndpoint> notificationService;
@@ -122,6 +149,11 @@ struct Mounts {
         std::vector<uint8_t> derEntitlements{};
         bool personaManager = false, personaProcInfo = false, personaReadAll = false;
         std::array<uint8_t, 20> cdHash{};
+        bool necpPolicies = false;
+        // A full buffer without NUL represents an unsupported length. Never
+        // expose a truncated identifier or substitute the signing identifier.
+        using TeamId = std::array<char, 64>;
+        TeamId teamId{};
     };
     Signing signing;
     std::shared_ptr<const codesign::BootTrust> bootTrust;

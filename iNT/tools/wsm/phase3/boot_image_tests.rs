@@ -55,6 +55,71 @@ fn foreground(task: &mut Task, pid: u32) -> Option<(u32, [u32; 4])> {
 }
 
 #[test]
+fn boot_bootstrap_launch_audit_is_read_only_and_generation_bound() {
+    use windows_sys::Win32::System::Threading::{CreateEventW, SetEvent};
+    let mut root = unsafe { Box::from_raw(phase3_boot_root_v3(1, 0, 0, 1)) };
+    let port = root.0.allocate(1).unwrap();
+    assert_eq!(root.0.insert(port, port, 20), 0);
+    let (mut broker, _) = proxy(&mut root, port, 0, 0, 0).unwrap();
+    assert_eq!(phase3_boot_exec(&mut broker, 3), 0);
+    assert_eq!(publish_image(&mut broker, 3, b"service"), 0);
+    let (mut child, _) = worker(&mut root, port, 4);
+    let audit = BootAudit { pid: 4, uid: 501, gid: 501, version: 4 };
+    let bind = |root: &mut Task, pid, version| unsafe {
+        // A manual-reset event models a process handle signalled on exit.
+        let event = CreateEventW(std::ptr::null(), 1, 0, std::ptr::null());
+        assert_eq!(phase3_boot_file_worker_v1(root, pid, version, event), 1);
+        event
+    };
+    let seed = |task: &Task, a: BootAudit| unsafe {
+        phase3_boot_seed_image_v1(task, &a, b"seed".as_ptr(), 4)
+    };
+    assert_ne!(seed(&root, audit), 0);
+    let event = bind(&mut root, 4, 4);
+    assert_ne!(seed(&child, audit), 0);
+    assert_ne!(seed(&root, BootAudit { version: 5, ..audit }), 0);
+    assert_eq!(seed(&root, audit), 0);
+    assert_ne!(seed(&root, audit), 0);
+    assert!(broker.0.launch_task(4, 0).is_err());
+    assert_eq!(phase3_boot_enable_task_name_broker_v1(&mut broker), 0);
+    for pid in [0, 1, 2, u32::MAX] { assert!(broker.0.launch_task(pid, 0).is_err()); }
+    let id = child.0.pid();
+    assert_eq!(broker.0.launch_task(4, 0), Ok((id, audit, vec![])));
+    assert_eq!(broker.0.launch_task(4, 4), Ok((id, audit, b"seed".to_vec())));
+    assert!(broker.0.launch_task(4, 5).is_err());
+    assert_eq!(publish_image(&mut child, 4, b"worker"), 0);
+    assert_eq!(broker.0.launch_task(4, 4), Ok((id, audit, b"worker".to_vec())));
+    assert_eq!(foreground(&mut broker, 4), None);
+    assert_eq!(peer_image(&mut broker, 4, 4, 16), None);
+    assert_eq!(broker.0.last_sender(), 0);
+    assert_eq!(broker.0.last_boot_audit(), None);
+    assert_ne!(unsafe { SetEvent(event) }, 0);
+    assert!(broker.0.launch_task(4, 0).is_err());
+    assert!(broker.0.launch_task(4, 4).is_err());
+    assert_eq!(phase3_boot_exec(&mut broker, 5), 0);
+    assert_eq!(publish_image(&mut broker, 5, b"new"), 0);
+    assert!(broker.0.launch_task(4, 0).is_err());
+}
+
+#[test]
+fn mobile_proxy_needs_first_exec_and_supervisor_approval() {
+    let mut root = unsafe { Box::from_raw(phase3_boot_root_v3(1, 0, 0, 1)) };
+    let port = root.0.allocate(1).unwrap();
+    assert_eq!(root.0.insert(port, port, 20), 0);
+    let (mut child, _) = proxy(&mut root, port, 0, 0, 0).unwrap();
+    assert_eq!(phase3_boot_drop_ids_v1(&mut child, 0, 501), 0);
+    assert_eq!(phase3_boot_drop_ids_v1(&mut child, 501, 501), 0);
+    assert_ne!(phase3_boot_mark_foreground_v1(&root, 2, 501, 501, 2), 0);
+    assert_eq!(phase3_boot_exec(&mut child, 3), 0);
+    assert_ne!(phase3_boot_mark_foreground_v1(&child, 2, 501, 501, 3), 0);
+    assert_ne!(phase3_boot_mark_foreground_v1(&root, 2, 501, 501, 2), 0);
+    assert_eq!(phase3_boot_mark_foreground_v1(&root, 2, 501, 501, 3), 0);
+    assert_ne!(phase3_boot_mark_foreground_v1(&root, 2, 501, 501, 3), 0);
+    assert_eq!(phase3_boot_exec(&mut child, 4), 0);
+    assert_ne!(phase3_boot_mark_foreground_v1(&root, 2, 501, 501, 4), 0);
+}
+
+#[test]
 fn boot_bootstrap_foreground_requires_verified_proxy_exec_and_parent_approval() {
     let mut root = unsafe { Box::from_raw(phase3_boot_root_v3(1, 0, 0, 1)) };
     let port = root.0.allocate(1).unwrap();

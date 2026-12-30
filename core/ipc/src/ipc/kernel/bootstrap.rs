@@ -3,6 +3,102 @@
 //! rights are committed together under the session lock.
 use super::*;
 
+// Called only for a validated full destination while holding the snapshot
+// lock. Process aliases in input order: the last name is checked at wake.
+fn arm_send_watch(watches: &mut BTreeMap<Id, BTreeMap<Id, u32>>,
+                  object: Id, task: Id, name: u32) -> bool {
+    use std::collections::btree_map::Entry;
+    let full = watches.len() >= 4096;
+    let entries = match watches.entry(object) {
+        Entry::Occupied(e) => e.into_mut(),
+        Entry::Vacant(_) if full => return false,
+        Entry::Vacant(e) => e.insert(BTreeMap::new()),
+    };
+    let full = entries.len() >= BOOT_STATUS_LIMIT;
+    match entries.entry(task) {
+        Entry::Occupied(mut e) => {
+            if *e.get() != name {
+                e.insert(name);
+            }
+        }
+        Entry::Vacant(_) if full => return false,
+        Entry::Vacant(e) => { e.insert(name); }
+    }
+    true
+}
+
+#[test]
+fn send_watch_keeps_last_alias_and_existing_slots_at_capacity() {
+    let mut watches = BTreeMap::new();
+    for object in 1..=4096 {
+        assert!(arm_send_watch(&mut watches, object, 1, 10));
+    }
+    assert!(!arm_send_watch(&mut watches, 4097, 1, 10));
+    for task in 2..=BOOT_STATUS_LIMIT as Id {
+        assert!(arm_send_watch(&mut watches, 1, task, 10));
+    }
+    assert!(!arm_send_watch(&mut watches, 1, 9999, 10));
+    for name in [10, 10, 20, 10] {
+        assert!(arm_send_watch(&mut watches, 1, 1, name));
+        assert_eq!(watches[&1][&1], name);
+    }
+    assert_eq!(watches.len(), 4096);
+    assert_eq!(watches[&1].len(), BOOT_STATUS_LIMIT);
+}
+
+// One private pipe worker per boot task. Keep diagnostics off the kernel
+// lock and omit names, object IDs and payloads from the host trace.
+#[derive(Default)]
+struct PollWindow {
+    pid: u32,
+    calls: u32,
+    names: usize,
+    pending: usize,
+    wait_us: u128,
+    held_us: u128,
+    sender_us: u128,
+}
+
+fn poll_start() -> Option<Instant> {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    ENABLED.get_or_init(|| std::env::var("IUWP_PROFILE_TRANSLATION").as_deref() == Ok("1"))
+        .then(Instant::now)
+}
+
+fn record_poll(pid: u32, names: usize, pending: usize, start: Instant, locked: Instant, checked: Instant, end: Instant) {
+    use std::io::Write;
+    thread_local! {
+        static WINDOW: std::cell::RefCell<PollWindow> = Default::default();
+    }
+    WINDOW.with_borrow_mut(|w| {
+        if w.pid != pid {
+            *w = PollWindow { pid, ..Default::default() };
+        }
+        w.calls += 1;
+        w.names += names;
+        w.pending += pending;
+        w.wait_us += (locked - start).as_micros();
+        w.held_us += (end - locked).as_micros();
+        if pending != 0 {
+            w.sender_us += (end - checked).as_micros();
+        }
+        if w.calls == 1024 {
+            // Supervisor spawn records span multiple stderr writes. A Rust
+            // stderr lock cannot serialize against the C runtime.
+            static LOG: std::sync::OnceLock<Option<Mutex<std::fs::File>>> = std::sync::OnceLock::new();
+            if let Some(file) = LOG.get_or_init(|| {
+                let route = std::path::PathBuf::from(std::env::var_os("IUWP_BOOT_ROUTE_FILE")?);
+                std::fs::File::create_new(route.with_file_name("boot-polls.log")).ok().map(Mutex::new)
+            }) {
+                let _ = writeln!(file.lock().unwrap(),
+                    "iUWPBootPoll pid={} calls={} names={} pending={} wait_us={} held_us={} sender_us={}",
+                    pid, w.calls, w.names, w.pending, w.wait_us, w.held_us, w.sender_us);
+            }
+            *w = PollWindow::default();
+        }
+    });
+}
+
 impl Kernel {
     fn validate_boot_audit(state: &State, audit: BootAudit) -> Kr<()> {
         if !(1..=i32::MAX as u32).contains(&audit.pid)
@@ -50,10 +146,13 @@ impl Kernel {
         }
         audit.version = version;
         let proxy = worker.boot_proxy;
+        let mobile = worker.boot_image.role == boot_image::LaunchRole::MobileProxy;
         worker.boot_proxy = false;
         state.end_boot_image(task);
         if proxy {
             state.tasks.get_mut(&task).unwrap().boot_image.role = boot_image::LaunchRole::ProxyService;
+        } else if mobile {
+            state.tasks.get_mut(&task).unwrap().boot_image.role = boot_image::LaunchRole::MobileReplacement;
         }
         Ok(0)
     }
@@ -61,7 +160,7 @@ impl Kernel {
     // Host-verified system proxies may drop to an enabled profile, GID first.
     // Enqueue takes a copy of BootAudit under this same lock.
     pub(crate) fn drop_boot_ids(&self, task: Id, uid: u32, gid: u32) -> Kr<u32> {
-        const ENABLED: &[u32] = &[501, 272, 33, 241, 266, 64, 276, 263];
+        const ENABLED: &[u32] = &[501, 272, 33, 241, 266, 64, 276, 263, 24, 25, 65, 278, 300];
         let mut state = self.state.lock().unwrap();
         if state.stopped || !ENABLED.contains(&gid) {
             return Err(INVALID_RIGHT);
@@ -73,6 +172,9 @@ impl Kernel {
             (0, previous, _, _) if previous == gid && uid == gid => {
                 audit.uid = uid;
                 task.boot_proxy = false;
+                if uid == 501 {
+                    task.boot_image.role = boot_image::LaunchRole::MobileProxy;
+                }
             }
             _ => return Err(INVALID_RIGHT),
         }
@@ -150,36 +252,74 @@ impl Kernel {
 
     // Read status words 4 and 6 for a batch of local receive names under a
     // single lock. Include the same send sources as Request::Status.
+    pub(crate) fn boot_attach(&self, t: Id, name: u32) -> Kr<(u32, u32)> {
+        let state = self.state.lock().unwrap();
+        if state.stopped {
+            return Err(INVALID_RIGHT);
+        }
+        let task = state.tasks.get(&t).ok_or(INVALID_NAME)?;
+        let pid = if state.init == Some(t) { 1 } else { t as u32 };
+        let kind = task.space.get(name)?.type_bits();
+        Ok((pid, kind))
+    }
+
     pub(crate) fn boot_statuses(&self, t: Id, names: &[u32]) -> Kr<Vec<[u32; 2]>> {
         let flags = [1; BOOT_STATUS_LIMIT];
         self.boot_poll(t, names, flags.get(..names.len()).ok_or(INVALID_VALUE)?)
     }
 
     pub fn boot_poll(&self, t: Id, names: &[u32], flags: &[u32]) -> Kr<Vec<[u32; 2]>> {
-        if !(1..=BOOT_STATUS_LIMIT).contains(&names.len()) || flags.len() != names.len() ||
-            flags.iter().any(|&f| f > 2) {
+        if !(1..=BOOT_POLL_LIMIT).contains(&names.len()) || flags.len() != names.len() ||
+            flags.iter().any(|&f| f > 3 && f != BOOT_SEND_WATCH && f != BOOT_WATCH_DEPTH) {
             return Err(INVALID_VALUE);
         }
-        let state = self.state.lock().unwrap();
-        let task = state.tasks.get(&t)
+        let mut rows = vec![[0, 0]; names.len()];
+        let start = poll_start();
+        let mut state = self.state.lock().unwrap();
+        let locked = start.map(|_| Instant::now());
+        let State { tasks, ports, hid, send_watches, stopped, .. } = &mut *state;
+        let task = tasks.get(&t)
             .filter(|t| t.boot_system && t.boot_audit.is_some())
             .ok_or(INVALID_RIGHT)?;
-        if state.stopped {
+        if *stopped {
             return Err(INVALID_RIGHT);
         }
-        let mut rows = vec![[0, 0]; names.len()];
+        let pid = task.boot_audit.unwrap().pid;
         let mut no_senders = BTreeSet::new();
         let mut pending = Vec::new();
         for (i, (&name, &flag)) in names.iter().zip(flags).enumerate() {
             let Ok(right) = task.space.get(name) else { continue };
-            if flag == 2 {
+            if flag == BOOT_WATCH_DEPTH {
+                let Ok(id) = right.receiver() else { continue };
+                let Some(port) = ports.get_mut(&id) else { continue };
+                rows[i][0] = port.queue.len() as u32;
+                // Snapshot and one-shot arm share the enqueue lock. Only
+                // acknowledge the event actually bound to this receiver.
+                if task.wake.as_ref().is_some_and(|w| port.wake.ptr_eq(&Arc::downgrade(w))) {
+                    port.watch_depth = true;
+                    rows[i][1] = 2;
+                }
+                continue;
+            }
+            if flag >= 2 {
                 rows[i][0] = right.type_bits();
+                // A send right can observe readiness, never a remote queue
+                // depth, limit, payload, or the identity of the receiver.
+                if flag >= 3 && let Right::Port { object, sends: 1.., .. } = right
+                    && let Some(port) = ports.get(object) {
+                    if !port.full() {
+                        rows[i][1] = 1;
+                    } else if flag == BOOT_SEND_WATCH && task.wake.is_some()
+                        && arm_send_watch(send_watches, *object, t, name) {
+                        rows[i][1] = 2;
+                    }
+                }
                 continue;
             }
             let Ok(id) = right.receiver() else { continue };
-            rows[i][0] = state.ports[&id].queue.len() as u32;
+            rows[i][0] = ports[&id].queue.len() as u32;
             if flag == 1 {
-                if right.counts()[0] != 0 || state.hid.notifies(id) {
+                if right.counts()[0] != 0 || hid.notifies(id) {
                     rows[i][1] = 1;
                 } else {
                     no_senders.insert(id);
@@ -188,24 +328,40 @@ impl Kernel {
             }
         }
         // Type and queue-only batches never walk other tasks' namespaces.
-        if pending.is_empty() { return Ok(rows); }
-        for task in state.tasks.values() {
-            if no_senders.is_empty() {
-                break;
-            }
-            for id in task.stashed() {
-                no_senders.remove(id);
-            }
-            for right in task.space.names.values() {
-                if let Right::Port { object, sends: 1.., .. } = right {
-                    no_senders.remove(object);
-                }
-            }
+        let checked = locked.map(|_| Instant::now());
+        if !pending.is_empty() {
+            state.exclude_task_senders(&mut no_senders);
+        }
+        let end = checked.map(|_| Instant::now());
+        drop(state);
+        if let (Some(start), Some(locked), Some(checked), Some(end)) = (start, locked, checked, end) {
+            record_poll(pid, names.len(), pending.len(), start, locked, checked, end);
         }
         for (i, id) in pending {
             rows[i][1] = u32::from(!no_senders.contains(&id));
         }
         Ok(rows)
+    }
+}
+
+#[test]
+fn make_send_in_place_keeps_receive_and_checks_reservations() {
+    let mut space = Space::default();
+    let name = 0x103;
+    assert_eq!(space.insert(name, name, 20), Err(INVALID_NAME));
+    space.names.insert(name, Right::Once(11, 0));
+    assert_eq!(space.insert(name, name, 20), Err(INVALID_RIGHT));
+    space.names.insert(name, Right::Port {
+        object: 11, receive: true, sends: u16::MAX - 1, sets: Default::default(),
+    });
+    space.reserved.insert(name, 12);
+    assert_eq!(space.insert(name, name, 20), Err(13));
+    assert_eq!(space.get(name).unwrap().counts()[0], 65534);
+    space.reserved.insert(name, 11);
+    for _ in 0..2 {
+        assert_eq!(space.insert(name, name, 20), Ok(0));
+        assert_eq!(space.get(name).unwrap().receiver(), Ok(11));
+        assert_eq!(space.get(name).unwrap().counts()[0], 65535);
     }
 }
 
@@ -234,6 +390,7 @@ fn public_dispatch_rejects_private_boot_requests() {
         Request::BootStatuses(vec![connection]),
         Request::BootPoll(vec![connection], vec![0]),
         Request::BootExec(3),
+        Request::BootAttach(service),
     ] {
         assert!(matches!(kernel.dispatch(child, request), Reply::Value(Err(INVALID_RIGHT))));
     }

@@ -379,7 +379,9 @@ impl Kernel {
 // mutex first also orders independent producers' submissions.
 #[derive(Default)]
 pub(super) struct Presenter {
+    #[cfg(feature = "desktop")]
     window: Option<(u32, u32, wsapple_display::Window)>,
+    #[cfg(feature = "desktop")]
     gpu: Option<wsapple_vgpu::Reims>,
     packed: Vec<u8>,
     rendered: Vec<u8>,
@@ -471,6 +473,18 @@ impl Presenter {
             || self.widespread && matches!(self.widespread_count, 1 | 8 | 64)
     }
 
+    #[cfg(not(feature = "desktop"))]
+    fn submit(
+        &mut self,
+        _kernel: &Arc<Kernel>,
+        _plane: crate::surface::Plane,
+        _packed: Vec<u8>,
+        _cursor: bool,
+    ) -> Result<(), String> {
+        Err("desktop presentation disabled in this build".into())
+    }
+
+    #[cfg(feature = "desktop")]
     fn submit(
         &mut self,
         kernel: &Arc<Kernel>,
@@ -543,6 +557,7 @@ impl Kernel {
     ) -> Kr<()> {
         let mut presenter = self.presenter.lock().unwrap();
         if cursor && id == 0 {
+            #[cfg(feature = "desktop")]
             if let Some((_, _, window)) = presenter.window.as_mut() {
                 window.cursor(0, 0, &[]).map_err(|_| 5u32)?;
             }

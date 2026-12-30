@@ -187,6 +187,33 @@ public:
     }
 
     template<class Guest>
+    static Result processRecord(Guest& guest, KinfoProc64& info) {
+        uint64_t start;
+        if (auto r = guest.processStart(start); r.error) return r;
+        info = {};
+        info.startSeconds = start / 1'000'000;
+        info.startMicros = uint32_t(start % 1'000'000);
+        info.flags = 0x4; // P_LP64
+        info.status = 2; // SRUN
+        info.pid = guest.ports.selfPid;
+        auto name = guest.commandName();
+        std::copy_n(name.begin(), std::min(name.size(), sizeof info.command - 1), info.command);
+        info.parentPid = guest.ports.kernel.parentPid;
+        info.group = guest.groupId;
+        info.ttyDevice = UINT32_MAX;
+        info.uid = info.realUid = info.savedUid = guest.ports.kernel.uid;
+        info.realGid = info.savedGid = guest.ports.kernel.gid;
+        info.credReferences = 1;
+        info.groups[0] = info.realGid;
+        info.groupCount = 1;
+        if (guest.credentials && guest.credentials->groupCount) {
+            info.groupCount = uint16_t(std::min<size_t>(guest.credentials->groupCount, std::size(info.groups)));
+            std::copy_n(guest.credentials->groups.begin(), info.groupCount, info.groups);
+        }
+        return {0};
+    }
+
+    template<class Guest>
     Result query(Guest& guest, const Args& a, bool byName) {
         using namespace idroid::darwin;
         std::array<uint32_t, 12> oid{};
@@ -223,42 +250,28 @@ public:
             if (!guest.copyOut(a[3], &length, sizeof length)) return {EFAULT_, true};
             return truncated ? Result{ENOMEM_, true} : Result{0};
         };
-        // KERN_PROC_PID only enumerates the caller in an isolated process.
+        // Init owns the whole session and outlives its children. Only direct
+        // system children inherit its guest record, including across exec.
         if (!byName && count >= 3 && oid[0] == 1 && oid[1] == 14 && oid[2] == 1) {
             if (count != 4) return {EINVAL_, true};
             if (a[4] || a[5]) return {EPERM_, true};
             if (!a[3]) return {EFAULT_, true};
             const bool self = oid[3] == guest.ports.selfPid;
+            const bool parent = bootSession && oid[3] == 1 && guest.ports.kernel.parentPid == 1 &&
+                                bootSession->initInfo.pid == 1 && bootSession->initInfo.status == 2;
+            if (guest.ports.trace) std::fprintf(stderr, " kern-proc-pid=%u found=%d", oid[3], self || parent);
             if (!a[2]) {
                 // XNU sysdoproc adds KERN_PROCSLOP to sizing requests.
-                uint64_t estimate = (5 + unsigned(self)) * sizeof(KinfoProc64);
+                uint64_t estimate = (5 + unsigned(self || parent)) * sizeof(KinfoProc64);
                 return guest.copyOut(a[3], &estimate, sizeof estimate) ? Result{0} : Result{EFAULT_, true};
             }
-            if (!self) return reply({}, false);
-            uint64_t size, start;
+            if (!self && !parent) return reply({}, false);
+            uint64_t size;
             if (!guest.copyIn(a[3], &size, sizeof size)) return {EFAULT_, true};
             if (size < sizeof(KinfoProc64)) return {ENOMEM_, true}; // Only whole records are copied.
-            if (auto r = guest.processStart(start); r.error) return r;
             KinfoProc64 info{};
-            info.startSeconds = start / 1'000'000;
-            info.startMicros = uint32_t(start % 1'000'000);
-            info.flags = 0x4; // P_LP64
-            info.status = 2; // SRUN
-            info.pid = guest.ports.selfPid;
-            auto name = guest.commandName();
-            std::copy_n(name.begin(), std::min(name.size(), sizeof info.command - 1), info.command);
-            info.parentPid = guest.ports.kernel.parentPid;
-            info.group = guest.groupId;
-            info.ttyDevice = UINT32_MAX;
-            info.uid = info.realUid = info.savedUid = guest.ports.kernel.uid;
-            info.realGid = info.savedGid = guest.ports.kernel.gid;
-            info.credReferences = 1;
-            info.groups[0] = info.realGid;
-            info.groupCount = 1;
-            if (guest.credentials && guest.credentials->groupCount) {
-                info.groupCount = uint16_t(std::min<size_t>(guest.credentials->groupCount, std::size(info.groups)));
-                std::copy_n(guest.credentials->groups.begin(), info.groupCount, info.groups);
-            }
+            if (parent) info = bootSession->initInfo;
+            else if (auto r = processRecord(guest, info); r.error) return r;
             return reply({reinterpret_cast<const uint8_t*>(&info), sizeof info}, false);
         }
         if (!byName && guest.network.mode != NetworkMode::off) {

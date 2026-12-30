@@ -1,0 +1,36 @@
+--- a/qemu/target/arm/unicorn_aarch64.c
++++ b/qemu/target/arm/unicorn_aarch64.c
+@@ -23,6 +23,33 @@
+     return ((CPUARMState *)uc->cpu->env_ptr)->pc;
+ }
+
++/* Only in the synchronous A64 SVC callback, after instruction validation.
++ * These are the same native uint64_t slots used by reg_read. Keep the
++ * snapshot local to the caller, never expose the CPU across a switch. */
++int32_t iuwp_svc_registers(uc_engine *uc, uint64_t args[8])
++{
++    const CPUARMState *env = uc->cpu->env_ptr;
++    int32_t number = (int32_t)env->xregs[16];
++    /* The caller zero-initializes the bank for argument-free clock traps. */
++    if (number != -3 && number != -4) {
++        memcpy(args, env->xregs, 8 * sizeof(*args));
++    }
++    return number;
++}
++
++/* Active A64 CPU only, including after a delayed result's context restore.
++ * CF is the unshifted carry bit. NF, ZF and VF remain independent. */
++void iuwp_svc_result(uc_engine *uc, uint64_t value, bool error,
++                     bool has_second, uint32_t second)
++{
++    CPUARMState *env = uc->cpu->env_ptr;
++    env->xregs[0] = value;
++    env->CF = error;
++    if (has_second) {
++        env->xregs[1] = second;
++    }
++}
++
+ static void arm64_release(void *ctx)
+ {
+     int i;

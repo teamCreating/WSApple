@@ -2,7 +2,17 @@
 //! session kernel lock. A guest updates its queue head through the mapped view.
 use super::*;
 use std::sync::atomic::{AtomicU32, Ordering};
+#[cfg(feature = "desktop")]
 use wsapple_display::Input;
+
+#[cfg(not(feature = "desktop"))]
+#[derive(Clone, Copy, Debug)]
+#[allow(dead_code)]
+pub(crate) enum Input {
+    Pointer { x: f64, y: f64, buttons: u32 },
+    Key { usage: u16, down: bool },
+    Scroll { x: f64, y: f64 },
+}
 
 const MAPPING: usize = 65536;
 const HEADER: usize = 12;

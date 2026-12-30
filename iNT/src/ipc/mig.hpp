@@ -4,6 +4,7 @@
 #include "session_ipc.hpp"
 #include "io_matching.hpp"
 #include "io_registry.hpp"
+#include "io_power_source.hpp"
 #include "io_digitizer.hpp"
 #include "io_data_queue.hpp"
 #include "io_method.hpp"
@@ -88,6 +89,18 @@ class KernelMessages {
     }
 
 public:
+    static std::vector<uint8_t> emptyExceptionPorts(const idroid::ipc::MsgArgs& m) {
+        // As in iDroid, MIG uses a fixed array of null descriptors followed
+        // by NDR and a shared count of zero for the variable-length arrays.
+        constexpr uint32_t count = 32, ndr = 7 + 3 * count;
+        std::array<uint32_t, ndr + 3> words{0x80001200, 0, 0, m.local, 0, m.id + 100, count};
+        words[1] = sizeof words;
+        for (size_t i = 0; i < count; ++i) words[9 + 3 * i] = 17u << 16;
+        words[ndr + 1] = 1;
+        std::vector<uint8_t> bytes(sizeof words);
+        std::memcpy(bytes.data(), words.data(), sizeof words);
+        return bytes;
+    }
     static std::vector<uint8_t> response(const idroid::ipc::MsgArgs& m, int32_t kr,
                                          std::span<const uint32_t> payload = {}) {
         // Delivered send-once reply, NDR for little-endian ARM64, return code.
@@ -169,11 +182,13 @@ public:
     static constexpr uint32_t bootstrap = 0x503;
     static constexpr uint32_t taskVoucher = 0x603;
     uint32_t ioMain = 0, amfiService = 0, amfiClient = 0, powerRoot = 0, aksService = 0;
+    uint32_t powerSource = 0;
+    std::function<IOPowerSample()> readPower;
     uint32_t armIO = 0, displayNode = 0, framebuffer = 0, surfaceRoot = 0;
     uint32_t gpuService = 0;
     std::string gpuName;
     uint32_t digitizer = 0, backlight = 0, powerButton = 0;
-    uint32_t buttons = 0, product = 0, chosen = 0;
+    uint32_t buttons = 0, product = 0, chosen = 0, registryRoot = 0;
     // 24C69 MobileGestalt recognizes these portrait mode tuples at 460 ppi.
     // The dimensions selected by the caller still drive the actual panel.
     bool knownPhonePanel() const {
@@ -222,10 +237,18 @@ public:
                 q.inlineCapacity != 40 || q.outputLength) return response(m, int32_t(IOSurfaceStore::bad));
             return response(m, 0, surfaceLimits);
         }
-        if (q.selector == 35) { // IOSurfaceClientCreateMachPortWithOptions
+        if (q.selector == 20 || q.selector == 35) {
             if (q.scalarCount != 2 || q.scalarCapacity != 1 || !q.input.empty() || q.inputLength ||
                 q.outputLength || q.inlineCapacity || q.scalars[0] > UINT32_MAX)
                 return response(m, int32_t(IOSurfaceStore::bad));
+            if (q.selector == 20) { // 24C69 IOSurfaceClientSetPurgeable
+                if (q.scalars[1] > UINT32_MAX) return response(m, int32_t(IOSurfaceStore::bad));
+                uint32_t previous = 0;
+                if (auto code = surfaces.setPurgeable(uint32_t(q.scalars[0]), uint32_t(q.scalars[1]), previous))
+                    return response(m, int32_t(code));
+                return response(m, 0, ioScalarOutput(std::array<uint64_t, 1>{previous}));
+            }
+            // IOSurfaceClientCreateMachPortWithOptions
             if (q.scalars[1]) return response(m, int32_t(IOSurfaceStore::unsupported));
             auto surface = surfaces.share(uint32_t(q.scalars[0]));
             if (!surface) return response(m, int32_t(IOSurfaceStore::missing));
@@ -237,18 +260,19 @@ public:
             return response(m, int32_t(IOSurfaceStore::unsupported));
         IOSurfaceStore::Output descriptor{};
         if (q.scalarCount != 1 || q.scalarCapacity || q.inputLength || q.outputLength ||
-            q.inlineCapacity < descriptor.size() || q.scalars[0] > UINT32_MAX ||
+            q.inlineCapacity < IOSurfaceStore::singleSize || q.scalars[0] > UINT32_MAX ||
             (q.selector == 0 ? q.scalars[0] != 0 : !q.input.empty())) return response(m, int32_t(IOSurfaceStore::bad));
         auto value = uint32_t(q.scalars[0]);
-        auto kr = q.selector == 0 ? surfaces.create(guest, q.input, descriptor) :
+        auto kr = q.selector == 0 ? surfaces.create(guest, q.input, descriptor, q.inlineCapacity) :
                   q.selector == 34 ? surfaces.fromPort(guest, guest.surfacePort(value), descriptor) :
-                                     surfaces.lookup(value, descriptor);
+                                     surfaces.lookup(value, descriptor, q.inlineCapacity);
         if (kr) return response(m, int32_t(kr));
+        const auto size = IOSurfaceStore::wireSize(descriptor);
         pending = IOSurfaceStore::id(descriptor);
         if (!surfaces.holdReply(pending)) throw std::logic_error("missing IOSurface reply reference");
-        std::array<uint32_t, 4 + sizeof descriptor / 4> words{sizeof descriptor};
-        std::memcpy(words.data() + 1, descriptor.data(), descriptor.size());
-        return response(m, 0, words);
+        std::array<uint32_t, 4 + sizeof descriptor / 4> words{size};
+        std::memcpy(words.data() + 1, descriptor.data(), size);
+        return response(m, 0, std::span(words).first(4 + size / 4));
     }
     uint32_t swapEnd(IOObject& client, const IOMethodRequest& q, const IOSurfaceStore& surfaces) {
         using Store = IOSurfaceStore;
@@ -479,8 +503,8 @@ public:
         return service && digitizer && (service == digitizer || service == powerButton);
     }
     bool registryInterest(const idroid::ipc::MsgArgs& m) const {
-        return m.remote && (m.remote == powerRoot || isHidService(m.remote) || m.remote == backlight) &&
-               m.id == ioInterest64;
+        return m.remote && m.id == ioInterest64 &&
+               (m.remote == powerRoot || m.remote == aksService || isHidService(m.remote) || m.remote == backlight);
     }
     bool registryRequest(const idroid::ipc::MsgArgs& m) const {
         using namespace idroid::gen;
@@ -490,13 +514,18 @@ public:
                    m.id == MIG_io_object_get_class || m.id == MIG_io_object_conforms_to ||
                    m.id == MIG_io_registry_entry_get_name || m.id == MIG_io_registry_entry_get_registry_entry_id;
         if (m.remote == ioMain)
-            return m.id == MIG_io_registry_entry_from_path || m.id == MIG_io_registry_create_iterator;
-        if (m.remote == powerRoot) return registryInterest(m) || m.id == MIG_io_service_open_extended;
-        if (m.remote == aksService)
-            return m.id == MIG_io_service_open_extended ||
+            return m.id == MIG_io_registry_entry_from_path || m.id == MIG_io_registry_create_iterator ||
+                   (registryRoot && m.id == MIG_io_registry_get_root_entry);
+        if (m.remote == powerSource)
+            return registryInterest(m) || m.id == MIG_io_object_get_class || m.id == MIG_io_object_conforms_to ||
+                   m.id == MIG_io_registry_entry_get_name || m.id == MIG_io_registry_entry_get_registry_entry_id ||
+                   m.id == MIG_io_registry_entry_get_properties_bin || m.id == MIG_io_registry_entry_get_properties_bin_buf ||
+                   m.id == MIG_io_registry_entry_get_property_bin || m.id == MIG_io_registry_entry_get_property_bin_buf;
+        if (m.remote == aksService || m.remote == powerRoot)
+            return registryInterest(m) || m.id == MIG_io_service_open_extended ||
                    m.id == MIG_io_object_get_class || m.id == MIG_io_object_conforms_to ||
                    m.id == MIG_io_registry_entry_get_name || m.id == MIG_io_registry_entry_get_registry_entry_id;
-        if (m.remote == buttons || m.remote == product || m.remote == chosen)
+        if (m.remote == buttons || m.remote == product || m.remote == chosen || m.remote == registryRoot)
             return m.id == MIG_io_registry_entry_get_name || m.id == MIG_io_object_get_class ||
                    m.id == MIG_io_registry_entry_get_property_bin || m.id == MIG_io_registry_entry_get_property_bin_buf;
         if (!display.available()) return false;
@@ -531,7 +560,11 @@ public:
         const bool button = hid && m.remote == powerButton;
         const bool light = backlight && m.remote == backlight;
         const bool aks = aksService && m.remote == aksService;
+        const bool power = powerRoot && m.remote == powerRoot;
+        const bool source = powerSource && m.remote == powerSource;
         const bool gpu = gpuService && m.remote == gpuService;
+        if (m.id == MIG_io_registry_get_root_entry)
+            return request.size() == 24 ? portReply(m, registryRoot) : response(m, badArguments);
         if ((hid || light) && m.id == MIG_io_registry_entry_get_registry_entry_id) {
             if (request.size() != 24) return response(m, badArguments);
             auto id = light ? backlightID : button ? powerButtonID : digitizerID;
@@ -549,25 +582,31 @@ public:
             if (hid) return label("WSAppleTouchScreen");
             if (light) return label("AppleARMBacklight");
             if (aks) return label("AppleKeyStore");
+            if (power) return label("IOPMrootDomain");
+            if (source) return label("IOPMPowerSource");
             if (gpu) return m.id == MIG_io_object_get_class ? label("IOAcceleratorES") : label("iUWPGPU");
             if (m.id == MIG_io_object_get_class) return label("IORegistryEntry");
+            if (m.remote == registryRoot) return label("Root");
             if (m.remote == buttons) return label("buttons");
             if (m.remote == product) return label("product");
             if (m.remote == chosen) return label("chosen");
             return m.remote == armIO ? label("arm-io") : label("disp0");
         }
-        if ((aks || gpu) && m.id == MIG_io_registry_entry_get_registry_entry_id) {
+        if ((aks || gpu || power || source) && m.id == MIG_io_registry_entry_get_registry_entry_id) {
             if (request.size() != 24) return response(m, badArguments);
-            const uint64_t id = gpu ? 0x100000000ull + gpuService : 0x100002004ull;
+            const uint64_t id = gpu ? 0x100000000ull + gpuService :
+                                source ? 0x100002006ull : power ? 0x100002005ull : 0x100002004ull;
             return response(m, 0, std::array<uint32_t, 2>{uint32_t(id), uint32_t(id >> 32)});
         }
-        if ((aks || gpu) && m.id == MIG_io_object_conforms_to) {
+        if ((aks || gpu || power || source) && m.id == MIG_io_object_conforms_to) {
             if (request.size() < 36 || field<uint32_t>(request.data() + 24) ||
                 field<uint32_t>(request.data() + 28) != 1) return response(m, badArguments);
             size_t pos = 32;
             auto name = ioString(request, pos, 128);
             if (!name || pos != request.size()) return response(m, badArguments);
-            uint32_t matches = *name == (gpu ? "IOAcceleratorES" : "AppleKeyStore") || *name == "IOService" ||
+            const auto serviceClass = gpu ? "IOAcceleratorES" : source ? "IOPMPowerSource" :
+                                      power ? "IOPMrootDomain" : "AppleKeyStore";
+            uint32_t matches = *name == serviceClass || *name == "IOService" ||
                                *name == "IORegistryEntry" || *name == "OSObject";
             return response(m, 0, std::span(&matches, 1));
         }
@@ -628,12 +667,17 @@ public:
             if (display.available() && *path == "IODeviceTree:/arm-io/disp0") return portReply(m, displayNode);
             return response(m, notFound);
         }
-        if (m.id == MIG_io_registry_entry_get_property_bin || m.id == MIG_io_registry_entry_get_property_bin_buf) {
+        if (m.id == MIG_io_registry_entry_get_property_bin || m.id == MIG_io_registry_entry_get_property_bin_buf ||
+            (source && (m.id == MIG_io_registry_entry_get_properties_bin || m.id == MIG_io_registry_entry_get_properties_bin_buf))) {
             auto q = ioPropertyRequest(request, m.id);
             if (!q) return response(m, badArguments);
             std::vector<uint8_t> property;
             std::span<const uint8_t> data;
-            if (gpu) {
+            if (source) {
+                if (!readPower || (!q->plane.empty() && q->plane != "IOService")) return response(m, notFound);
+                property = readPower().serialize(q->key);
+                data = property;
+            } else if (gpu) {
                 if (!q->plane.empty() && q->plane != "IOService") return response(m, notFound);
                 std::string_view value;
                 if (q->key == "MetalPluginName") value = "iUWPGPU";
@@ -645,6 +689,20 @@ public:
                 property.resize(sizeof header + ((value.size() + 3) & ~size_t(3)));
                 std::memcpy(property.data(), header, sizeof header);
                 std::memcpy(property.data() + sizeof header, value.data(), value.size());
+                data = property;
+            } else if (registryRoot && m.remote == registryRoot) {
+                // KernelManagement reads CFNumbers from the registry root.
+                // Match HOST_BASIC_INFO, including the virtual CPU subtype.
+                if (!q->plane.empty() && q->plane != "IOService" && q->plane != "IODeviceTree")
+                    return response(m, notFound);
+                uint32_t value;
+                if (q->key == "OSKernelCPUType") value = idroid::macho::kCpuTypeArm64;
+                else if (q->key == "OSKernelCPUSubtype")
+                    value = arm64e ? ioswine::CPU_SUBTYPE_ARM64E : ioswine::CPU_SUBTYPE_ARM64_ALL;
+                else return response(m, notFound);
+                const uint32_t number[]{0xd3, 0x84000020, value, 0};
+                property.resize(sizeof number);
+                std::memcpy(property.data(), number, sizeof number);
                 data = property;
             } else if (chosen && m.remote == chosen) {
                 if (!q->plane.empty() && q->plane != "IODeviceTree") return response(m, notFound);
@@ -679,13 +737,13 @@ public:
             auto wake = field<uint32_t>(request.data() + 28);
             size_t pos = 48;
             auto kind = ioString(request, pos, 128);
-            if (!wake || !kind || *kind != (hid || light ? "IOGeneralInterest" : "IOAppPowerStateInterest") ||
+            if (!wake || !kind || (*kind != "IOGeneralInterest" && !(power && *kind == "IOAppPowerStateInterest")) ||
                 pos + 4 > request.size())
                 return response(m, badArguments);
             auto count = field<uint32_t>(request.data() + pos);
             if (count > 8 || request.size() != pos + 4 + count * 8) return response(m, badArguments);
-            // The guest stays awake for this boot. Hold the notification
-            // right until release without generating sleep transitions.
+            // Keep the wake right until release. Registration itself is
+            // neither a power transition nor a change in keybag state.
             auto [kr, name] = create(IOObject{wake, m.remote, false, IOObject::interest});
             return kr ? response(m, kr) : portReply(m, name);
         }
@@ -758,6 +816,8 @@ public:
                 return response(m, int32_t(0xe00002c7)); // kIOReturnUnsupported
             if (match->provider == "AppleMobileFileIntegrity") service = amfiService;
             if (match->provider == "AppleKeyStore" || match->name == "AppleKeyStore") service = aksService;
+            if (match->provider == "IOPMrootDomain" || match->name == "IOPMrootDomain") service = powerRoot;
+            if (match->provider == "IOPMPowerSource" || match->name == "IOPMPowerSource") service = powerSource;
             if (match->provider == "IOMobileFramebuffer" && display.available()) service = framebuffer;
             if (match->provider == "IOAcceleratorES") service = gpuService;
             // 24C69 CoreBrightness enumerates the built-in backlight by
@@ -802,16 +862,17 @@ public:
             if (request.size() != 72 || field<uint32_t>(request.data() + 24) != 0 ||
                 field<uint32_t>(request.data() + 28) != 1) return response(m, badArguments);
             const auto q = field<IuwpGpuRequest>(request.data() + 32);
-            const bool inputPixels = q.op == IuwpDraw || q.op == IuwpWriteAspect;
-            const bool outputPixels = q.op == IuwpDraw || q.op == IuwpReadAspect;
+            const bool inputPixels = q.op == IuwpDraw || q.op == IuwpWriteAspect || q.op == IuwpDispatch;
+            const bool outputPixels = q.op == IuwpDraw || q.op == IuwpReadAspect || q.op == IuwpDispatch;
             const bool usesPixels = inputPixels || outputPixels;
             const bool surface = q.op == IuwpSurfaceAttachment;
             const size_t size = size_t(q.width) * q.height * 4;
-            if (q.op < IuwpLibrary || q.op > IuwpDrawRetire || q.length > IUWP_GPU_LIBRARY_LIMIT ||
+            if (q.op < IuwpLibrary || q.op > IuwpDispatch || q.length > IUWP_GPU_LIBRARY_LIMIT ||
                 bool(q.length) != bool(q.data) || q.data > UINT64_MAX - q.length ||
                 q.width > IUWP_GPU_MAX_DIMENSION || q.height > IUWP_GPU_MAX_DIMENSION ||
                 size > IUWP_GPU_MAX_BYTES ||
-                (surface ? (!q.a || q.b || !q.width || !q.height || q.data || q.length || q.pixels)
+                (surface ? (!q.a || (q.b && q.b != IUWP_GPU_SURFACE_SRGB) ||
+                            !q.width || !q.height || q.data || q.length || q.pixels)
                          : (usesPixels != bool(size) || usesPixels != bool(q.pixels) ||
                             q.pixels > UINT64_MAX - size)))
                 return response(m, invalidArgument);
@@ -1435,16 +1496,7 @@ public:
         if ((m.remote == kHostName && m.id == MIG_host_get_exception_ports) ||
             (m.remote == kTaskName && m.id == MIG_task_get_exception_ports_from_user)) {
             if (request.size() != 36 || request[28] != 1) return response(m, badArguments);
-            // As in iDroid, MIG uses a fixed array of null descriptors followed
-            // by NDR and a shared count of zero for the variable-length arrays.
-            constexpr uint32_t count = 32, ndr = 7 + 3 * count;
-            std::array<uint32_t, ndr + 3> words{0x80001200, 0, 0, m.local, 0, m.id + 100, count};
-            words[1] = sizeof words;
-            for (size_t i = 0; i < count; ++i) words[9 + 3 * i] = 17u << 16;
-            words[ndr + 1] = 1;
-            std::vector<uint8_t> bytes(sizeof words);
-            std::memcpy(bytes.data(), words.data(), sizeof words);
-            return bytes;
+            return emptyExceptionPorts(m);
         }
         if (m.remote == kTaskName && m.id == MIG_mach_ports_lookup) {
             if (request.size() != 24) return response(m, badArguments);

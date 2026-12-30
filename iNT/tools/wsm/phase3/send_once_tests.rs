@@ -123,7 +123,7 @@ fn boot_bootstrap_send_once_typed_null_reply() {
         task.0.mach_msg(&mut task.1, BUF, 28, 0, 0, 0, 0x11, 0)
     }
 
-    let mut ordinary = Task(Client::default(), staging().unwrap());
+    let mut ordinary = Task(Client::default(), staging().unwrap(), None);
     let name = ordinary.0.allocate(1).unwrap();
     assert_eq!(ordinary.0.insert(0x70003, name, 21), 0);
     assert_eq!(send(&mut ordinary, 0x1112, 0x70003, 0, 0), 0x10000010);
