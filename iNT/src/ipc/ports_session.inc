@@ -612,6 +612,11 @@ std::optional<uint32_t> sendShared(Guest& guest, idroid::ipc::MsgArgs m, std::op
             // private transport names belong in the guest trace.
             const auto disposition = unsigned(d[10]);
             auto rejected = [&](const char* reason) {
+                if (measureSendFailures && failedTransfers < 64) {
+                    ++failedTransfers;
+                    std::fprintf(stderr, "mach-transfer-failure pid=%u id=%x index=%u disposition=%u reason=%s\n",
+                                 selfPid, unsigned(m.id), i, disposition, reason);
+                }
                 if (trace) std::fprintf(stderr, " ipc=right-rejected index=%u disposition=%u reason=%s",
                                         i, disposition, reason);
                 return MACH_SEND_INVALID_RIGHT;
@@ -814,12 +819,10 @@ std::optional<uint32_t> sendShared(Guest& guest, idroid::ipc::MsgArgs m, std::op
                 continue;
             }
             if (!ports.contains(name)) {
-                if (trace) {
-                    auto kind = !kernelSends.contains(name) ? "unknown" :
-                        bankViews.contains(name) ? "bank-view" : "kernel";
-                    std::fprintf(stderr, " ipc=unsupported-descriptor kind=%s disposition=%u", kind, unsigned(d[10]));
-                }
-                return MACH_SEND_INVALID_RIGHT;
+                auto kind = !kernelSends.contains(name) ? "unknown" :
+                    bankViews.contains(name) ? "bank-view" : "kernel";
+                if (trace) std::fprintf(stderr, " ipc=unsupported-descriptor kind=%s disposition=%u", kind, unsigned(d[10]));
+                return rejected(kind);
             }
             auto& port = ports.at(name);
             uint32_t raw = port.shared;
@@ -831,7 +834,7 @@ std::optional<uint32_t> sendShared(Guest& guest, idroid::ipc::MsgArgs m, std::op
                     if (!canTransferReceiver(port, 0)) {
                         if (trace) std::fprintf(stderr, " receive-right=%x movable=%d queued=%zu refs=%u watch=%u",
                             name, port.movable, port.queue.size(), port.inFlight, port.watchPid);
-                        return MACH_SEND_INVALID_RIGHT;
+                        return rejected("immovable-receive");
                     }
                     moved.push_back(name);
                 }

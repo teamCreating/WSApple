@@ -5101,3 +5101,9 @@ Rebuilt the host. The --jetsam and full native memory suites passed, including a
 ## 2026-12-31 01:45:47 +08:00 — Diagnose WebKit message failures
 
 WebContent passed the previous Gigacage failure and checked in. On address-field activation MobileSafari trapped in the WebKit IPC sendMessage failure path. Added bounded Mach send failure metadata to the existing opt-in boot metrics, with no payloads, port names or addresses. Rebuilt and confirmed the launcher records failed sends with the originating guest PID and return code.
+
+## 2026-12-31 01:56:42 +08:00 — Preserve distinct send failures
+
+The launcher restored 34 SpringBoard entries including folders' contents. Camera is installed but absent from the layout. In Safari the on-screen keyboard entered data:,ok and the page began loading. The GPU extension exited with status 1 before navigation. MobileSafari later trapped at the WebKit sendMessage error path and the page never displayed its text.
+
+Repeated queue timeouts exhausted the per-process diagnostic limit before the failure. Deduplicate by message ID, header flags and result and separately bound rejected descriptor diagnostics. The x64 host rebuilt with the existing four initializer warnings. No changes to Mach right acceptance.
