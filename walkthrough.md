@@ -4743,3 +4743,8 @@ home-first 仍见图标占位，home-after-photos 和 phone-home 中五个图标
 - 第 240 轮 runningboardd[21] 注册会话代理成功，但 Sandbox 自查 process-info-pidinfo 时收到 ENOSYS。原版 RBSExecutablePathForPID 在首次查询时缓存该结果，统一日志中 238 次拒绝查询路径，包括刚解析为 MercuryPoster 的 PID 170。这会阻止 RBXPCBundleProperties 通过可执行文件读取扩展的 Info.plist。
 - 仅在当前根服务通过现有签名和身份检查、会话实际接受代理注册且连接有效时，向其无过滤器的自身查询返回允许。普通服务仍被拒绝。未改动 proc_pidpath、端口或映像授权，查询其他进程时仍须满足既有审计版本与已观察对端检查。
 - 重编 x64 宿主、native_memory 和 trust_ports。原生测试覆盖 PosterBoard 自查拒绝、跨 PID 拒绝，桥测试覆盖注册前、注册成功和非代理根服务、GID 变化。四组 trust_ports、7 项合成进程和 39 项运行时测试通过。未冷启动，尚未验证 Mercury 断言和实际壁纸画面。
+
+## 2026-12-30 14:12:06 UTC+08:00 · 使用系统照片写入器生成图库恢复样本名称
+
+- 对第 240 轮 assetsd 的 malformed incoming filename 逐步核对。原版 DCIMImageWriter 生成的名字包含百分之一秒的绝对时间、双下划线、资源 UUID 与扩展名。PLImageWriter 通过双下划线分段后才提取 UUID。
+- build/p2/photo241 的独立 ARM64 探针在原系统库中验证旧名 IMG_0003.JPG 被拒绝，生成两份相机写入名并通过 PLImageWriter 读回各自 UUID，退出 0。原始样本均为 392×876 JPEG，已核实与 100APPLE 中两张测试截图逐字节一致。仅在关机的复用测试卷 DCIM/.MISC/Incoming 以新名称排他创建副本，保持旧文件不变。未写入 Photos.sqlite。尚需观察实际导入、缩放和切换。
