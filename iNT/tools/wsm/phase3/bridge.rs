@@ -79,6 +79,15 @@ pub unsafe extern "C" fn phase3_v2_control(task: &mut Task, op: u32, port: u32, 
         13 => u32::from(client.disconnected()),
         14 => client.service_generation(arg != 0),
         15 => client.status(port).map(|s| s[4]).unwrap_or(0),
+        // Materialize a local send-once name while this task still owns
+        // the receiver. The IPC kernel checks the receive right.
+        16 => match client.extract(port, 21) {
+            Ok((name, 18)) => name,
+            _ => 0,
+        },
+        17 => client.boot_cancel_extract_once(port, arg),
+        // Older controls return INVALID on unknown opcodes, not a port.
+        18 => 1,
         12 => std::env::var("IUWP_IPC_SERVICE")
             .ok()
             .and_then(|key| client.check_in(&key).ok())

@@ -212,6 +212,8 @@ fn dispatch(kernel: &Arc<Kernel>, task: u64, request: Request) -> Reply {
             .map(|(pid, kind)| Reply::BootAttach(pid, kind))
             .unwrap_or_else(|e| Reply::Value(Err(e))),
         Request::BootDropIds(uid, gid) => Reply::Value(kernel.drop_boot_ids(task, uid, gid)),
+        Request::BootCancelExtractOnce(receiver, alias) =>
+            Reply::Value(kernel.cancel_extract_once(task, receiver, alias)),
         Request::BootServicePort(action @ (2 | 3), port, listener) =>
             Reply::Value(kernel.boot_service_port(task, action, port, listener)),
         Request::BootPublishImage(version, bytes) =>
@@ -222,6 +224,9 @@ fn dispatch(kernel: &Arc<Kernel>, task: u64, request: Request) -> Reply {
         Request::BootEnableForegroundReceiver => Reply::Value(kernel.enable_foreground_receiver(task)),
         Request::BootValidForegroundReply(issuer, broker, app, target) =>
             Reply::Value(kernel.valid_foreground_reply(task, issuer.into(), broker, app.into(), target)),
+        Request::BootLaunchTask(pid, version) => kernel.launch_task(task, pid, version)
+            .map(|(id, audit, data)| Reply::BootLaunchTask(id, audit, data))
+            .unwrap_or_else(|e| Reply::Value(Err(e))),
         Request::BootForegroundTask(pid) => kernel.foreground_task(task, pid)
             .map(|(id, audit)| Reply::BootForegroundTask(id, audit))
             .unwrap_or_else(|e| Reply::Value(Err(e))),

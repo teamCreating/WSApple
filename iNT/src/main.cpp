@@ -261,6 +261,15 @@ static int runSystemProcess(Mounts& paths, bool trace, std::span<const std::stri
         pending.reset();
         if (paths.systemBootstrap && !SessionIpc::bootExec(*paths.systemBootstrap, paths.systemAuditVersion))
             throw std::runtime_error("cannot advance inherited bootstrap audit version");
+        // RunningBoard can ask for the replacement's identity as soon as
+        // launchd observes NOTE_EXEC, before its first emulated instruction.
+        if (paths.systemBootstrap && paths.systemParent == 1 && (paths.systemWidget || paths.systemApplication)) {
+            BootAudit audit{paths.systemPid, paths.credentials.uid, paths.credentials.gid, paths.systemAuditVersion};
+            auto snapshot = system_process::launchImage(GetCurrentProcess(), paths.signing, audit, paths.launchPersona,
+                paths.systemGroup, paths.systemSession, paths.executableName, paths.credentials);
+            if (!SessionIpc::publishExecImage(*paths.systemBootstrap, audit.version, snapshot) && trace)
+                std::fprintf(stderr, "launch-image-deferred=%u\n", audit.pid);
+        }
         if (paths.systemIdentity) paths.systemIdentity->publishExec(paths.signing, paths.systemAuditVersion,
             system_process::shortInfo(paths.systemPid, paths.systemParent, paths.systemGroup,
                                       paths.systemSession, paths.executableName, paths.credentials),

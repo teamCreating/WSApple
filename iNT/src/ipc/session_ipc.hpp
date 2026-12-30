@@ -51,6 +51,7 @@ struct BootstrapEndpoint {
     std::shared_ptr<void> attached{};
     uint32_t second = 0;
     std::shared_ptr<void> wake{};
+    uint32_t publishedVersion = 0;
 };
 
 struct NotificationEndpoint {
@@ -340,6 +341,41 @@ public:
         return id;
     }
     static constexpr uint32_t maxPeerImage = 100 * 1024;
+    bool seedLaunchImage(BootAudit audit, const std::vector<uint8_t>& bytes) {
+        using Seed = uint32_t(*)(const void*, const BootAudit*, const uint8_t*, uint32_t);
+        if (!bootSession() || attached || bytes.empty() || bytes.size() > maxPeerImage) return false;
+        static auto seed = std::bit_cast<Seed>(GetProcAddress(bootBridge(), "phase3_boot_seed_image_v1"));
+        return seed && !seed(task, &audit, bytes.data(), uint32_t(bytes.size()));
+    }
+    uint32_t launchTask(uint32_t pid, BootAudit& out, uint32_t version = 0,
+                        std::vector<uint8_t>* image = nullptr) {
+        out = {};
+        if (image) image->clear();
+        if (!bootSession() || !attached || pid <= 1 || pid > INT32_MAX || bool(version) != bool(image)) return 0;
+        using Query = uint32_t(*)(void*, uint32_t, uint32_t, BootAudit*, uint8_t*, uint32_t, uint32_t*);
+        static auto query = std::bit_cast<Query>(GetProcAddress(bootBridge(), "phase3_boot_launch_task_v1"));
+        if (!query) return 0;
+        BootAudit audit{};
+        uint32_t n = 0;
+        if (image) image->resize(maxPeerImage);
+        auto id = query(task, pid, version, &audit, image ? image->data() : nullptr, image ? maxPeerImage : 0, &n);
+        if (!id || audit.pid != pid || !audit.version || audit.version > INT32_MAX ||
+            (image && (audit.version != version || !n || n > maxPeerImage))) {
+            if (image) image->clear();
+            return 0;
+        }
+        if (image) image->resize(n);
+        out = audit;
+        return id;
+    }
+    static bool publishExecImage(BootstrapEndpoint& endpoint, uint32_t version, const std::vector<uint8_t>& data) {
+        if (!endpoint.attached || !version || data.empty() || data.size() > maxPeerImage) return false;
+        using Publish = uint32_t(*)(void*, uint32_t, const uint8_t*, uint32_t);
+        static auto publish = std::bit_cast<Publish>(GetProcAddress(bootBridge(), "phase3_boot_publish_image_v1"));
+        if (!publish || publish(endpoint.attached.get(), version, data.data(), uint32_t(data.size()))) return false;
+        endpoint.publishedVersion = version;
+        return true;
+    }
     bool publishImage(uint32_t version, const std::vector<uint8_t>& data) {
         if (!bootSession() || !attached || !version || data.empty() || data.size() > maxPeerImage) return false;
         using Publish = uint32_t(*)(void*, uint32_t, const uint8_t*, uint32_t);
@@ -391,7 +427,7 @@ public:
         if (!bindWorker) return true; // Older boot runtimes have no temporary fileports.
         HANDLE restricted = nullptr;
         if (!DuplicateHandle(GetCurrentProcess(), process, GetCurrentProcess(), &restricted,
-                             PROCESS_DUP_HANDLE, FALSE, 0)) return false;
+                             PROCESS_DUP_HANDLE | SYNCHRONIZE, FALSE, 0)) return false;
         return bindWorker(task, audit.pid, audit.version, restricted) != 0;
     }
     uint32_t makeTemp(HANDLE file) {
@@ -475,7 +511,8 @@ public:
         bootAudit(task, &audit);
         return audit;
     }
-    enum Action : uint32_t { allocate = 1, publish, lookup, destroy, insert, release, type, limit, pid, senders, sender, checkIn, disconnected, generation, queuedMessages };
+    enum Action : uint32_t { allocate = 1, publish, lookup, destroy, insert, release, type, limit, pid, senders, sender, checkIn, disconnected, generation, queuedMessages,
+                             extractOnce, cancelExtractOnce, supportsOnceHandoff };
     bool lost() { return task && call(disconnected) == 1; }
     uint32_t call(Action op, uint32_t port = 0, uint32_t arg = 0) {
         return control(task, op, port, arg);

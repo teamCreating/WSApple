@@ -292,6 +292,8 @@ pub(crate) enum Request {
     BootForegroundTask(u32),
     BootEnableForegroundReceiver,
     BootValidForegroundReply(u32, BootAudit, u32, BootAudit),
+    BootCancelExtractOnce(u32, u32),
+    BootLaunchTask(u32, u32),
 }
 #[derive(Serialize, Deserialize, Default)]
 pub(crate) struct Packet {
@@ -356,6 +358,7 @@ pub(crate) enum Reply {
     BootStatuses(Vec<[u32; 2]>),
     BootForegroundTask(u32, BootAudit),
     BootAttach(u32, u32),
+    BootLaunchTask(u32, BootAudit, Vec<u8>),
 }
 
 // Set by the boot supervisor when it creates a private task.
@@ -768,6 +771,16 @@ impl Client {
             _ => Err(INVALID_RIGHT),
         }
     }
+    pub fn launch_task(&mut self, pid: u32, version: u32) -> Kr<(u32, BootAudit, Vec<u8>)> {
+        if !matches!(self.service, Service::Private(_)) { return Err(INVALID_RIGHT); }
+        match self.call(Request::BootLaunchTask(pid, version)) {
+            Reply::BootLaunchTask(id, audit, data) if id != 0 && audit.pid == pid &&
+                (version == 0 && data.is_empty() || version == audit.version &&
+                    (1..=BOOT_IMAGE_LIMIT).contains(&data.len())) => Ok((id, audit, data)),
+            Reply::Value(Err(e)) => Err(e),
+            _ => Err(INVALID_RIGHT),
+        }
+    }
     pub fn boot_poll(&mut self, names: &[u32], flags: &[u32]) -> Kr<Vec<[u32; 2]>> {
         if !(1..=BOOT_POLL_LIMIT).contains(&names.len()) || flags.len() != names.len() ||
             flags.iter().any(|&f| f > 3 && f != BOOT_SEND_WATCH && f != BOOT_WATCH_DEPTH) {
@@ -945,6 +958,13 @@ impl Client {
             Reply::Extracted(port, kind) => Ok((port, kind)),
             Reply::Value(Err(e)) => Err(e),
             _ => Err(5),
+        }
+    }
+    pub fn boot_cancel_extract_once(&mut self, receiver: u32, alias: u32) -> u32 {
+        match &self.service {
+            Service::Local(kernel, task) => kernel.cancel_extract_once(*task, receiver, alias).err().unwrap_or(0),
+            Service::Private(_) => self.code(Request::BootCancelExtractOnce(receiver, alias)),
+            _ => INVALID_RIGHT,
         }
     }
     pub fn terminate_process(&mut self, pid: u32, signal: u32) -> Result<(), i32> {
@@ -1331,7 +1351,7 @@ mod spawn_tests {
         let client = Client::local(kernel.clone());
         let (_, id) = client.local_task().unwrap();
         let audit = BootAudit { pid: 4, uid: 501, gid: 501, version: 4 };
-        for request in [Request::BootEnableTaskNameBroker, Request::BootForegroundTask(4),
+        for request in [Request::BootEnableTaskNameBroker, Request::BootForegroundTask(4), Request::BootLaunchTask(4, 0),
             Request::BootEnableForegroundReceiver, Request::BootValidForegroundReply(3, audit, 4, audit)] {
             assert!(matches!(kernel.dispatch(id, request), Reply::Value(Err(INVALID_RIGHT))));
         }

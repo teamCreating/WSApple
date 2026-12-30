@@ -2632,8 +2632,9 @@ public:
     bool canQueryTaskNames() const {
         return publishedImage && !kernel.uid && kernel.parentPid == 1 && kernel.auditVersion;
     }
-    void publishServiceImage(const std::vector<uint8_t>& bytes) {
-        publishedImage = systemTransport() && session.publishImage(kernel.auditVersion, bytes);
+    void publishServiceImage(const std::vector<uint8_t>& bytes, uint32_t committedVersion = 0) {
+        publishedImage = systemTransport() && ((committedVersion && kernel.auditVersion == committedVersion) ||
+                                                session.publishImage(kernel.auditVersion, bytes));
         if (trace) std::fprintf(stderr, "ipc=boot-image pid=%u version=%u published=%d\n",
                                 selfPid, kernel.auditVersion, publishedImage);
     }
@@ -2644,6 +2645,18 @@ public:
         if (auto fg = foregroundPeer(token[5]); fg && fg->identity.token() == token)
             return session.peerImage(fg->identity.pid, fg->identity.version);
         return {};
+    }
+    std::optional<BootAudit> processIdentity(uint32_t pid) {
+        if (auto target = launchPeer(pid)) return target->identity;
+        return observedIdentity(pid);
+    }
+    std::vector<uint8_t> processImage(const std::array<uint32_t, 8>& token) {
+        if (canInspectPeerPaths() && token[7]) {
+            std::vector<uint8_t> bytes;
+            if (auto target = launchPeer(token[5], token[7], &bytes); target && target->identity.token() == token)
+                return bytes;
+        }
+        return peerImage(token);
     }
     bool canManageSibling(uint32_t pid) {
         if (!taskNameBroker || !canQueryTaskNames() || selfPid <= 1 || pid <= 1 || pid == selfPid ||
@@ -2663,6 +2676,10 @@ public:
     }
     bool bindFileWorker(BootAudit audit, HANDLE process) {
         return selfPid == 1 && !sessionDisconnected && session.bindFileWorker(audit, process);
+    }
+    bool seedLaunchImage(BootAudit audit, const std::vector<uint8_t>& image) {
+        return serviceLauncher && selfPid == 1 && !kernel.uid && !kernel.gid && !sessionDisconnected &&
+               session.seedLaunchImage(audit, image);
     }
     uint32_t makeDataPort(HANDLE file, std::string_view path = {}, bool writer = false) {
         if (!systemTransport() || !publishedImage || (writer && path.empty())) return 0;
@@ -3293,6 +3310,7 @@ public:
             bool caller = a[0] == kTaskName && kernelSends.contains(kTaskName);
             auto child = caller ? liveChild(pid) : std::optional<BootAudit>{};
             auto peer = caller && !child && pid != selfPid ? livePeer(pid) : std::optional<PeerIdentity>{};
+            if (caller && !child && !peer && pid != selfPid) peer = launchPeer(pid);
             if (!caller || (pid != selfPid && !peer && !child)) {
                 uint32_t empty = 0;
                 guest.copyOut(a[2], &empty, sizeof empty);

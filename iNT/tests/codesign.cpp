@@ -1351,6 +1351,16 @@ static bool checkPeerImage() {
         bsd.group = 222;
         const BootAudit peer{222, 501, 501, 405};
         auto published = PeerImage::encode(image, 222, 405, 200, executable, bsd);
+        const auto shortInfo = PeerImage::pidInfo(published, peer, 0, 0, 13, 64,
+            [&](const void* data, size_t length) {
+                auto& value = *static_cast<const ProcShortInfo*>(data);
+                return length == 64 && value.pid == peer.pid && value.group == bsd.group &&
+                    value.parentPid == 1 && value.status == 2 && value.credentials.uid == peer.uid &&
+                    value.credentials.gid == peer.gid && value.command == bsd.command && value.flags == bsd.flags;
+            });
+        if (shortInfo.error || shortInfo.value != 64 ||
+            PeerImage::pidInfo(published, peer, 0, 0, 13, 63,
+                [](const void*, size_t) { return false; }).value != ENOMEM_) return false;
         unsigned writes = 0;
         auto query = [&](BootAudit sender, uint32_t uid, uint32_t gid, uint32_t flavor, uint32_t size) {
             return PeerImage::pidInfo(published, sender, uid, gid, flavor, size,

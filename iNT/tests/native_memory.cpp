@@ -65,13 +65,15 @@ static void checkHardwareSysctls(Process& process, WindowsMemory& memory, uint64
 
 // Exercise both the reservation budget and the page-in backend's private
 // write accounting without running a privileged launchd or a service proxy.
-static void checkMemoryLimits(const Image& image, Bytes bytes, bool pageIn, bool dual, bool softActive = false) {
+static void checkMemoryLimits(const Image& image, Bytes bytes, bool pageIn, bool dual, bool softActive = false,
+                              bool idroid = false) {
     struct ProbeMemory : WindowsMemory {
         using WindowsMemory::WindowsMemory;
         bool tracking = false;
         std::vector<uint64_t> rearmed;
         void rearmWrite(uint64_t page) override { rearmed.push_back(page); }
         bool canPageIn() const override { return tracking; }
+        bool supportsChildWait() const override { return true; }
     } memory(image);
     memory.tracking = pageIn;
     Mounts paths;
@@ -79,6 +81,11 @@ static void checkMemoryLimits(const Image& image, Bytes bytes, bool pageIn, bool
     paths.systemIdentity = identity.get();
     paths.systemParent = 1;
     paths.systemPid = 2;
+    if (idroid) {
+        paths.systemService = true;
+        paths.systemChildren = std::make_shared<system_process::Table>();
+        paths.systemChildren->enableIdleExit({}, false, true);
+    }
     auto& limits = paths.membership;
     require(limits.setMemoryLimits(-1, -1) && !limits.memoryLimitMB);
     require(limits.setMemoryLimits(0, 0) && !limits.memoryLimitMB);
@@ -88,6 +95,7 @@ static void checkMemoryLimits(const Image& image, Bytes bytes, bool pageIn, bool
     require(limits.setMemoryLimits(softActive ? 3 : 32, dual || softActive ? 3 : 32));
     limits.activeLimitFatal = !softActive;
     limits.inactiveLimitFatal = !softActive || dual;
+    if (idroid) require(paths.systemChildren->publishManagedWorker(2, GetCurrentProcessId(), false, limits));
     Process process(memory);
     process.load(image, bytes, {}, paths);
     auto check = [&](bool fits) {
@@ -146,6 +154,57 @@ static void checkMemoryLimits(const Image& image, Bytes bytes, bool pageIn, bool
     auto dirtyControl = [&](unsigned operation, unsigned value) {
         require(!process.syscall(idroid::gen::B_proc_info, {8, paths.systemPid, operation, value}).error);
     };
+    if (idroid) {
+        dirtyControl(1, 7);
+        dirtyControl(2, 1);
+        // Cross 3 MiB, keep the pages charged, then write a reusable page
+        // after the service reports clean, as in linkd's startup trace.
+        constexpr uint64_t size = 4ull << 20;
+        auto alloc = process.syscall(idroid::gen::B_mmap, {0, size, 3, 0x1002, UINT64_MAX});
+        require(!alloc.error);
+        if (pageIn) {
+            for (uint64_t offset = 0; offset < size; offset += kPage)
+                require(process.pageProtection(alloc.value + offset, false, true) == 3);
+            require(!process.syscall(idroid::gen::B_madvise, {alloc.value, kPage, 7}).error);
+            require(process.pageProtection(alloc.value, true) == 1);
+        }
+        dirtyControl(2, 0);
+        if (pageIn) require(process.pageProtection(alloc.value, false, true) == 3);
+        check(true);
+        auto invalid = process.syscall(idroid::gen::B_memorystatus_control, {7, 2, 0, alloc.value, 8});
+        require(invalid.error && invalid.value == idroid::darwin::EINVAL_);
+        auto init = process.syscall(idroid::gen::B_memorystatus_control, {7, 1, 0, alloc.value, 16});
+        require(init.error && init.value == idroid::darwin::EPERM_);
+        auto snapshot = process.syscall(idroid::gen::B_memorystatus_control, {3});
+        require(!snapshot.error && !snapshot.value);
+        auto list = process.syscall(idroid::gen::B_memorystatus_control, {1});
+        require(!list.error && list.value == 2 * sizeof(MemoryStatusPriority));
+        auto control = [&](uint32_t command, uint64_t address = 0) {
+            return process.syscall(idroid::gen::B_memorystatus_control,
+                                   {command, 2, 0, address ? address : alloc.value, sizeof(MemoryStatusLimits)});
+        };
+        auto fault = control(7, 1);
+        require(fault.error && fault.value == idroid::darwin::EFAULT_);
+        require(!control(8).error);
+        MemoryStatusLimits properties{};
+        memory.read(alloc.value, &properties, sizeof properties);
+        require(properties.active == (softActive ? 3 : 32) && properties.inactive == 3 &&
+                properties.activeAttr == !softActive && properties.inactiveAttr == 1);
+        properties = {14, 0, 10, 1};
+        memory.write(alloc.value, &properties, sizeof properties);
+        require(!control(7).error && !control(8, alloc.value + 16).error);
+        memory.read(alloc.value + 16, &properties, sizeof properties);
+        require(properties.active == 14 && properties.inactive == 10 &&
+                properties.activeAttr == 0 && properties.inactiveAttr == 1);
+        auto single = process.syscall(idroid::gen::B_memorystatus_control,
+            {1, 2, 0, alloc.value, sizeof(MemoryStatusPriority)});
+        require(!single.error && single.value == sizeof(MemoryStatusPriority));
+        MemoryStatusPriority priority{};
+        memory.read(alloc.value, &priority, sizeof priority);
+        require(priority.pid == 2 && priority.limitMiB == 14 && priority.priority == 0 &&
+                priority.state == (2 | 16 | 32));
+        return;
+    }
     check(true); // Positive priority before tracking starts.
     dirtyControl(1, 1);
     check(!dual);
@@ -153,6 +212,75 @@ static void checkMemoryLimits(const Image& image, Bytes bytes, bool pageIn, bool
     check(true);
     dirtyControl(2, 0);
     check(!dual);
+}
+
+static void checkJetsamMetadata() {
+    using namespace system_process;
+    constexpr auto large = 16ull << 30;
+    require(!IdleExitPolicy::select(30000, 0, 150, large, 5, 0).budget);
+    require(IdleExitPolicy::select(30000, 0, 150, large, 5, 0, true).pressure);
+    require(!IdleExitPolicy::select(30000, 0, 150, large, 20, 50, true).budget);
+    BootWorkers workers{};
+    auto memory = std::make_unique<BootMemory>();
+    Mounts::Membership spawn;
+    require(spawn.setMemoryLimits(14, 10));
+    spawn.jetsamPriority = 40;
+    spawn.activeLimitFatal = false;
+    require(workers.publish(132, GetCurrentProcessId()));
+    require(!workers.publishJetsam(*memory, 132, spawn).error);
+    MemoryStatusLimits limits{};
+    require(!workers.memoryLimits(*memory, 132, limits, false).error);
+    require(limits.active == 14 && limits.inactive == 10 && !limits.activeAttr && limits.inactiveAttr == 1);
+    limits = {15, 1, 11, 0};
+    require(!workers.memoryLimits(*memory, 132, limits, true).error);
+    require(!workers.publishJetsam(*memory, 132, spawn).error); // setexec
+    limits = {};
+    require(!workers.memoryLimits(*memory, 132, limits, false).error);
+    require(limits.active == 15 && limits.inactive == 11 && limits.activeAttr == 1 && !limits.inactiveAttr);
+    std::vector<MemoryStatusPriority> list;
+    require(!workers.priorityList(*memory, 0, list).error && list.size() == 2);
+    require(list.back().pid == 132 && list.back().priority == 40 && list.back().limitMiB == 15);
+    auto slot = workers.idleSlot(132);
+    require(slot && workers.setPriority(*memory, 132, 90, 1, true).error);
+    require(slot->update(132, IdleExitSlot::managed, IdleExitSlot::managed, 0));
+    require(!workers.setPriority(*memory, 132, 110, 1, false).error);
+    require(!workers.setPriority(*memory, 132, 90, 0x123456789ull, true).error);
+    auto query = [&]() {
+        list.clear();
+        require(!workers.priorityList(*memory, 132, list).error && list.size() == 1);
+        return list.front();
+    };
+    slot->publishActivity(132, proc_dirty::visible);
+    require(query().priority == 110);
+    slot->publishActivity(132, proc_dirty::tracked | proc_dirty::allowsIdleExit);
+    auto clean = query();
+    require(clean.priority == 90 && clean.state == (1 | 2 | 4 | 16 | 32) && clean.userData == 0x123456789ull);
+    require(!workers.setPriority(*memory, 132, 0, 42, true).error);
+    require(!workers.publishJetsam(*memory, 132, spawn).error);
+    require(query().priority == 0 && query().userData == 42 && !(query().state & 4));
+    require(slot->update(132, IdleExitSlot::elevated, IdleExitSlot::elevated, 0));
+    require(query().priority == 40 && (query().state & 8));
+    workers.retire(132);
+    require(workers.publish(161, GetCurrentProcessId()));
+    require(workers.memoryLimits(*memory, 132, limits, true).error);
+    require(workers.memoryLimits(*memory, 161, limits, false).error);
+    require(spawn.setMemoryLimits(6, 6));
+    require(!workers.publishJetsam(*memory, 161, spawn).error);
+    require(!workers.memoryLimits(*memory, 161, limits, false).error);
+    require(limits.active == 6 && limits.inactive == 6 && !limits.activeAttr && limits.inactiveAttr == 1);
+}
+
+static void checkAllMemoryLimits(const Image& image, Bytes bytes) {
+    checkJetsamMetadata();
+    for (bool pageIn : {false, true}) {
+        for (bool dual : {false, true}) {
+            checkMemoryLimits(image, bytes, pageIn, dual);
+            // Equal 3 MiB thresholds can still have separate fatal flags.
+            checkMemoryLimits(image, bytes, pageIn, dual, true);
+        }
+        checkMemoryLimits(image, bytes, pageIn, true, false, true);
+        checkMemoryLimits(image, bytes, pageIn, true, true, true);
+    }
 }
 
 static void checkWorkloopBudget() {
@@ -3572,6 +3700,12 @@ static void checkTccExtensions() {
 }
 
 int main(int argc, char** argv) {
+    if (argc == 2 && std::string_view(argv[1]) == "--jetsam") {
+        std::ifstream input("build/hello", std::ios::binary);
+        std::vector<uint8_t> bytes(std::istreambuf_iterator<char>{input}, {});
+        checkAllMemoryLimits(parse(bytes), bytes);
+        return 0;
+    }
     checkTccExtensions();
     if (argc == 2 && (std::string_view(argv[1]) == "--bench-advice" ||
                       std::string_view(argv[1]) == "--bench-protect" ||
@@ -3879,12 +4013,7 @@ int main(int argc, char** argv) {
     checkSystemAttributes(image, bytes);
     checkFileLimits(image, bytes);
     checkPolicySession(image, bytes);
-    for (bool pageIn : {false, true})
-        for (bool dual : {false, true}) {
-            checkMemoryLimits(image, bytes, pageIn, dual);
-            // Equal 3 MiB thresholds can still have separate fatal flags.
-            checkMemoryLimits(image, bytes, pageIn, dual, true);
-        }
+    checkAllMemoryLimits(image, bytes);
     for (int pass = 0; pass < 2; ++pass) {
         WindowsMemory memory(image);
         Process process(memory);

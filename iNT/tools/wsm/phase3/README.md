@@ -57,6 +57,8 @@ python tools/ipa.py run-pasteboard-group --sysroot .cache/sysroot com.xsxs18.Fil
 
 `phase3_boot_foreground_task_v1` 仅返回同一父任务授权的应用任务编号和审计身份，供调用者本地查询 PID 和审计令牌。每次使用时都要核验任务和镜像代数。查询不记录消息送达，不能据此读取签名或建立凭证。任一端换入新镜像或退出都会终止原授权。运行这条前台启动路径须使用配套的私有桥。
 
+另一路只读查询供已核验的 runningboardd 使用。launchd 在放行直接启动的 mobile 工作进程前，用 `phase3_boot_seed_image_v1` 暂存签名和 BSD 信息。工作进程发布镜像时替换暂存信息。xpcproxy 换入应用或扩展时，在通知 NOTE_EXEC 前按新审计代次发布镜像。`phase3_boot_launch_task_v1` 校验同一父任务、角色和 Windows 进程存活状态。代次为零只查询任务编号和身份，读取镜像须提供匹配的非零代次。该查询不会登记收件记录，也不授予进程控制权或额外转发权。
+
 如果应用尚未直接给 runningboardd 发消息，runningboardd 仍可在完整收到同级进程的请求后，通过该请求头携带的一次性回复权回送只读任务名。发送时重新核验请求者与前台应用，限 `COPY_SEND`。普通发送、来自描述符的一次性权利以及部分投递的请求均不适用。一般接收方必须已经直接收到该应用的消息且身份仍有效，否则收到失效名称。
 
 原版 SpringBoard 可能先收到 runningboardd 的回复，再收到前台应用的首条消息。只有已核验 24C69 签名、路径和账户的 SpringBoard 能以直接启动的移动服务身份启用 `phase3_boot_enable_foreground_receiver_v1`。收到上述一次性回复时，`phase3_boot_valid_foreground_reply_v1` 核对三方任务、审计代数、同一父任务、服务角色和两端互相收件记录。通过完整投递后，SpringBoard 能对此名查询 PID 与审计令牌，使用时再次核验。该查询不创建应用观察记录，不授予读取签名、查询任意 PID 或转发的权限。实际收到应用消息后按原有规则处理。
@@ -66,6 +68,8 @@ python tools/ipa.py run-pasteboard-group --sysroot .cache/sysroot com.xsxs18.Fil
 可选接口 `uint32_t phase3_boot_poll(Task *task, const uint32_t *names, const uint32_t *flags, uint32_t *results, uint32_t count)` 允许在一次只读快照中混合查询同一系统任务的 1 至 256 个名称。按输入顺序，每项写两个 32 位字：标志 0 返回 `[队列长度, 0]`，1 返回 `[队列长度, 是否有发送权]`，2 返回 `[端口类型位图, 0]`。类型与 `phase3_v2_control` 的操作 7 一致，未知名称返回零；队列查询要求接收权。仅当标志 1 的有效接收端没有本地发送权时，才需要搜索其他任务的发送权。成功返回零；空指针、无效数量、未知标志或未获授权均返回非零，不写入结果。旧桥或查询失败时仍可回退到原有接口。
 
 在 System Mode 的消息体中，若复制的发送权在入队前已成为死名，接收方得到 `MACH_PORT_DEAD`，发送方保留原死名引用。宿主处理已观察到的死亡，配套私有桥在队列锁内检查并发发生的死亡。此规则也适用于已经展开的端口数组。未知名称仍会导致整条消息失败，死名不能用作发送目标。使用配套 DLL 运行 `build/trust_ports.exe --service-bootstrap` 可检查带有一次性完成通知的图层提交。
+
+转移接收权时，原任务可能仍持有指向该端口的一次性发送权。宿主在入队前为这些名称逐个建立共享权利，入队成功后保留客体名称并切换到共享队列。失败时静默撤销临时权利，避免产生伪造的 MACH_NOTIFY_SEND_ONCE。重试时重新枚举当前持有的名称。此路径需要配套 DLL 的控制操作 16 至 18。可在仓库根目录运行 `.\build.ps1 -Bridge` 一起构建宿主和私有桥。
 
 宿主创建任务时绑定客体 PID、UID、GID 和审计代数。成功 exec 时，`phase3_boot_exec` 只更新该 worker 已绑定任务的代数。调用通过宿主继承的私有管道传递，TCP 接口拒绝此请求。Mach 审计尾部保留入队时的身份。`phase3_boot_received_audit_v2` 将快照传给宿主，System Mode 需配套更新宿主和 DLL。WSM 传输任务号继续用于连接与端口权利。审计登录会话待实现。
 
@@ -154,7 +158,7 @@ QuartzCore 创建远程上下文时，客户端会显式发送自己的任务名
 
 ### 系统数据卷的匿名临时文件
 
-使用 `--expanded-services --temp-fileports` 校验配套的 DLL 和 sessiond。启动管理器在子进程恢复运行前按 PID 和审计代次绑定一次工作进程引用，仅授予 PROCESS_DUP_HANDLE。绑定只供文件端口使用，不影响其他私有通道请求。
+使用 `--expanded-services --temp-fileports` 校验配套的 DLL 和 sessiond。启动管理器在子进程恢复运行前按 PID 和审计代次绑定一次工作进程引用。PROCESS_DUP_HANDLE 用于文件端口，SYNCHRONIZE 用于只读查询时检查工作进程是否已退出。
 
 已验证的平台进程可导出系统数据卷上已解除链接的普通读写文件。受保护、追加和非阻塞描述符不在支持范围内。WSM 令排队中的发送权保留同一个打开文件，导入方获得带 CLOEXEC 的描述符，共享当前位置。没有客体可见的原生句柄或可重开的路径。旧版 DLL 无此接口。
 

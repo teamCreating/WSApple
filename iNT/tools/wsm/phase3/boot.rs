@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// # Safety
-/// The supervisor transfers a PROCESS_DUP_HANDLE-only reference to its
+/// The supervisor transfers a PROCESS_DUP_HANDLE | SYNCHRONIZE reference to its
 /// suspended child. Consume the reference even when binding is rejected.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn phase3_boot_file_worker_v1(
@@ -415,6 +415,42 @@ pub extern "C" fn phase3_boot_mark_foreground_v1(
 ) -> u32 {
     let Some((kernel, parent)) = root.0.local_task() else { return super::INVALID; };
     kernel.mark_foreground(parent, BootAudit { pid, uid, gid, version }).err().unwrap_or(0)
+}
+
+/// # Safety
+/// The local supervisor supplies the verified image and the exact audit
+/// identity while the worker is suspended. Both buffers are host memory.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn phase3_boot_seed_image_v1(
+    root: &Task, audit: *const BootAudit, data: *const u8, len: u32,
+) -> u32 {
+    let Some((kernel, parent)) = root.0.local_task() else { return super::INVALID; };
+    if audit.is_null() || data.is_null() || !(1..=BOOT_IMAGE_LIMIT).contains(&(len as usize)) {
+        return super::INVALID;
+    }
+    let (audit, image) = unsafe { (*audit, std::slice::from_raw_parts(data, len as usize)) };
+    kernel.seed_launch_image(parent, audit, image).err().unwrap_or(0)
+}
+
+/// # Safety
+/// Audit and length are writable and disjoint. A nonzero version requests
+/// the image in a disjoint host buffer of at least capacity bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn phase3_boot_launch_task_v1(
+    child: &mut Task, pid: u32, version: u32, audit: *mut BootAudit,
+    out: *mut u8, capacity: u32, length: *mut u32,
+) -> u32 {
+    if audit.is_null() || length.is_null() { return 0; }
+    unsafe { audit.write(BootAudit::default()); length.write(0); }
+    if version != 0 && (out.is_null() || capacity == 0) { return 0; }
+    let Ok((id, identity, bytes)) = child.0.launch_task(pid, version) else { return 0; };
+    if bytes.len() > capacity as usize { return 0; }
+    unsafe {
+        if !bytes.is_empty() { std::ptr::copy_nonoverlapping(bytes.as_ptr(), out, bytes.len()); }
+        audit.write(identity);
+        length.write(bytes.len() as u32);
+    }
+    id
 }
 
 /// The host must verify runningboardd and publish the current image first.

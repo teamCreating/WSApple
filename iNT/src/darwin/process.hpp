@@ -158,6 +158,7 @@ class Process {
     system_process::IdentityUpdates* systemIdentity = nullptr;
     uint32_t portHardLimit = 0;
     uint32_t* dirtyStatus = nullptr;
+    system_process::IdleExitSlot* jetsamSlot = nullptr;
     system_process::IdleExitSlot* idleExit = nullptr;
     LONG* suspendCounter = nullptr;
     bool foregroundApplication = false;
@@ -371,6 +372,7 @@ class Process {
     size_t loadedMediaPages = 0;
     size_t chargedPages = 0;
     struct FootprintLimit { uint64_t bytes; bool fatal; };
+    bool advisoryJetsam = false;
     bool reportedSoftLimit = false;
     FootprintLimit privateLimit() const {
         bool active = true;
@@ -384,7 +386,11 @@ class Process {
         }
         auto limit = !active && membership.inactiveMemoryLimitMB ?
             membership.inactiveMemoryLimitMB : membership.memoryLimitMB;
-        return {uint64_t(limit) << 20, active ? membership.activeLimitFatal : membership.inactiveLimitFatal};
+        // In an iDroid session the spawn limits are guest metadata. A clean
+        // transition can lower the threshold while the existing footprint
+        // remains charged. Only the session's pressure policy may reclaim it.
+        return {uint64_t(limit) << 20,
+                !advisoryJetsam && (active ? membership.activeLimitFatal : membership.inactiveLimitFatal)};
     }
     void chargePrivate(uint64_t address, Page& page) {
         if (!membership.memoryLimitMB || page.charge == Charge::privatePage || page.media || page.view ||
@@ -2062,7 +2068,17 @@ class Process {
                                               special.has_value(), audit, proxy && canSetSystemSpawnPolicy());
                                       },
                                       [&](BootAudit audit) { return ports.markForeground(audit); },
-                                      [&](BootAudit audit, HANDLE worker) { return ports.bindFileWorker(audit, worker); },
+                                      [&](BootAudit audit, HANDLE worker, const Mounts::Signing& signing,
+                                          const system_process::Startup& target) {
+                                          if (!ports.bindFileWorker(audit, worker)) return false;
+                                          if (NotificationEndpoint::validIdentity(audit) && !signing.serviceProxy) {
+                                              auto image = system_process::launchImage(worker, signing, audit,
+                                                  target.launchPersona, target.group, target.session, path, target.credentials);
+                                              if (!ports.seedLaunchImage(audit, image) && ports.trace)
+                                                  std::fprintf(stderr, " launch-image-deferred=%u", audit.pid);
+                                          }
+                                          return true;
+                                      },
                                       processTrust, application,
                                       suspended, !application && (state.registeredBootstrap || bootstrap),
                                       policy, ports.trace, registered, systemEnvironment);
@@ -2161,6 +2177,7 @@ class Process {
             auto next = flags.load() | (control & (tracked | allowsIdleExit));
             if (policy) next = (next & ~(deferrals << policyShift)) | (policy << policyShift);
             flags.store(next);
+            if (jetsamSlot) jetsamSlot->publishActivity(ports.selfPid, next);
             if (idleExit) idleExit->store(idleExit->request, 0);
             return {0};
         }
@@ -2176,6 +2193,7 @@ class Process {
         if (bool(prior & dirty) == bool(control)) return {EALREADY_, true};
         const auto next = control ? prior | dirty : prior & ~dirty;
         flags.store(next);
+        if (jetsamSlot) jetsamSlot->publishActivity(ports.selfPid, next);
         if (idleExit) idleExit->transition(next, GetTickCount64());
         return {0};
     }
@@ -2186,6 +2204,34 @@ class Process {
         constexpr uint32_t getPriorityList = 1;
         constexpr auto entrySize = sizeof(MemoryStatusPriority);
         const auto cmd = uint32_t(a[0]);
+        if (children && children->idroidJetsamEnabled()) {
+            if (cmd == 3) return {0}; // iDroid has no archived Jetsam snapshot.
+            if (cmd == getPriorityList) {
+                if (!credentials || ports.kernel.uid) return {EPERM_, true};
+                const auto pid = uint32_t(a[1]);
+                std::vector<MemoryStatusPriority> entries;
+                auto result = children->priorityList(pid, entries);
+                if (result.error) return result;
+                if (pid && entries.empty()) return {ESRCH_, true};
+                if (!a[3] || !a[4]) return {entries.size() * entrySize};
+                const auto bytes = std::min<uint64_t>(entries.size(), a[4] / entrySize) * entrySize;
+                if (bytes && !copyOut(a[3], entries.data(), bytes)) return {EFAULT_, true};
+                return {bytes};
+            }
+            if (cmd == 7 || cmd == 8) {
+                const auto pid = uint32_t(a[1]);
+                if (!credentials || ports.kernel.uid || pid == 1) return {EPERM_, true};
+                if (!pid || !a[3] || a[4] != sizeof(MemoryStatusLimits)) return {EINVAL_, true};
+                if (pid != ports.selfPid && ports.selfPid != 1 && !ports.canManageSibling(pid))
+                    return {EPERM_, true};
+                MemoryStatusLimits limits{};
+                if (cmd == 7 && !copyIn(a[3], &limits, sizeof limits)) return {EFAULT_, true};
+                auto result = children->memoryLimits(pid, limits, cmd == 7);
+                if (result.error) return result;
+                if (cmd == 8 && !copyOut(a[3], &limits, sizeof limits)) return {EFAULT_, true};
+                return {0};
+            }
+        }
         if (children && children->idleExitEnabled() && (cmd == 2 || (cmd >= 14 && cmd <= 17))) {
             const auto pid = uint32_t(a[1]);
             if (!pid) return {EINVAL_, true};
@@ -2199,11 +2245,13 @@ class Process {
             }
             if (cmd == 2) {
                 // SET_PRIORITY_PROPERTIES, PRIORITY_ASSERTION from RunningBoard.
-                if (!a[2]) return {ENOSYS_, true};
-                if (a[2] != 1 || !a[3] || a[4] != 16) return {EINVAL_, true};
+                if (!a[2] && !children->idroidJetsamEnabled()) return {ENOSYS_, true};
+                if (a[2] > 1 || !a[3] || a[4] != 16) return {EINVAL_, true};
                 struct Properties { int32_t priority; uint32_t reserved; uint64_t data; } prop;
                 if (!copyIn(a[3], &prop, sizeof prop)) return {EFAULT_, true};
                 if (prop.priority < -2 || prop.priority > 210) return {EINVAL_, true};
+                if (children->idroidJetsamEnabled())
+                    return children->setPriority(pid, prop.priority, prop.data, a[2] != 0);
                 const auto priority = prop.priority == -1 ? MemoryStatusPriority::defaultPriority :
                                       prop.priority <= 20 ? 0 : prop.priority;
                 return slot->update(pid, Slot::assertion, uint32_t(priority), GetTickCount64()) ?
@@ -4634,7 +4682,7 @@ public:
                 children = std::make_shared<system_process::Table>(system_process::Handle{}, limit);
             }
             if (paths.init && paths.idleExit && paths.signing.verifiedInitParent && paths.bootTrust)
-                children->enableIdleExit(paths.bootMinimized, ports.trace);
+                children->enableIdleExit(paths.bootMinimized, ports.trace, !paths.servicePolicy.empty());
             // Headless init creates its child table here. Bind the same lazy
             // index for both launch modes, inherited workers and exec images.
             if (cache && paths.systemMode()) {
@@ -4663,6 +4711,9 @@ public:
         sessionId = paths.init ? 0 : paths.systemParent ? paths.systemSession : 1;
         groupId = paths.init ? 0 : paths.systemParent ? paths.systemGroup : 1;
         membership = paths.membership;
+        advisoryJetsam = children && children->idroidJetsamEnabled() && paths.systemParent == 1 &&
+                         paths.managedImage() && !paths.applicationChild;
+        if (advisoryJetsam) children->publishJetsam(ports.selfPid, membership);
         ports.setNameLimits(membership.portSoftLimit, paths.systemPortHardLimit ? 0 : membership.portHardLimit);
         ports.kernel = {image.allImages, bool(image.auth), ports.selfPid};
         if (paths.notificationService) {
@@ -4726,6 +4777,10 @@ public:
                     suspendCounter = children->workerSuspendCounter(ports.selfPid);
                     if (auto slot = children->idleSlot(ports.selfPid)) {
                         slot->reset();
+                        if (advisoryJetsam) {
+                            jetsamSlot = slot;
+                            slot->publishActivity(ports.selfPid, dirtyStatus ? std::atomic_ref(*dirtyStatus).load() : 0);
+                        }
                         if (dirtyStatus && paths.systemService && !paths.signing.serviceProxy &&
                             !foregroundApplication && paths.bootTrust && paths.systemBootstrap &&
                             (paths.signing.flags & codesign::bootStatusPlatform) &&
@@ -4752,7 +4807,8 @@ public:
                     ProcBsdInfo bsd{};
                     describeBsd(bsd); // Missing start time must not prevent signing publication.
                     ports.publishServiceImage(system_process::PeerImage::encode(
-                        paths.signing, ports.selfPid, paths.systemAuditVersion, launchPersona, executablePath, bsd));
+                        paths.signing, ports.selfPid, paths.systemAuditVersion, launchPersona, executablePath, bsd),
+                        paths.systemBootstrap->publishedVersion);
                     if (!paths.metalBundle.empty() && children) {
                         const bool defer = children->limit() > 64 && (paths.systemService || paths.systemWidget) &&
                             paths.signing.identifier != "com.apple.springboard" &&
@@ -5144,10 +5200,10 @@ public:
                 return auditFailure({EFAULT_, true}, "unreadable-token");
             if (audited && pid > 1 && pid != ports.selfPid && ports.kernel.parentPid == 1 &&
                 children && !children->has(pid)) {
-                // The bridge validates the live task and version. The local
-                // observation must also match the entire delivered audit token.
+                // A delivered sender or a verified broker lookup must match
+                // the full token and the current image generation.
                 if (token[5] != pid || !system_process::PeerImage::decode(
-                        ports.peerImage(token), pid, token[7], query, signing))
+                        ports.processImage(token), pid, token[7], query, signing))
                     return auditFailure({ESRCH_, true}, "target-outside-scope");
                 if (traceAudit) std::fprintf(stderr, " audit-source=boot-peer");
             } else if (pid != ports.selfPid) {
@@ -5847,7 +5903,9 @@ public:
             if (a[0] != 2) return {ENOTSUP_, true}; // PROC_INFO_CALL_PIDINFO
             if (a[2] == 24 || a[2] == 25) // PROC_PIDEXITREASONINFO / PROC_PIDEXITREASONBASICINFO
                 return procExitReason(uint32_t(a[1]), a[4], uint32_t(a[5]), a[2] == 25);
-            if ((a[2] == 13 || a[2] == 18) && uint32_t(a[1]) != ports.selfPid) {
+            const bool brokerShort = a[2] == 13 && uint32_t(a[1]) != ports.selfPid &&
+                ports.canInspectPeerPaths() && children && !children->has(uint32_t(a[1]));
+            if ((a[2] == 13 || a[2] == 18) && uint32_t(a[1]) != ports.selfPid && !brokerShort) {
                 // PROC_PIDT_SHORTBSDINFO / PROC_PIDT_BSDINFOWITHUNIQID.
                 const bool full = a[2] == 18;
                 const auto size = full ? sizeof(ProcBsdWithUniqueInfo) : sizeof(ProcShortInfo);
@@ -5869,10 +5927,10 @@ public:
                 return copyOut(a[4], &info, sizeof info) ? Result{sizeof info} : Result{EFAULT_, true};
             }
             if (uint32_t(a[1]) != ports.selfPid) {
-                if (a[2] != 3 && a[2] != 11) return {ESRCH_, true};
-                auto peer = ports.observedIdentity(uint32_t(a[1]));
+                if (a[2] != 3 && a[2] != 11 && !brokerShort) return {ESRCH_, true};
+                auto peer = ports.processIdentity(uint32_t(a[1]));
                 if (!peer) return {ESRCH_, true};
-                return system_process::PeerImage::pidInfo(ports.peerImage(peer->token()), *peer,
+                return system_process::PeerImage::pidInfo(ports.processImage(peer->token()), *peer,
                     ports.kernel.uid, ports.kernel.gid, uint32_t(a[2]), uint32_t(a[5]),
                     [&](const void* p, size_t n) { return copyOut(a[4], p, n); });
             }

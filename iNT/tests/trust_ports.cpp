@@ -3050,6 +3050,48 @@ static int bootForegroundTaskNames() {
         std::memcpy(msg, request, sizeof request);
         return !broker.trap(M_mach_msg_trap, {0, 3, sizeof request, sizeof msg, broker.reply}) && msg[8] == error;
     };
+    // launchd has started a mobile extension, but it has never sent an IPC.
+    // Reproduce the RBS lookup before the worker publishes its own image.
+    {
+        const iuwp::BootAudit ext{324, 501, 501, 598};
+        auto grant = supervisor.copyBootstrap(service, ext);
+        CHECK(grant.name && supervisor.bindFileWorker(ext, GetCurrentProcess()));
+        CHECK(lookup(broker, ext.pid) == 5 && !msg[128]);
+        const std::vector<uint8_t> seed{9, 7}, published{5, 3};
+        CHECK(supervisor.seedLaunchImage(ext, seed));
+        CHECK(!lookup(broker, ext.pid));
+        const auto handle = msg[128];
+        const auto token = ext.token();
+        CHECK(handle && info(handle, 15, 0) && !std::memcmp(msg + 10, token.data(), sizeof token));
+        CHECK(info(handle, 17, 4) && broker.ports.processImage(token) == seed);
+        CHECK(!broker.ports.observedIdentity(ext.pid) && broker.ports.peerImage(token).empty());
+        CHECK(!broker.ports.canManageSibling(ext.pid) && !broker.ports.canWatchPeerExit(ext.pid));
+        CHECK(broker.sendName(handle, 19) == MACH_SEND_INVALID_RIGHT);
+        CHECK(lookup(ordinary, ext.pid) == 5 && ordinary.ports.processImage(token).empty());
+        SessionIpc child;
+        CHECK(child.bootChild(grant) && child.publishImage(ext.version, published));
+        CHECK(broker.ports.processImage(token) == published && !lookup(broker, ext.pid) && msg[128] == handle);
+        auto wrong = token;
+        ++wrong[2];
+        CHECK(broker.ports.processImage(wrong).empty());
+        CHECK(SessionIpc::bootExec(grant, ext.version + 1) && child.publishImage(ext.version + 1, published));
+        CHECK(info(handle, 15, 4) && lookup(broker, ext.pid) == 5 && broker.ports.processImage(token).empty());
+    }
+    {
+        // A widget uses a root xpcproxy, drops both IDs and commits NOTE_EXEC.
+        const iuwp::BootAudit proxyAudit{136, 0, 0, 247}, widget{136, 501, 501, 248};
+        auto grant = supervisor.copyBootstrap(service, proxyAudit, 0, true);
+        CHECK(grant.name && supervisor.bindFileWorker(proxyAudit, GetCurrentProcess()));
+        SessionIpc child;
+        CHECK(child.bootChild(grant) && child.dropProxyIds(0, 501) && child.dropProxyIds(501, 501));
+        CHECK(lookup(broker, widget.pid) == 5 && SessionIpc::bootExec(grant, widget.version));
+        CHECK(SessionIpc::publishExecImage(grant, widget.version, {4, 5, 6}));
+        CHECK(!lookup(broker, widget.pid));
+        const auto name = msg[128];
+        CHECK(name && info(name, 15, 0) && !std::memcmp(msg + 10, widget.token().data(), sizeof widget.token()));
+        CHECK(!broker.ports.canManageSibling(widget.pid) && !broker.ports.observedIdentity(widget.pid));
+        CHECK(SessionIpc::bootExec(grant, widget.version + 1) && info(name, 15, 4));
+    }
     const iuwp::BootAudit subject{38, 501, 501, 61};
     const auto token = subject.token();
     auto targetGrant = supervisor.copyBootstrap(mailbox, subject);
@@ -3709,6 +3751,78 @@ static int bootExplicitTaskNames() {
             if (tx.send(request) || tx.trap(M_mach_msg_trap, {0, 0x102, 0, sizeof msg, tx.reply})) return 0;
             return tx.guest.words[9] == (18u << 16) ? tx.guest.words[7] : 0;
         };
+        for (bool exported : {false, true}) {
+            // A receive-only name disappears at handoff. Both previously
+            // extracted aliases still refer to the same port object.
+            auto monitor = completion;
+            auto once = extract(), unused = extract();
+            CHECK(once && unused && once != unused);
+            const uint32_t handoff[]{0x80000013, 40, tx.dest, 0, 0, 0x20000000, 1,
+                                     monitor, 0, 16u << 16};
+            if (exported) {
+                // Roll back on a full queue with a pre-existing receiver.
+                // Destroying a fresh export could mask a stray notify 71.
+                CHECK(!tx.sendName(monitor, 20) && !receive(inbox));
+                const uint32_t fill[]{19, 24, tx.dest, 0, 0, 0x77};
+                unsigned queued = 0;
+                while (queued < 1024 && !tx.send(fill)) ++queued;
+                CHECK(queued && tx.send(handoff) == MACH_SEND_TIMED_OUT);
+                CHECK(tx.ports.canReceive(monitor));
+                CHECK(portRefs(tx.ports, tx.guest, tx.task, tx.reply, once, 2, 1));
+                CHECK(portRefs(tx.ports, tx.guest, tx.task, tx.reply, unused, 2, 1));
+                for (unsigned i = 0; i < queued; ++i) CHECK(!receive(inbox) && msg[5] == 0x77);
+                tx.ports.messageSignalled();
+                tx.ports.fireTimers();
+                CHECK(tx.trap(M_mach_msg_trap, {0, 0x102, 0, sizeof msg, monitor}) == MACH_RCV_TIMED_OUT);
+            }
+            CHECK(!tx.send(handoff) && !receive(inbox) && msg[9] == (16u << 16));
+            auto watched = msg[7];
+            CHECK(!tx.ports.canReceive(monitor));
+            CHECK(watched && portRefs(tx.ports, tx.guest, tx.task, tx.reply, once, 2, 1));
+            uint32_t event[]{18, 28, once, 0, 0, 0x20000000, 0x2182bad2};
+            CHECK(!tx.send(event) && tx.send(event) != 0);
+            CHECK(!receive(watched) && msg[3] == watched && msg[5] == event[5] && msg[6] == event[6]);
+            CHECK(!tx.trap(M__kernelrpc_mach_port_deallocate_trap, {tx.task, unused}));
+            CHECK(!receive(watched) && msg[5] == 71);
+            CHECK(receive(watched) == MACH_RCV_TIMED_OUT);
+            completion = tx.trap(M_mach_reply_port);
+        }
+        {
+            // launchd creates a qlimit=1 monitor with MPO_INSERT_SEND_RIGHT,
+            // extracts one send-once alias and hands the receiver to
+            // RunningBoard in its reply. A successful local enqueue to the
+            // surviving send name would strand the exit message.
+            const uint32_t watch[]{0x1513, 24, rx.dest, rx.reply, 0, 0x400003e9};
+            CHECK(!rx.send(watch));
+            tx.ports.messageSignalled();
+            tx.ports.fireTimers();
+            CHECK(!tx.trap(M_mach_msg_trap, {0, 0x102, 0, sizeof msg, callback}));
+            auto replyOnce = tx.guest.words[2];
+            tx.guest.words[128] = 0x12;
+            tx.guest.words[129] = 1;
+            tx.guest.words[130] = tx.guest.words[131] = 0;
+            CHECK(!tx.trap(M__kernelrpc_mach_port_construct_trap, {tx.task, 512, 0, 528}));
+            auto saved = completion;
+            completion = tx.guest.words[132];
+            auto alias = extract();
+            auto notice = tx.trap(M_mach_reply_port);
+            CHECK(replyOnce && alias && notice);
+            CHECK(!tx.trap(M__kernelrpc_mach_port_request_notification_trap,
+                           {tx.task, completion, 66, 0, notice, 21, 512}));
+            const uint32_t handoff[129]{0x80000012, 516, replyOnce, 0, 0, 0x20000000, 1,
+                                        completion, 0, 16u << 16};
+            CHECK(!tx.send(handoff) && !receive(rx.reply) && msg[9] == (16u << 16));
+            auto watched = msg[7];
+            CHECK(watched && !tx.ports.canReceive(completion) && rx.ports.canReceive(watched));
+            CHECK(portRefs(tx.ports, tx.guest, tx.task, tx.reply, completion, 0, 1));
+            CHECK(portRefs(tx.ports, tx.guest, tx.task, tx.reply, alias, 2, 1));
+            const uint32_t event[146]{18, 584, alias, 0, 0, 0x20000000, 0x2182bad2};
+            CHECK(!tx.send(event) && tx.send(event) == MACH_SEND_INVALID_RIGHT);
+            CHECK(!receive(watched) && msg[3] == watched && msg[5] == event[5] && msg[6] == event[6]);
+            CHECK(receive(watched) == MACH_RCV_TIMED_OUT);
+            completion = saved;
+        }
+        std::puts("Monitor send-once aliases survive receive handoff and queue rollback");
         auto completed = [&](uint32_t id) {
             std::this_thread::sleep_for(std::chrono::milliseconds(5));
             tx.ports.fireTimers();

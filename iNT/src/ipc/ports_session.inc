@@ -213,6 +213,18 @@ std::optional<PeerIdentity> livePeer(uint32_t pid) {
     return granted;
 }
 
+// A launch identity may precede the first incoming message. Keep this
+// read-only path separate from livePeer (management) and knownTarget (IPC).
+std::optional<PeerIdentity> launchPeer(uint32_t pid, uint32_t version = 0,
+                                       std::vector<uint8_t>* image = nullptr) {
+    if (!canInspectPeerPaths() || pid <= 1 || pid == selfPid) return {};
+    BootAudit audit{};
+    auto task = session.launchTask(pid, audit, version, image);
+    auto newest = newestSenderTask.find(pid);
+    if (!task || (newest != newestSenderTask.end() && newest->second > task)) return {};
+    return PeerIdentity{audit, task};
+}
+
 std::optional<BootAudit> taskNameIdentity(uint32_t name) {
     if (name && name == restrictedName) return BootAudit{selfPid, kernel.uid, kernel.gid, kernel.auditVersion};
     if (auto it = childTaskNames.find(name); it != childTaskNames.end()) return liveChild(it->second);
@@ -225,6 +237,7 @@ std::optional<BootAudit> taskNameIdentity(uint32_t name) {
     // A sender-name descriptor can precede a failed OOL mapping. Its
     // delivery must neither create nor cancel the independent launch grant.
     if (!knownTarget(entry.target) && foregroundPeer(entry.target.identity.pid) != entry.target &&
+        launchPeer(entry.target.identity.pid) != entry.target &&
         !liveForegroundReply(entry.issuer, entry.target)) return {};
     return entry.target.identity;
 }
@@ -456,6 +469,43 @@ bool canTransferReceiver(const Port& port, uint32_t consumed) const {
     // backed local alias for those copies after handing off the receiver.
     return systemTransport() && port.watchPid && port.inFlight > 1 &&
            port.sends > consumed && !port.reservedReplies && !port.queuedOnce;
+}
+
+// A task can keep send-once names after giving away a receive right.
+// Back each alias with a distinct WSM right while we still own the
+// receiver. Recompute on retry: another thread may have used or made an
+// alias while this send was blocked. No temporary right survives a wait.
+uint32_t enqueueShared(SendWait& packet, std::vector<uint8_t>& aux, uint32_t timeout) {
+    if (packet.moved.empty() || sendOnce.empty() || !systemTransport())
+        return packet.enqueue(aux, timeout, trace);
+    struct Mirror { uint32_t name, receiver, raw; };
+    struct Pending {
+        SessionIpc& ipc;
+        std::vector<Mirror> aliases;
+        ~Pending() {
+            // An ordinary release would deliver a spurious notification 71.
+            for (auto m : aliases) ipc.call(SessionIpc::cancelExtractOnce, m.receiver, m.raw);
+        }
+    } pending{session, {}};
+    for (auto [name, target] : sendOnce) {
+        if (std::ranges::find(packet.moved, target) == packet.moved.end()) continue;
+        if (pending.aliases.empty() && session.call(SessionIpc::supportsOnceHandoff) != 1)
+            return idroid::ipc::MACH_SEND_INVALID_RIGHT;
+        auto receiver = packet.exports.contains(target) ? packet.exports.at(target) : ports.at(target).shared;
+        auto raw = session.call(SessionIpc::extractOnce, receiver);
+        if (!raw) return idroid::ipc::MACH_SEND_INVALID_RIGHT;
+        pending.aliases.push_back({name, receiver, raw});
+    }
+    auto kr = packet.enqueue(aux, timeout, trace);
+    if (kr) return kr;
+    // commitShared may retire the original receive name entirely. The
+    // aliases keep their guest names but now address the remote queue.
+    for (auto m : pending.aliases) {
+        sendOnce.erase(m.name);
+        sessionOnce.emplace(m.name, SessionReply{m.raw});
+    }
+    pending.aliases.clear();
+    return success;
 }
 
 template<class Guest>
@@ -814,7 +864,7 @@ std::optional<uint32_t> sendShared(Guest& guest, idroid::ipc::MsgArgs m, std::op
     uint32_t timeout = 0;
     if (!park && timed && timeoutMs)
         timeout = boundedSendWait(timeoutMs, Clock::now(), executionDeadline);
-    auto kr = packet->enqueue(aux, timeout, trace);
+    auto kr = enqueueShared(*packet, aux, timeout);
     if (trace && kr == MACH_SEND_INVALID_RIGHT) std::fprintf(stderr, " ipc=right-rejected reason=transport");
     if (kr == MACH_SEND_TIMED_OUT && park && Clock::now() < packet->deadline) {
         for (auto [name, _] : used) {
@@ -918,7 +968,7 @@ uint32_t retryShared(SendWait& packet) {
         if (!canTransferReceiver(port, packet.used.contains(name) ? packet.used.at(name) : 0))
             return MACH_SEND_INVALID_RIGHT;
     }
-    return packet.enqueue(packet.aux, 0, trace);
+    return enqueueShared(packet, packet.aux, 0);
 }
 
 template<class Guest, class Notify>

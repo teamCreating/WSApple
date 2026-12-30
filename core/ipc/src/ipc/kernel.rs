@@ -1468,6 +1468,20 @@ impl State {
     }
 }
 impl Kernel {
+    // Roll back a bridge-local MAKE_SEND_ONCE if the handoff failed. A
+    // normal deallocate would queue MACH_NOTIFY_SEND_ONCE even though the
+    // guest still holds its original right. Never cancel a remote reply.
+    pub(crate) fn cancel_extract_once(&self, t: Id, receiver: u32, alias: u32) -> Kr<u32> {
+        let mut state = self.state.lock().unwrap();
+        let space = &mut state.tasks.get_mut(&t).ok_or(INVALID_NAME)?.space;
+        let id = space.get(receiver)?.receiver()?;
+        if !matches!(space.get(alias)?, Right::Once(object, 0) if *object == id) {
+            return Err(INVALID_RIGHT);
+        }
+        space.remove(alias);
+        Ok(0)
+    }
+
     // Observe the state without allocating an observer task. Even a brief
     // connection before launchd claims init would consume task 100.
     pub(crate) fn wait_for_boot(&self, jobs: &[(&str, &str)]) {
@@ -1606,6 +1620,7 @@ impl Kernel {
         let result = match req {
             // Only a host-created private pipe can dispatch boot requests.
             Request::BootExec(_)
+            | Request::BootCancelExtractOnce(..)
             | Request::BootAttach(_)
             | Request::BootDropIds(..)
             | Request::BootServicePort(..)
@@ -1613,6 +1628,7 @@ impl Kernel {
             | Request::BootPeerImage(..)
             | Request::BootStatuses(_) | Request::BootPoll(..)
             | Request::BootEnableTaskNameBroker | Request::BootForegroundTask(_)
+            | Request::BootLaunchTask(..)
             | Request::BootEnableForegroundReceiver | Request::BootValidForegroundReply(..) => return Reply::Value(Err(INVALID_RIGHT)),
             Request::MapInto(task, entry, range) => {
                 return Reply::Mapped(self.remote_map(state, t, task, entry, range));
@@ -2049,6 +2065,27 @@ mod tests {
         };
         assert_eq!(client.code(Request::FinishReceive(true)), 0);
         packet
+    }
+
+    #[test]
+    fn rollback_only_cancels_own_matching_send_once_mirror() {
+        let kernel = Arc::new(Kernel::default());
+        let mut client = Client::local(kernel);
+        let port = client.allocate(1).unwrap();
+        let other = client.allocate(1).unwrap();
+        let (alias, 18) = client.extract(port, 21).unwrap() else { panic!() };
+        // Generic clients cannot suppress the normal abandonment message.
+        assert_eq!(client.code(Request::BootCancelExtractOnce(port, alias)), INVALID_RIGHT);
+        assert_eq!(client.boot_cancel_extract_once(other, alias), INVALID_RIGHT);
+        assert_eq!(client.port_type(alias), Ok(1 << 18));
+        assert_eq!(client.boot_cancel_extract_once(port, alias), 0);
+        assert_eq!(client.port_type(alias), Err(INVALID_NAME));
+        assert_eq!(client.status(port).unwrap()[4], 0);
+        let (unused, _) = client.extract(port, 21).unwrap();
+        assert_eq!(client.deallocate(unused), 0);
+        let notice = receive_packet(&mut client, port);
+        assert_eq!(message::word(&notice.bytes, 20), 71);
+        assert_eq!(client.status(port).unwrap()[4], 0);
     }
 
     #[test]

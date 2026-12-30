@@ -733,8 +733,8 @@ struct PeerImage {
         return true;
     }
 
-    // Plain proc_pidinfo carries no audit version. Bind it to the same
-    // live, observed sender used for signing queries before copying data.
+    // Plain proc_pidinfo carries no audit version. Bind it to a live
+    // sender or the broker's verified launch generation before copyout.
     static Result pidInfo(Bytes data, BootAudit peer, uint32_t uid, uint32_t gid,
                           uint32_t flavor, uint32_t capacity, auto copy) {
         using namespace idroid::darwin;
@@ -744,13 +744,18 @@ struct PeerImage {
         if (!decode(data, peer.pid, peer.version, SigningQuery::status, identity, &path))
             return {ESRCH_, true};
         if (flavor == 11) return PidPath::write(capacity, peer.version, identity.auditVersion, path, copy);
-        if (flavor != 3) return {ENOTSUP_, true};
+        if (flavor != 3 && flavor != 13) return {ENOTSUP_, true};
         Header h{};
         std::memcpy(&h, data.data(), sizeof h);
         const auto& bsd = h.bsd;
         if (bsd.pid != peer.pid || bsd.parentPid != 1 || bsd.status != 2 ||
             bsd.credentials.uid != peer.uid || bsd.credentials.gid != peer.gid)
             return {ESRCH_, true};
+        if (flavor == 13) {
+            if (capacity < sizeof(ProcShortInfo)) return {ENOMEM_, true};
+            ProcShortInfo info{bsd.pid, bsd.parentPid, bsd.group, bsd.status, bsd.command, bsd.flags, bsd.credentials};
+            return copy(&info, sizeof info) ? Result{sizeof info} : Result{EFAULT_, true};
+        }
         if (capacity < sizeof bsd) return {ENOMEM_, true};
         return copy(&bsd, sizeof bsd) ? Result{sizeof bsd} : Result{EFAULT_, true};
     }
@@ -1212,6 +1217,31 @@ inline Result processStart(HANDLE process, uint64_t& unixMicros) {
     return {0};
 }
 
+// Build the same BSD and signed-image projection before reporting a
+// successful launch or NOTE_EXEC, without waiting for guest code to run.
+inline std::vector<uint8_t> launchImage(HANDLE worker, const Mounts::Signing& signing, BootAudit audit,
+                                        uint32_t persona, uint32_t group, uint32_t session,
+                                        std::string_view path, const Mounts::Credentials& credentials) {
+    const auto brief = shortInfo(audit.pid, 1, group, session, path, credentials);
+    ProcBsdInfo bsd{};
+    bsd.flags = brief.flags;
+    bsd.status = brief.status;
+    bsd.pid = brief.pid;
+    bsd.parentPid = brief.parentPid;
+    bsd.credentials = brief.credentials;
+    bsd.command = brief.command;
+    bsd.name = ProcessImage::from({}, path).name;
+    bsd.fileCapacity = Files::descriptorLimit;
+    bsd.group = group;
+    bsd.ttyDevice = UINT32_MAX;
+    uint64_t micros = 0;
+    if (!processStart(worker, micros).error) {
+        bsd.startSeconds = micros / 1'000'000;
+        bsd.startMicros = micros % 1'000'000;
+    }
+    return PeerImage::encode(signing, audit.pid, audit.version, persona, path, bsd);
+}
+
 // Recheck the supervisor's own committed snapshot before publishing a
 // foreground grant. The worker has separately checked the full path,
 // category-16 launch policy, entitlements and the application container.
@@ -1322,6 +1352,36 @@ struct BootWorkers {
     alignas(4) LONG suspendCount[capacity]{};
     alignas(8) uint64_t roles[capacity]{};
     IdleExitSlot idle[capacity]{};
+    // Accessed under BootMemory::Lock. The guest PID tags each record so a
+    // late set, reap or exec cannot expose the old limits to a reused slot.
+    struct JetsamRecord {
+        uint32_t pid;
+        int32_t priority;
+        MemoryStatusLimits limits;
+        bool explicitlySet, prioritySet, lastAssertion;
+        uint64_t userData;
+
+        static int32_t normalize(int32_t priority) {
+            return priority == -1 ? MemoryStatusPriority::defaultPriority : priority <= 20 ? 0 : priority;
+        }
+        MemoryStatusPriority entry(uint32_t control) const {
+            // iDroid exports its MemoryStatus bits, not proc_dirty flags.
+            using Slot = IdleExitSlot;
+            constexpr uint32_t managed = 1, updated = 2, asserted = 4, elevated = 8, initialized = 16, limitSet = 32;
+            const auto activity = (control >> Slot::activityShift) & proc_dirty::visible;
+            const bool tracked = activity & proc_dirty::tracked;
+            const auto assertion = int32_t(control & Slot::assertion);
+            const bool clean = Slot::cleanDaemon(activity);
+            auto effective = clean || (!tracked && lastAssertion) ? assertion : std::max(priority, assertion);
+            if (!effective && !clean && !(control & Slot::managed)) effective = 30;
+            if (control & Slot::elevated) effective = std::max(effective, 40);
+            const uint32_t state = (control & Slot::managed ? managed : 0) | (prioritySet ? updated : 0) |
+                (assertion ? asserted : 0) | (control & Slot::elevated ? elevated : 0) |
+                (prioritySet || tracked ? initialized : 0) | (explicitlySet ? limitSet : 0);
+            return {pid, effective, userData, explicitlySet ? limits.active : -1, state};
+        }
+    };
+    std::array<JetsamRecord, capacity> jetsam{};
     static_assert(std::atomic_ref<uint64_t>::is_always_lock_free);
     static_assert(std::atomic_ref<LONG>::is_always_lock_free);
 
@@ -1381,6 +1441,79 @@ struct BootWorkers {
     IdleExitSlot* idleSlot(uint32_t pid) {
         auto count = suspendCounter(pid);
         return count ? &idle[count - suspendCount] : nullptr;
+    }
+    Result publishJetsam(BootMemory& memory, uint32_t pid, const Mounts::Membership& spawn, DWORD waitMs = 100) {
+        BootMemory::Lock lock(memory, waitMs);
+        if (!lock.owner) return {idroid::darwin::EAGAIN_, true};
+        auto count = suspendCounter(pid);
+        if (!count) return {idroid::darwin::ESRCH_, true};
+        auto& record = jetsam[count - suspendCount];
+        // A RunningBoard update can arrive while xpcproxy is still running.
+        // Keep it through setexec, but refresh the launch attributes otherwise.
+        if (record.pid != pid) {
+            record = {};
+            record.pid = pid;
+        }
+        if (!record.prioritySet) {
+            record.priority = JetsamRecord::normalize(spawn.jetsamPriority);
+            record.prioritySet = spawn.jetsamPriority != -1;
+        }
+        if (!record.explicitlySet) record.limits = MemoryStatusLimits::fromSpawn(spawn);
+        return {0};
+    }
+    Result setPriority(BootMemory& memory, uint32_t pid, int32_t priority, uint64_t data, bool assertion) {
+        using namespace idroid::darwin;
+        auto live = lookup(pid);
+        if (!live) return {ESRCH_, true};
+        BootMemory::Lock lock(memory, 100);
+        if (!lock.owner) return {EAGAIN_, true};
+        auto& record = jetsam[live->slot];
+        auto& slot = idle[live->slot];
+        if (record.pid != pid || IdleExitSlot::load(slot.controller) >> 32 != pid ||
+            WaitForSingleObject(live->handle.get(), 0) != WAIT_TIMEOUT) return {ESRCH_, true};
+        auto normalized = JetsamRecord::normalize(priority);
+        if (assertion) {
+            if (!slot.update(pid, IdleExitSlot::assertion, uint32_t(normalized), GetTickCount64()))
+                return {EPERM_, true};
+        } else record.priority = normalized;
+        record.prioritySet = true;
+        record.lastAssertion = assertion;
+        record.userData = data;
+        return {0};
+    }
+    Result memoryLimits(BootMemory& memory, uint32_t pid, MemoryStatusLimits& limits, bool set) {
+        using namespace idroid::darwin;
+        auto live = lookup(pid);
+        if (!live) return {ESRCH_, true};
+        BootMemory::Lock lock(memory, 100);
+        if (!lock.owner) return {EAGAIN_, true};
+        auto& record = jetsam[live->slot];
+        if (record.pid != pid || std::atomic_ref(bindings[live->slot]).load() >> 32 != pid ||
+            WaitForSingleObject(live->handle.get(), 0) != WAIT_TIMEOUT) return {ESRCH_, true};
+        if (set) {
+            record.limits = limits;
+            record.explicitlySet = true;
+        } else limits = record.limits;
+        return {0};
+    }
+    Result priorityList(BootMemory& memory, uint32_t pid, std::vector<MemoryStatusPriority>& entries) {
+        // Do not hold the shared lock while opening host process handles.
+        std::array<JetsamRecord, capacity> snapshot;
+        {
+            BootMemory::Lock lock(memory, 100);
+            if (!lock.owner) return {idroid::darwin::EAGAIN_, true};
+            snapshot = jetsam;
+        }
+        if (!pid || pid == 1) entries.push_back({1, MemoryStatusPriority::defaultPriority});
+        for (const auto& record : snapshot) {
+            if (!record.pid || (pid && pid != record.pid)) continue;
+            auto live = lookup(record.pid);
+            if (!live) continue;
+            const auto control = IdleExitSlot::load(idle[live->slot].controller);
+            if (control >> 32 != record.pid) continue;
+            entries.push_back(record.entry(uint32_t(control)));
+        }
+        return {0};
     }
     bool protectedRole(IdleExitSlot& slot, uint32_t pid) {
         const auto i = &slot - idle;
@@ -1450,7 +1583,7 @@ class Table {
         LONG pid, auditVersion;
         uint32_t processLimit;
         BootString productVersion{}, releaseType{};
-        uint32_t idleExit = 0;
+        uint32_t idleExit = 0, idroidJetsam = 0;
     };
     // One inherited mapping per boot. File mappings may outlive the table,
     // so sharedMemory() returns an alias owning the complete mapped view.
@@ -1587,17 +1720,39 @@ public:
 
     uint32_t allocateAuditVersion() { return allocateIdentity(&IdentityCounters::auditVersion); }
     uint32_t limit() const { return processLimit; }
-    void enableIdleExit(std::function<bool()> minimized, bool trace) {
+    void enableIdleExit(std::function<bool()> minimized, bool trace, bool idroidJetsam = false) {
         if (!job || manager) return;
         manager = std::make_unique<IdleManager>();
         manager->minimized = std::move(minimized);
         boot->counters.idleExit = 1;
+        boot->counters.idroidJetsam = idroidJetsam;
         if (trace || bootMetrics()) std::fprintf(stderr, "\nidle-exit-policy enabled=1\n");
     }
     IdleExitSlot* idleSlot(uint32_t pid) {
         return boot->counters.idleExit ? boot->workers.idleSlot(pid) : nullptr;
     }
     bool idleExitEnabled() const { return boot->counters.idleExit != 0; }
+    bool idroidJetsamEnabled() const { return boot->counters.idroidJetsam != 0; }
+    bool publishManagedWorker(uint32_t pid, DWORD host, bool foreground, const Mounts::Membership& spawn) {
+        if (!job || !boot->workers.publish(pid, host, foreground)) return false;
+        // Publish before resume for RunningBoard's suspended-process queries.
+        // A busy metadata table must not abort the spawn. The worker also
+        // publishes on load, including after a service proxy changes image.
+        if (idroidJetsamEnabled()) boot->workers.publishJetsam(boot->memory, pid, spawn, 1);
+        return true;
+    }
+    Result publishJetsam(uint32_t pid, const Mounts::Membership& spawn) {
+        return boot->workers.publishJetsam(boot->memory, pid, spawn);
+    }
+    Result memoryLimits(uint32_t pid, MemoryStatusLimits& limits, bool set) {
+        return boot->workers.memoryLimits(boot->memory, pid, limits, set);
+    }
+    Result setPriority(uint32_t pid, int32_t priority, uint64_t data, bool assertion) {
+        return boot->workers.setPriority(boot->memory, pid, priority, data, assertion);
+    }
+    Result priorityList(uint32_t pid, std::vector<MemoryStatusPriority>& entries) {
+        return boot->workers.priorityList(boot->memory, pid, entries);
+    }
     bool protectedRole(IdleExitSlot& slot, uint32_t pid) {
         return boot->workers.protectedRole(slot, pid);
     }
@@ -1630,7 +1785,7 @@ public:
             }
         }
         auto policy = IdleExitPolicy::select(now - m.started, m.hidden ? now - m.hidden : 0,
-                                            live, mem.ullTotalPhys, available, swapPct);
+                                            live, mem.ullTotalPhys, available, swapPct, idroidJetsamEnabled());
         if (!policy.budget) return;
         struct Pick { uint64_t since; IdleExitSlot* slot; uint32_t pid; };
         std::array<Pick, maximumProcessLimit> picks;
@@ -2286,8 +2441,9 @@ public:
             state.restoreEntryPriority = 1;
             std::memcpy(writable, &state, sizeof state);
         }
-        if ((publishWorker && endpoint.name && !bindWorker(audit, worker.get())) ||
-            (publishWorker && !boot->workers.publish(state.pid, process.dwProcessId, state.foregroundApplication != 0)) ||
+        if ((publishWorker && endpoint.name && !bindWorker(audit, worker.get(), signing, state)) ||
+            (publishWorker && !publishManagedWorker(state.pid, process.dwProcessId,
+                                                     state.foregroundApplication != 0, state.membership)) ||
             (state.systemApplication && !grantForeground(audit)) ||
             (!suspended && (flags & CREATE_SUSPENDED) && ResumeThread(thread.get()) == DWORD(-1))) {
             if (publishWorker) boot->workers.retire(state.pid);

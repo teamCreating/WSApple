@@ -22,6 +22,9 @@ pub(super) struct BootImage {
     pub(super) parent: Option<Id>,
     pub(super) role: LaunchRole,
     bytes: Option<Vec<u8>>,
+    // launchd's verified snapshot bridges CreateProcess -> worker publication.
+    // Never use it to authenticate a received message or an ordinary peer.
+    launch: Option<Vec<u8>>,
     pub(super) pending: Option<(Id, u32)>,
     // WSM task IDs outlive numeric PID reuse. Keep only the current version.
     peers: BTreeMap<Id, u32>,
@@ -67,6 +70,51 @@ impl State {
 }
 
 impl Kernel {
+    pub fn seed_launch_image(&self, root: Id, audit: BootAudit, bytes: &[u8]) -> Kr<()> {
+        let mut state = self.state.lock().unwrap();
+        if state.stopped || !(1..=BOOT_IMAGE_LIMIT).contains(&bytes.len()) ||
+            !state.tasks.get(&root).is_some_and(|r| r.boot_system &&
+                r.boot_audit.is_some_and(|a| (a.pid, a.uid, a.gid) == (1, 0, 0))) {
+            return Err(INVALID_RIGHT);
+        }
+        let task = state.tasks.values_mut().find(|t| t.boot_system && t.boot_file_worker.is_some()
+            && t.boot_image.parent == Some(root) && t.boot_audit == Some(audit)
+            && t.boot_image.role == LaunchRole::DirectMobile).ok_or(INVALID_RIGHT)?;
+        let image = &mut task.boot_image;
+        if image.bytes.is_some() || image.launch.is_some() { return Err(INVALID_RIGHT); }
+        image.launch = Some(bytes.to_vec());
+        Ok(())
+    }
+
+    // A task name only identifies a process. It does not make the target a
+    // foreground app, count as an IPC receive or grant a task-control right.
+    // Version zero requests only the name. An image read must name its generation.
+    pub(crate) fn launch_task(&self, t: Id, pid: u32, version: u32) -> Kr<(u32, BootAudit, Vec<u8>)> {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::{Foundation::WAIT_TIMEOUT, System::Threading::WaitForSingleObject};
+        let state = self.state.lock().unwrap();
+        let (parent, caller) = state.image_worker(t)?;
+        let broker = &state.tasks[&t].boot_image;
+        if pid <= 1 || pid == caller.pid || (caller.uid, caller.gid) != (0, 0)
+            || broker.role != LaunchRole::TaskNameBroker || broker.bytes.is_none() {
+            return Err(INVALID_RIGHT);
+        }
+        let (&id, task) = state.tasks.iter().find(|(_, target)|
+            target.boot_audit.is_some_and(|a| a.pid == pid)).ok_or(INVALID_RIGHT)?;
+        let (source, audit) = state.image_worker(id)?;
+        let image = &task.boot_image;
+        let handle = task.boot_file_worker.as_ref().ok_or(INVALID_RIGHT)?;
+        if source != parent || (version != 0 && version != audit.version)
+            || !matches!(image.role, LaunchRole::DirectMobile | LaunchRole::MobileReplacement |
+                         LaunchRole::Foreground | LaunchRole::ProxyService)
+            || unsafe { WaitForSingleObject(handle.as_raw_handle(), 0) } != WAIT_TIMEOUT {
+            return Err(INVALID_RIGHT);
+        }
+        let data = image.bytes.as_ref().or(image.launch.as_ref()).ok_or(INVALID_RIGHT)?;
+        Ok((u32::try_from(id).map_err(|_| INVALID_RIGHT)?, audit,
+            if version == 0 { Vec::new() } else { data.clone() }))
+    }
+
     // Only the local supervisor can confirm a completed foreground launch.
     // Match its full grant, including the exact audit version. A mobile
     // proxy can only be approved for its first committed replacement.
@@ -165,6 +213,7 @@ impl Kernel {
         if audit.version != version || image.bytes.is_some() || !(1..=BOOT_IMAGE_LIMIT).contains(&bytes.len()) {
             return Err(INVALID_RIGHT);
         }
+        image.launch = None;
         image.bytes = Some(bytes);
         Ok(0)
     }

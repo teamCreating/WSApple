@@ -14,13 +14,17 @@ struct IdleExitPolicy {
     unsigned budget = 0;
     bool pressure = false;
     static IdleExitPolicy select(uint64_t uptime, uint64_t hidden, unsigned live, uint64_t ram,
-                                 uint64_t availablePct = 100, uint64_t swapPct = 0) {
+                                 uint64_t availablePct = 100, uint64_t swapPct = 0,
+                                 bool idroidJetsam = false) {
         const bool small = ram && ram <= (13ull << 29);
         // iDroid's pressure path uses swap in use as a fraction of physical
         // RAM. Retain the Windows port's opt-in and clean-state requirements.
-        if (ram && uptime >= 60000 && live) {
+        if (ram && live && (idroidJetsam || uptime >= 60000)) {
             const uint64_t severe = std::clamp<uint64_t>(((600ull << 20) * 100 + ram - 1) / ram, 6, 11);
             if (availablePct < severe) return {10000, 16, true};
+            // iDroid samples real memory immediately. Only the swap-based
+            // heuristics wait for boot-time allocation churn to settle.
+            if (uptime < 60000) return {};
             const bool foreground = small ?
                 swapPct >= 30 && (availablePct < 25 || (availablePct < 32 && live > 95)) :
                 swapPct >= 45 && (availablePct < 22 || (availablePct < 28 && live > 140));
@@ -71,6 +75,12 @@ struct IdleExitSlot {
     // affecting a new process that reused this slot after wait4.
     uint64_t controller;
     static constexpr uint32_t assertion = 0xff, elevated = 256, managed = 512, exiting = 1024;
+    // Share just the visible dirty bits for priority queries. Publishing
+    // them must never start an idle-exit interval or make a worker eligible.
+    static constexpr uint32_t activityShift = 12;
+    void publishActivity(uint32_t pid, uint32_t flags) {
+        update(pid, proc_dirty::visible << activityShift, (flags & proc_dirty::visible) << activityShift, 0);
+    }
     static uint64_t load(uint64_t& field) { return std::atomic_ref(field).load(); }
     static void store(uint64_t& field, uint64_t value) { std::atomic_ref(field).store(value); }
     void bind(uint32_t pid) {
