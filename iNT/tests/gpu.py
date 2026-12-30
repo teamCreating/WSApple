@@ -153,6 +153,7 @@ class GPU(unittest.TestCase):
         wh = struct.pack("<2I", 8, 8)
         target = send(6, 81, 0, wh)
         self.assertTrue(target)
+        self.assertTrue(send(9, 8 | (8 << 16), 81 | (1 << 16), bytes(8 * 8 * 4)))
         descriptor = struct.pack("<12I", 15, 0, 1, 0, 0, 1, 0, 0, 250, 0, 0, 81)
         for bad in (b"\x00", struct.pack("<I", 3), struct.pack("<II", 4, 0)):
             self.assertFalse(send(3, vertex, fragment, descriptor + bad))

@@ -48,9 +48,11 @@ typedef struct { Origin origin; Size size; } Region;
 typedef struct { UInt size, align; } SizeAndAlign;
 typedef void (^Completion)(id);
 typedef struct { UInt location, length; } ByteRange;
-enum { texture1D = 0, texture2D = 2, textureArray = 3, textureCube = 5, texture3D = 7 };
+enum { texture1D = 0, texture2D = 2, textureArray = 3, textureMS = 4, textureCube = 5, texture3D = 7 };
 enum { a8 = 1, r8 = 10, r16 = 20, r16Uint = 23, r16Float = 25, rg8 = 30,
-       r32Float = 55, rgba8 = 70, bgra8 = 80, rg32Float = 105, rgba16Float = 115, depth32 = 252, depth32Stencil8 = 260 };
+       r32Float = 55, rgba8 = 70, bgra8 = 80, bgra8SRGB = 81, rg32Float = 105, rgba16Float = 115,
+       depth16 = 250, depth32 = 252, depth32Stencil8 = 260 };
+enum { memoryless = 3, resolveSamples = 2 };
 enum { shaderRead = 1, shaderWrite = 2, renderTarget = 4, loadClear = 2, store = 1, privateStorage = 2 };
 enum { pending = 0, committed = 2, scheduledState = 3, completed = 4, failed = 5 };
 
@@ -123,6 +125,7 @@ extern Class object_getClass(id);
 @end
 @interface Attachment : NSObject
 @property(readonly) UInt level, slice, depthPlane, loadAction, storeAction;
+@property(readonly) UInt resolveLevel, resolveSlice, resolveDepthPlane;
 @property(readonly) id texture, resolveTexture;
 @property(readonly) IuwpClearColor clearColor;
 @property(readonly) double clearDepth;
@@ -147,6 +150,7 @@ extern Class object_getClass(id);
 @interface IUWPGPUDevice : _MTLDevice <MTLDevice, MTLDeviceSPI> {
     uint64_t registry;
     id adapterName;
+    uint32_t verifiedSampleCounts;
 }
 - (SizeAndAlign)heapBufferSizeAndAlignWithLength:(UInt)length options:(UInt)options;
 @end
@@ -275,7 +279,7 @@ TRACE_MISSING_SELECTOR
 // with the other axes, whereas array layers and cube faces never shrink.
 typedef struct {
     TextureLevel level[15]; // 16384 through 1
-    UInt count, slices, sliceBytes, texel, type, format, storage, usage;
+    UInt count, slices, sliceBytes, texel, type, format, storage, usage, samples;
     UInt blockWidth, blockHeight;
     _Bool pvrtc;
 } TextureLayout;
@@ -323,9 +327,24 @@ static _Bool makeLayout(TextureLayout *l, MTLTextureDescriptor *desc) {
     l->storage = desc.storageMode;
     l->usage = desc.usage;
     l->count = desc.mipmapLevelCount;
+    l->samples = desc.sampleCount;
+    if (l->type == textureMS) {
+        // Only attachment storage is needed. The host owns the samples
+        // until the pass resolves, with no guest-accessible linear shadow.
+        if (!w || !h || w > IUWP_GPU_MAX_DIMENSION || h > IUWP_GPU_MAX_DIMENSION ||
+            d != 1 || layers != 1 || l->count != 1 || (l->samples != 2 && l->samples != 4) ||
+            l->storage != memoryless || l->usage != renderTarget ||
+            (l->format != depth16 && l->format != depth32 && l->format != bgra8SRGB &&
+             l->format != bgra8 && l->format != rgba8)) return 0;
+        l->slices = 1;
+        l->texel = l->format == depth16 ? 2 : 4;
+        l->sliceBytes = w * h * l->texel * l->samples;
+        l->level[0] = (TextureLevel){w,h,1,0,0,0};
+        return l->sliceBytes <= IUWP_GPU_MAX_BYTES;
+    }
     if (!w || !h || !d || !layers || w > IUWP_GPU_MAX_DIMENSION || h > IUWP_GPU_MAX_DIMENSION ||
         d > IUWP_GPU_MAX_DIMENSION || !l->count || l->count > sizeof l->level / sizeof l->level[0] ||
-        desc.sampleCount != 1 || (l->storage && l->storage != privateStorage) ||
+        l->samples != 1 || (l->storage && l->storage != privateStorage) ||
         (l->usage & ~(UInt)(shaderRead | shaderWrite | renderTarget | 0x10 | 0x10000))) return 0;
     if ((l->usage & shaderWrite) && (l->type != texture2D || l->count != 1 ||
         l->format == depth32 || l->format == depth32Stencil8)) return 0;
@@ -351,6 +370,10 @@ static _Bool makeLayout(TextureLayout *l, MTLTextureDescriptor *desc) {
         case rgba16Float:
             if (l->type != texture2D || l->count != 1) return 0;
             l->texel = 8;
+            break;
+        case bgra8SRGB:
+            if (l->type != texture2D || l->count != 1 || (l->usage & shaderWrite)) return 0;
+            l->texel = 4;
             break;
         case rgba8: case bgra8: l->texel = 4; break;
         case depth32: case depth32Stencil8:
@@ -393,7 +416,7 @@ static _Bool makeLayout(TextureLayout *l, MTLTextureDescriptor *desc) {
 }
 @property(nonatomic, retain) id device, label;
 @property(nonatomic) UInt responsibleProcess;
-@property(readonly) UInt width, height, depth, pixelFormat, storageMode, usage;
+@property(readonly) UInt width, height, depth, pixelFormat, storageMode, usage, sampleCount;
 @end
 
 // Reserve a buffer range without exposing it as a linear texture view.
@@ -510,7 +533,7 @@ static id bufferTexture(id buffer, MTLTextureDescriptor *desc, UInt offset, UInt
 
 typedef struct { uint8_t *start; UInt row, image; } TextureSpan;
 static _Bool textureRegion(IUWPGPUTexture *t, UInt slice, UInt level, Origin o, Size s) {
-    if (!t || slice >= t->layout.slices || level >= t->layout.count) return 0;
+    if (!t || t->layout.type == textureMS || slice >= t->layout.slices || level >= t->layout.count) return 0;
     const TextureLevel *m = &t->layout.level[level];
     if (!s.width || !s.height || !s.depth || o.x >= m->width || o.y >= m->height || o.z >= m->depth ||
         s.width > m->width - o.x || s.height > m->height - o.y || s.depth > m->depth - o.z) return 0;
@@ -521,6 +544,7 @@ static _Bool textureRegion(IUWPGPUTexture *t, UInt slice, UInt level, Origin o, 
 // recorded blits retain addresses in it. Caller holds the texture lock or
 // owns a newly created texture.
 static _Bool ensurePixels(IUWPGPUTexture *t) {
+    if (t->layout.type == textureMS) return 0;
     if (!t->pixels && !t->surface) t->pixels = calloc(t->layout.slices, t->layout.sliceBytes);
     return t->pixels != 0;
 }
@@ -577,7 +601,7 @@ static void invalidateSample(IUWPGPUTexture *t) {
 
 enum { blitDepth = 1, blitStencil = 2, colorAspect = 4 };
 static _Bool renderColor(UInt format) {
-    return format == bgra8 || format == rgba8 || format == rgba16Float;
+    return format == bgra8 || format == bgra8SRGB || format == rgba8 || format == rgba16Float;
 }
 static _Bool isResidentColor(IUWPGPUTexture *t) {
     return t && !t->parent && t->layout.type == texture2D && t->layout.count == 1 &&
@@ -734,7 +758,7 @@ TRACE_MISSING_SELECTOR
 - (UInt)height { return layout.level[0].height; }
 - (UInt)depth { return layout.level[0].depth; }
 - (UInt)mipmapLevelCount { return layout.count; }
-- (UInt)sampleCount { return 1; }
+- (UInt)sampleCount { return layout.samples ? layout.samples : 1; }
 - (UInt)arrayLength { return layout.type == textureArray ? layout.slices : 1; }
 - (UInt)storageMode { return layout.storage; }
 - (UInt)usage { return layout.usage; }
@@ -919,6 +943,7 @@ TRACE_MISSING_SELECTOR
 
 // The texture lock serializes changes of ownership between the blitter and GPU.
 static _Bool syncAspects(IUWPGPUTexture *t, unsigned mask, _Bool upload) {
+    if (t->layout.type == textureMS) return !mask;
     mask &= upload ? ~t->resident : t->dirty;
     if (!mask) return 1;
     UInt count = t.width * t.height;
@@ -948,6 +973,7 @@ static _Bool syncAspects(IUWPGPUTexture *t, unsigned mask, _Bool upload) {
 // D32S8 uses one float and one stencil byte padded to eight bytes per texel.
 // Updating a single aspect must preserve the other even on a shared attachment.
 static void clearAspects(IUWPGPUTexture *t, _Bool depth, float z, _Bool stencil, uint8_t ref) {
+    if (t->layout.type == textureMS) return;
     if (t->surface) return;
     UInt count = t.width * t.height, stride = t->layout.texel;
     os_unfair_lock_lock(&t->lock);
@@ -980,7 +1006,9 @@ static _Bool validAspect(Attachment *a, IUWPGPUTexture *color, _Bool stencil) {
     if (!t) return 1;
     return [t isKindOfClass:[IUWPGPUTexture class]] && t.device == color.device &&
            t.width == color.width && t.height == color.height && (!t.usage || (t.usage & renderTarget)) &&
-           (t.pixelFormat == depth32Stencil8 || (!stencil && t.pixelFormat == depth32)) &&
+           t.sampleCount == color.sampleCount &&
+           (t.pixelFormat == depth32Stencil8 || (!stencil && (t.pixelFormat == depth32 || t.pixelFormat == depth16))) &&
+           (t.sampleCount == 1 || (a.loadAction != 1 && !a.storeAction)) &&
            !a.level && !a.slice && !a.depthPlane && !a.resolveTexture &&
            a.loadAction <= loadClear && a.storeAction <= store;
 }
@@ -1153,7 +1181,7 @@ _Static_assert(sizeof(SamplerState) == 64, "WSM sampler ABI");
 @implementation IUWPGPUSampler
 @end
 @interface IUWPGPUPipeline : IUWPGPUObject {
-@public UInt colorFormat;
+@public UInt colorFormat, sampleCount;
     uint32_t fragmentTextures;
 }
 @end
@@ -1188,18 +1216,24 @@ typedef struct {
 } VertexInput;
 typedef struct {
     uint32_t mask, blend, srcRGB, dstRGB, opRGB, srcAlpha, dstAlpha, opAlpha;
-    uint32_t depth, stencil, count, colorFormat;
+    uint32_t depth, stencil, count, colorFormat, samples;
     VertexInput inputs[31];
 } PipelineState;
-_Static_assert(offsetof(PipelineState, inputs) == 48 && sizeof(VertexInput) == 28, "WSM pipeline ABI");
+_Static_assert(offsetof(PipelineState, inputs) == 52 && sizeof(VertexInput) == 28, "WSM pipeline ABI");
 static _Bool pipelineState(PipelineDescriptor *desc, PipelineState *state) {
     PipelineColor *c = (id)[desc.colorAttachments objectAtIndexedSubscript:0];
     GPU_TRACE(4, "pipeline format=%lu mask=%lu blend=%d samples=%lu depth=%lu stencil=%lu layout=%d coverage=%d alpha=%d raster=%d\n",
               c.pixelFormat, c.writeMask, [c isBlendingEnabled], desc.rasterSampleCount,
               desc.depthAttachmentPixelFormat, desc.stencilAttachmentPixelFormat, !!desc.vertexDescriptor,
               [desc isAlphaToCoverageEnabled], [desc isAlphaToOneEnabled], [desc isRasterizationEnabled]);
-    if (!renderColor(c.pixelFormat) || c.writeMask > 15 || desc.rasterSampleCount != 1 ||
-        (desc.depthAttachmentPixelFormat && desc.depthAttachmentPixelFormat != depth32 &&
+    UInt samples = desc.rasterSampleCount;
+    if (!renderColor(c.pixelFormat) || c.writeMask > 15 ||
+        (samples != 1 && samples != 2 && samples != 4) ||
+        (samples == 1 && desc.depthAttachmentPixelFormat == depth16) ||
+        (samples > 1 && (c.pixelFormat == rgba16Float || desc.stencilAttachmentPixelFormat ||
+                         desc.depthAttachmentPixelFormat == depth32Stencil8)) ||
+        (desc.depthAttachmentPixelFormat && desc.depthAttachmentPixelFormat != depth16 &&
+         desc.depthAttachmentPixelFormat != depth32 &&
          desc.depthAttachmentPixelFormat != depth32Stencil8) ||
         (desc.stencilAttachmentPixelFormat && desc.stencilAttachmentPixelFormat != depth32Stencil8) ||
         [desc isAlphaToCoverageEnabled] || [desc isAlphaToOneEnabled] ||
@@ -1207,7 +1241,7 @@ static _Bool pipelineState(PipelineDescriptor *desc, PipelineState *state) {
     *state = (PipelineState){c.writeMask, [c isBlendingEnabled], c.sourceRGBBlendFactor,
         c.destinationRGBBlendFactor, c.rgbBlendOperation, c.sourceAlphaBlendFactor,
         c.destinationAlphaBlendFactor, c.alphaBlendOperation, desc.depthAttachmentPixelFormat,
-        desc.stencilAttachmentPixelFormat, 0, c.pixelFormat, {{0}}};
+        desc.stencilAttachmentPixelFormat, 0, c.pixelFormat, samples, {{0}}};
     // Metal may materialize an empty vertex descriptor on first access.
     // Only a non-invalid attribute format requests fixed-function fetch.
     Attachments *attributes = desc.vertexDescriptor.attributes;
@@ -1315,6 +1349,7 @@ _Static_assert(offsetof(DrawItem, arguments) - offsetof(DrawItem, state) == size
     Scissor scissor;
     IuwpClearColor color;
     IUWPGPUTexture *target, *depth, *stencil;
+    UInt sampleCount;
     _Bool clearColor, clearDepth, clearStencil;
     _Bool storeColor;
     uint32_t loadAction;
@@ -1401,7 +1436,7 @@ _Static_assert(offsetof(DrawItem, arguments) - offsetof(DrawItem, state) == size
 }
 - (void)setRenderPipelineState:(IUWPGPUPipeline *)value {
     if (ended || ![value isKindOfClass:[IUWPGPUPipeline class]] || value.device != device ||
-        value->colorFormat != target.pixelFormat) {
+        value->colorFormat != target.pixelFormat || value->sampleCount != sampleCount) {
         invalid = 1;
         return;
     }
@@ -1506,7 +1541,8 @@ static UInt bindingSize(StageBinding slot) {
         IUWPGPUTexture *t = textures[i];
         if (!t || t == target || t->layout.type != texture2D ||
             (!t->layout.blockWidth && t->layout.format != a8 && t->layout.format != r8 && t->layout.format != r16 && t->layout.format != rg8 &&
-             t->layout.format != rgba8 && t->layout.format != bgra8 && t->layout.format != rgba16Float) ||
+             t->layout.format != rgba8 && t->layout.format != bgra8 &&
+             t->layout.format != bgra8SRGB && t->layout.format != rgba16Float) ||
             overhead + vs + fs + (samples + 1) * sizeof(SampleBinding) > IUWP_GPU_LIBRARY_LIMIT) {
             GPU_TRACE(24, "rejected sample slot=%u prior=%d format=%lu levels=%lu type=%lu sampler=%d stageBytes=%u/%u size=%lux%lu\n",
                 i, samples, t.pixelFormat, t ? t->layout.count : 0UL, t ? t->layout.type : 0UL, !!samplers[i], vs, fs, t.width, t.height);
@@ -1766,9 +1802,9 @@ static void writeDrawItems(uint8_t *out, DrawItem *first, DrawItem *stop, const 
     uint8_t *payload = 0;
     if (ds) {
         if (!ds->attachment) {
-            uint32_t wh[] = {(uint32_t)ds.width, (uint32_t)ds.height};
+            uint32_t wh[] = {(uint32_t)ds.width, (uint32_t)ds.height, (uint32_t)sampleCount};
             ds->attachment = iuwp_gpu_command((IuwpGpuRequest){.op=IuwpAttachment,
-                .a=(uint32_t)ds.pixelFormat, .data=(uintptr_t)wh, .length=sizeof wh});
+                .a=(uint32_t)ds.pixelFormat, .data=(uintptr_t)wh, .length=sampleCount == 1 ? 8 : 12});
         }
         r->handle = ds->attachment;
         r->format = (uint32_t)ds.pixelFormat;
@@ -1822,6 +1858,10 @@ static void writeDrawItems(uint8_t *out, DrawItem *first, DrawItem *stop, const 
     }
 done:
     free(payload);
+    if (ds && sampleCount > 1 && ds->attachment) {
+        iuwp_gpu_command((IuwpGpuRequest){.op=IuwpRelease, .a=ds->attachment});
+        ds->attachment = ds->resident = ds->dirty = 0;
+    }
     if (secondLock) os_unfair_lock_unlock(secondLock);
     os_unfair_lock_unlock(firstLock);
     if (count > 1) GPU_TRACE(24, "batch draws=%u bytes=%u status=%d\n", count, bytes, status);
@@ -1936,6 +1976,8 @@ done:
                     ++count;
                     stop = stop->next;
                 } while (stop && count < 128);
+                // A second request would have to reload unresolved samples.
+                if (sampleCount > 1 && stop) return 1;
                 uint32_t load = first == firstDraw ? loadAction : 1;
                 status = [self submitResident:first until:stop count:count bytes:bytes load:load];
                 first = stop;
@@ -2372,26 +2414,39 @@ TRACE_MISSING_SELECTOR
     if (![target isKindOfClass:[IUWPGPUTexture class]] || target.device != _commandQueue.device ||
         !renderColor(target.pixelFormat) || (target.usage && !(target.usage & renderTarget)) ||
         !validAspect(depth, target, 0) || !validAspect(stencil, target, 1) ||
-        first.loadAction > loadClear || first.storeAction > store || first.resolveTexture ||
+        first.loadAction > loadClear ||
         first.level || first.slice || first.depthPlane) return 0;
+    UInt samples = target.sampleCount;
+    if (samples > 1) {
+        IUWPGPUTexture *resolve = first.resolveTexture;
+        if (first.storeAction != resolveSamples || first.loadAction == 1 ||
+            first.resolveLevel || first.resolveSlice || first.resolveDepthPlane ||
+            ![resolve isKindOfClass:[IUWPGPUTexture class]] || resolve.device != target.device ||
+            !isResidentColor(resolve) || resolve.width != target.width || resolve.height != target.height ||
+            resolve.pixelFormat != target.pixelFormat || (resolve.usage && !(resolve.usage & renderTarget)))
+            return 0;
+        // Only this destination survives the memoryless pass.
+        target = resolve;
+    } else if (first.storeAction > store || first.resolveTexture) return 0;
     for (UInt i = 1; i < 8; ++i) if ([colors objectAtIndexedSubscript:i].texture) return 0;
     // Snapshot attachment state now. The caller may reuse the descriptor immediately.
     IUWPGPUPass *pass = [self beginEncoder:[IUWPGPUPass class]];
     if (!pass) return 0;
     pass->target = _retainedReferences ? [target retain] : target;
+    pass->sampleCount = samples;
     pass->viewport = (Viewport){0, 0, target.width, target.height, 0, 1};
     pass->scissor = (Scissor){0, 0, target.width, target.height};
     pass->depth = _retainedReferences ? [depth.texture retain] : depth.texture;
     pass->stencil = _retainedReferences ? [stencil.texture retain] : stencil.texture;
     pass->raster.state.compare = 7;
     pass->raster.instances = 1;
-    pass->storeColor = first.storeAction == store;
+    pass->storeColor = first.storeAction == store || samples > 1;
     pass->loadAction = (uint32_t)first.loadAction;
-    pass->clearColor = first.loadAction == loadClear && first.storeAction == store;
-    pass->clearDepth = pass->depth && depth.loadAction == loadClear;
+    pass->clearColor = first.loadAction == loadClear && pass->storeColor;
+    pass->clearDepth = pass->depth && (depth.loadAction == loadClear || samples > 1);
     pass->clearStencil = pass->stencil && stencil.loadAction == loadClear;
     if (pass->clearColor) pass->color = first.clearColor;
-    if (pass->clearDepth) pass->z = (float)depth.clearDepth;
+    if (pass->clearDepth && depth.loadAction == loadClear) pass->z = (float)depth.clearDepth;
     if (pass->clearStencil) pass->ref = (uint8_t)stencil.clearStencil;
     return pass;
 }
@@ -2750,8 +2805,16 @@ TRACE_MISSING_SELECTOR
         result = [IUWPGPUPipeline new];
         if (result) {
             result->colorFormat = state.colorFormat;
+            result->sampleCount = state.samples;
+            uint32_t length = offsetof(PipelineState, inputs) + state.count * sizeof(VertexInput);
+            if (state.samples == 1) {
+                // Older bridges expect attributes immediately after colorFormat.
+                memmove((uint8_t *)&state + offsetof(PipelineState, samples), state.inputs,
+                        state.count * sizeof(VertexInput));
+                length -= sizeof state.samples;
+            }
             result->handle = iuwp_gpu_command((IuwpGpuRequest){.op=IuwpPipeline, .a=v->handle, .b=f->handle,
-                .data=(uintptr_t)&state, .length=offsetof(PipelineState, inputs) + state.count * sizeof(VertexInput)});
+                .data=(uintptr_t)&state, .length=length});
             if (result->handle) result->fragmentTextures = iuwp_gpu_command((IuwpGpuRequest){
                 .op=IuwpFragmentTextures, .a=result->handle});
             if (result->fragmentTextures & (1u << 16)) result.device = self;
@@ -2794,7 +2857,20 @@ TRACE_MISSING_SELECTOR
 // iOS GPU family. Do not derive this from the Windows adapter name.
 - (_Bool)supportsFeatureSet:(UInt)set { return compressedTextures && (set == 0 || set == 1); }
 - (_Bool)supportsFamily:(long)family { return compressedTextures && (family == 1001 || family == 1002); }
-- (_Bool)supportsTextureSampleCount:(UInt)count { return count == 1; }
+- (_Bool)supportsTextureSampleCount:(UInt)count {
+    if (count == 1) return 1;
+    if (count != 2 && count != 4) return 0;
+    if (__atomic_load_n(&verifiedSampleCounts, __ATOMIC_RELAXED) & count) return 1;
+    // Older bridges cannot create a depth attachment with a sample count.
+    // Probe this device before letting clients select a multisample pass.
+    uint32_t shape[] = {1, 1, (uint32_t)count};
+    uint32_t probe = iuwp_gpu_command((IuwpGpuRequest){.op=IuwpAttachment, .a=depth16,
+        .data=(uintptr_t)shape, .length=sizeof shape});
+    if (!probe) return 0;
+    iuwp_gpu_command((IuwpGpuRequest){.op=IuwpRelease, .a=probe});
+    __atomic_fetch_or(&verifiedSampleCounts, (uint32_t)count, __ATOMIC_RELAXED);
+    return 1;
+}
 // The renderer emits one view per draw. Metal also checks this when
 // specializing a function from a framework's default library.
 - (_Bool)supportsVertexAmplificationCount:(UInt)count { return count == 1; }
@@ -2865,7 +2941,10 @@ TRACE_MISSING_SELECTOR
     IUWPGPUTexture *texture = [IUWPGPUTexture new];
     if (!texture) return 0;
     texture->layout = layout;
-    if (!isResidentColor(texture) && !ensurePixels(texture)) { [texture release]; return 0; }
+    if (layout.type != textureMS && !isResidentColor(texture) && !ensurePixels(texture)) {
+        [texture release];
+        return 0;
+    }
     texture.device = self;
     return texture;
 }

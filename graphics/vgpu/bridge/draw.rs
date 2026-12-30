@@ -208,7 +208,7 @@ impl Sample {
         match format {
             1 | 10 => Some(1),       // A8, R8
             20 | 30 => Some(2),      // R16, RG8
-            70 | 80 => Some(4),      // RGBA8, BGRA8
+            70 | 80 | 81 => Some(4), // RGBA8, BGRA8, BGRA8 sRGB
             115 => Some(8),          // RGBA16Float
             _ => None,
         }
@@ -1238,7 +1238,7 @@ impl Client {
             6 if matches!(a, 70 | 80 | 81 | 115) && data.len() == 8 => {
                 let w = u32::from_le_bytes(data[..4].try_into().ok()?);
                 let h = u32::from_le_bytes(data[4..].try_into().ok()?);
-                let len = layout(w, h, w.checked_mul(if a == 115 { 8 } else { 4 })?)?;
+                let len = layout(w, h, w.checked_mul(Sample::texel_size(a)? as u32)?)?;
                 if a == 115 && (b != 0 || len > 64 << 20) {
                     return None;
                 }
