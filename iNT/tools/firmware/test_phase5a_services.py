@@ -6,6 +6,23 @@ from phase5a_services import (driver_executable, driver_plists, early_helpers, f
 
 
 class ServicePaths(unittest.TestCase):
+    def test_keyboard_dictionaries_and_models(self):
+        base = "System/Library/LinguisticData"
+        files = [
+            "en/US/hyphenation.dat", "RequiredAssets_en.bundle/Info.plist",
+            "RequiredAssets_en.bundle/AssetData/Delta-en_US.idx",
+            "RequiredAssets_zh.bundle/AssetData/PinyinToZhuyin.plist",
+            "RequiredAssets_zh-Hans.bundle/AssetData/sys.dic",
+            "RequiredAssets_zh-Hans.bundle/AssetData/syllable.dat",
+            "RequiredAssets_zh-Hans.bundle/AssetData/syllablenew.lm/lm.dat",
+        ]
+        paths = [f"{base}/{name}" for name in files]
+        self.assertEqual(list(service_tree_files(paths)), ["/" + path for path in paths])
+        for invalid in ("en_US/other", "RequiredAssets_zh.bundle.old/data",
+                        "RequiredAssets_zh-Hans.bundle/../other"):
+            with self.assertRaises(ValueError):
+                list(service_tree_files([f"{base}/{invalid}"]))
+
     def test_settings_pane_bundles(self):
         base = "System/Library/PrivateFrameworks/Settings"
         paths = [f"{base}/GeneralSettingsUI.framework/{name}" for name in

@@ -22,6 +22,10 @@ SERVICE_TREES = tuple(f"System/Library/{name}" for name in (
     # Preferences resolves nested bundles by path when a pane is opened.
     # The shared cache contains their code but not the bundle resources.
     "PrivateFrameworks/Settings",
+    # TextInput bundles describe layouts. The on-device dictionaries,
+    # syllables and nested language models live on the OS volume separately.
+    "LinguisticData/RequiredAssets_en.bundle", "LinguisticData/en",
+    "LinguisticData/RequiredAssets_zh.bundle", "LinguisticData/RequiredAssets_zh-Hans.bundle",
     "LifecyclePolicy", "LocationBundles", "MediaStreamPlugins", "PairedSyncServices", "PerfPowerTelemetry",
     "PowerExceptions", "PreferencesSyncBundles", "RunningBoard", "Sandbox/Profiles", "SpringBoardPlugins",
     "StreamingExtractorPlugins", "SyncBundles", "SystemConfiguration", "SystemStatus",
@@ -362,6 +366,8 @@ def populate(args):
         metadata.update(("/System/Library/DarwinDirectory/configuration.plist",
                          "/System/Library/DarwinDirectory/system/recordStore.data",
                          "/private/var/db/DarwinDirectory/local/recordStore.data",
+                         "/System/Library/LinguisticData/Info.plist",
+                         "/System/Library/LinguisticData/MecabraDictionaryRapidUpdates_Info.plist",
                          "/System/Library/ThermalMonitor/D27AP-Info.plist"))
         metadata.update(("/usr/share/icu/icutzformat.txt", "/usr/share/icu/icudt78l.dat",
                          "/System/Library/xpc/extensions.plist", "/System/Library/xpc/extensions.plist.sig",
