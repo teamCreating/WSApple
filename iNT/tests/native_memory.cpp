@@ -230,6 +230,91 @@ static void checkPressureEvents(Process& process, WindowsMemory& memory, uint64_
     checkEvent(0);
 }
 
+static void checkDirectorySwap() {
+    namespace fs = std::filesystem;
+    using namespace idroid::darwin;
+    using Acl = BootMemory::GroupAcl;
+    auto root = fs::absolute("build") / ("swap-" + std::to_string(GetCurrentProcessId()) +
+                                        "-" + std::to_string(GetTickCount64()));
+    require(fs::create_directory(root));
+    Mounts paths;
+    paths.init = true;
+    paths.sysroot = root;
+    paths.systemData = root / "var";
+    auto tmp = paths.systemData / "mobile/tmp";
+    fs::create_directories(tmp);
+    {
+        Files admin, user;
+        admin.mount(paths);
+        user.mount(paths);
+        auto pool = std::make_shared<BootMemory>();
+        admin.setDataIdentity(pool, {});
+        user.setDataIdentity(pool, {501, 501, 1, {501}});
+        auto parent = admin.open("/var/mobile/tmp", O_DIRECTORY_);
+        require(!parent.error && !admin.setDataMode(parent.value, 0755).error);
+        auto grant = [&](uint32_t rights) {
+            require(!admin.setDirectoryAcl(parent.value, {501, rights}).error);
+        };
+        grant(Acl::addDirectory | Acl::deleteChild);
+        constexpr auto a = "/var/mobile/tmp/PFTemporaryDirectory";
+        constexpr auto b = "/private/var/mobile/tmp/PFTemporaryDirectory-fresh";
+        constexpr auto other = "/var/mobile/tmp/other";
+        require(!user.change(Files::Change::mkdir, a, AT_FDCWD_, 0700).error);
+        require(!user.change(Files::Change::mkdir, b, AT_FDCWD_, 0750).error);
+        require(!admin.change(Files::Change::mkdir, other, AT_FDCWD_, 0700).error);
+        require(bool(std::ofstream(tmp / "PFTemporaryDirectory/item") << "payload"));
+        auto dir = user.open(a, O_DIRECTORY_);
+        require(!dir.error && !user.changeDirectory(dir.value).error);
+        auto swap = [&](const char* right) { return user.rename(a, AT_FDCWD_, right, AT_FDCWD_, 2); };
+        require(swap("/var/mobile/tmp/missing").value == ENOENT_);
+        require(swap(other).value == EACCES_);
+        grant(Acl::addFile | Acl::deleteChild);
+        require(swap(b).value == EACCES_);
+        grant(Acl::addDirectory | Acl::deleteChild);
+        auto pin = CreateFileW((tmp / "PFTemporaryDirectory-fresh").c_str(), GENERIC_READ,
+            FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+        require(pin != INVALID_HANDLE_VALUE);
+        require(swap(b).error);
+        CloseHandle(pin);
+        require(fs::exists(tmp / "PFTemporaryDirectory/item") && user.currentDirectory() == "/private" + std::string(a));
+        require(!swap(b).error);
+        require(!fs::exists(tmp / "PFTemporaryDirectory/item") && fs::exists(tmp / "PFTemporaryDirectory-fresh/item"));
+        require(user.currentDirectory() == b && user.guestPath(dir.value) == b);
+        auto item = user.open("item", O_RDONLY_, false, int32_t(dir.value));
+        require(!item.error);
+        user.close(item.value);
+        auto moved = user.open(b, O_DIRECTORY_);
+        stat64_ st{};
+        BootMemory::FileOwner key{};
+        require(!moved.error && !user.stat(moved.value, st, &key).error);
+        {
+            BootMemory::FileLock lock(*pool);
+            require(lock.owner != nullptr);
+            auto owner = pool->findOwner(key);
+            require(owner && owner->uid == 501 && owner->privateMode == 0700);
+        }
+        user.close(moved.value);
+        require(!swap(b).error && fs::exists(tmp / "PFTemporaryDirectory/item"));
+        require(user.currentDirectory() == "/private" + std::string(a));
+        require(swap("/var/mobile/tmp/PFTemporaryDirectory/item").error);
+        require(bool(std::ofstream(tmp / "left") << "left"));
+        require(bool(std::ofstream(tmp / "right") << "right"));
+        require(swap("/var/mobile/tmp/left").value == ENOTSUP_);
+        auto exchangeFiles = [&] {
+            return user.rename("/var/mobile/tmp/left", AT_FDCWD_, "/var/mobile/tmp/right", AT_FDCWD_, 2);
+        };
+        require(exchangeFiles().value == EACCES_);
+        grant(Acl::addFile | Acl::deleteChild);
+        require(!exchangeFiles().error);
+        std::string content;
+        require(bool(std::ifstream(tmp / "left") >> content) && content == "right");
+        require(bool(std::ifstream(tmp / "right") >> content) && content == "left");
+        for (auto& entry : fs::directory_iterator(tmp))
+            require(!entry.path().filename().wstring().starts_with(L".iuwp-swap-"));
+    }
+    fs::remove_all(root);
+}
+
 static void checkTimezoneLinks() {
     namespace fs = std::filesystem;
     using namespace idroid::darwin;
@@ -3191,6 +3276,7 @@ int main(int argc, char** argv) {
     require(objcFatalLine(exception + std::string(1024, 'x')).empty());
     require(objcFatalLine("regular stderr\n").empty());
     checkTimezoneLinks();
+    checkDirectorySwap();
     checkBootMemoryPersistence();
     std::ifstream input("build/hello", std::ios::binary);
     std::vector<uint8_t> bytes(std::istreambuf_iterator<char>{input}, {});

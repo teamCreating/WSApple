@@ -670,6 +670,16 @@ public:
         persistDataIdentityLocked(true);
         return {0};
     }
+    int directoryAccess(const BootMemory::FileOwner& owner, uint32_t mutation) const {
+        using namespace idroid::darwin;
+        if (!mounts.credentials.uid || !owner.hasMode()) return 0;
+        const auto shift = mounts.credentials.uid == owner.uid ? 6 : inDataGroup(owner.gid) ? 3 : 0;
+        auto allowed = owner.privateMode >> shift;
+        auto grants = owner.acl.rights && inDataGroup(owner.acl.gid) ? owner.acl.rights : 0;
+        if (!(allowed & 1) && !(grants & GroupAcl::search)) return EACCES_;
+        if (mutation && !(allowed & 2) && (grants & mutation) != mutation) return EACCES_;
+        return 0;
+    }
     mutations::DirectoryCheck directoryCheck(uint32_t mutation, GroupAcl* inherited = nullptr) const {
         if (!bootData || !hasSystemData() || (!mounts.credentials.uid && !inherited)) return {};
         return [this, mutation, inherited](HANDLE handle, const BY_HANDLE_FILE_INFORMATION& info, bool parent) -> int {
@@ -685,13 +695,7 @@ public:
             auto owner = bootData->findOwner(key);
             if (!owner) return 0;
             if (parent && inherited) *inherited = owner->acl.child(mutation == GroupAcl::addDirectory);
-            if (!mounts.credentials.uid || !owner->hasMode()) return 0;
-            const auto shift = mounts.credentials.uid == owner->uid ? 6 : inDataGroup(owner->gid) ? 3 : 0;
-            auto allowed = owner->privateMode >> shift;
-            auto grants = owner->acl.rights && inDataGroup(owner->acl.gid) ? owner->acl.rights : 0;
-            if (!(allowed & 1) && !(grants & GroupAcl::search)) return EACCES_;
-            if (parent && mutation && !(allowed & 2) && (grants & mutation) != mutation) return EACCES_;
-            return 0;
+            return directoryAccess(*owner, parent ? mutation : 0);
         };
     }
     Result change(Change operation, std::string_view path, int32_t dir,
@@ -753,7 +757,9 @@ private:
         namespace tx = mutations::txswap;
         mutations::Path paths[2]{mutations::Path(true), mutations::Path(true)};
         mutations::Item probes[2];
-        auto check = directoryCheck(GroupAcl::deleteChild | GroupAcl::addFile);
+        // Check traversal first. The create right depends on the two pinned
+        // objects, and must be checked on their common parent under FileLock.
+        auto check = directoryCheck(GroupAcl::deleteChild);
         if (int e = paths[0].resolve(dataDirectory(), dataRelative(oldName), &mountRoots, false, check))
             return {uint32_t(e), true};
         if (int e = paths[1].resolve(dataDirectory(), dataRelative(newName), &mountRoots, false, check))
@@ -764,7 +770,6 @@ private:
             // No DELETE on a probe. TxF acquires that access inside the transaction.
             auto& probe = probes[i];
             if (int e = probe.lookup(paths[i], true)) return {uint32_t(e), true};
-            if (probe.directory()) return {ENOTSUP_, true};
             BootMemory::FileOwner key{};
             if (!GetFileInformationByHandleEx(probe.handle, FileIdInfo, &key.id, sizeof key.id)) return failure();
             std::memcpy(&key.created, &probe.info.ftCreationTime, sizeof key.created);
@@ -772,8 +777,38 @@ private:
             auto owner = bootData->findOwner(key);
             if (owner && owner->hasMode() && uid && uid != owner->uid) return {EACCES_, true};
         }
-        if (tx::same(probes[0].info, probes[1].info)) return {0};
         if (int e = tx::checkParents(paths[0], paths[1])) return {uint32_t(e), true};
+        const bool directories = probes[0].directory();
+        if (directories != probes[1].directory()) return {ENOTSUP_, true};
+        if (mounts.credentials.uid) {
+            BootMemory::FileOwner key{};
+            BY_HANDLE_FILE_INFORMATION info{};
+            auto parent = paths[0].parent;
+            if (!GetFileInformationByHandle(parent, &info) ||
+                !GetFileInformationByHandleEx(parent, FileIdInfo, &key.id, sizeof key.id)) return failure();
+            std::memcpy(&key.created, &info.ftCreationTime, sizeof key.created);
+            if (auto owner = bootData->findOwner(key)) {
+                auto rights = GroupAcl::deleteChild | (directories ? GroupAcl::addDirectory : GroupAcl::addFile);
+                if (int e = directoryAccess(*owner, rights)) return {uint32_t(e), true};
+            }
+        }
+        if (tx::same(probes[0].info, probes[1].info)) return {0};
+        if (directories) {
+            // Prepare every path update before commit. Relative opens on a
+            // descriptor must still address the same directory after a swap.
+            std::vector<std::pair<std::string*, std::string>> updates;
+            auto track = [&](std::string& name) {
+                if (within(name, oldName)) updates.emplace_back(&name, newName + name.substr(oldName.size()));
+                else if (within(name, newName)) updates.emplace_back(&name, oldName + name.substr(newName.size()));
+            };
+            track(cwd);
+            for (auto& [fd, file] : files) if (systemDataFile(fd)) track(file.name);
+            for (auto& [id, path] : known) track(path);
+            if (int e = mutations::transactionSwap(paths[0], paths[1], probes[0].info, probes[1].info))
+                return {uint32_t(e), true};
+            for (auto& [name, replacement] : updates) name->swap(replacement);
+            return {0};
+        }
 
         // Match the live file IDs, including descriptors opened via another alias.
         // Only an unshared, unguarded writer can temporarily release write access.
