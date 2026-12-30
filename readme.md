@@ -23,6 +23,8 @@
 
 ## 快速开始
 
+想从 Windows 窗口完成 iOS 安装和启动，请参阅 [WinUI 3 启动器](launcher/README.md)。按说明准备好依赖后，运行 `./build.ps1 -Launcher`，打开 `build/Launcher/WSUAP.Launcher.exe`。首次使用可从 Apple CDN 下载 IPSW，或选择已有固件和系统目录。安装后可启动系统模式，也可在应用库中安装、搜索、更新、启动和卸载 IPA。
+
 在 **Windows x64** 上安装 Git 和 PowerShell 7.3 或更高版本。打开仓库根目录，按目标选择下面一组命令。两个示例都使用仓库自带的程序，无需 Apple 固件。首次构建需要联网下载依赖。
 
 ### 运行第一个 iOS 程序

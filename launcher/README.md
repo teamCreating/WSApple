@@ -1,0 +1,35 @@
+# Windows 上的 WSUAP 启动器
+
+在 Windows 10 22H2 x64 上使用 WinUI 3。构建需要 PowerShell 7.3+、.NET 10 SDK、Visual Studio 2026 Build Tools（含 MSBuild、Windows SDK 和 AppxPackage 资源生成任务）、Git、uv，以及[系统模式的本机工具链](../docs/ios-system-mode.md#1-构建图形宿主)。在项目根目录运行以下命令。
+
+```powershell
+# 首次准备系统图形后端。已有 wsm_reims.dll 或外部 WSM_REIMS_DLL 时可跳过。
+./wsm/scripts/build-vgpu.ps1
+./build.ps1 -Launcher
+./build/Launcher/WSUAP.Launcher.exe
+```
+
+已有 x64 宿主、UIKit、会话桥、系统图形组件、Python 环境和固件工具时，可用 `./launcher/build.ps1` 单独重建界面。构建输出包含 Windows App SDK 运行时。保留项目目录结构，启动器使用仓库里的 iNT 和 PowerShell 脚本。
+
+## 首次使用
+
+1. 选择下载和安装位置。默认目录是 `%LOCALAPPDATA%\iUWP\Launcher`，更改后在所选目录下使用 `WSUAP` 子目录。建议预留 25 GiB。下载前检查空间，原始镜像约 10.84 GiB，安装后仍保留。
+2. 点击「下载 IPSW」直接从 Apple CDN 获取 iPhone14,7（D27AP）的 iOS 27.3（24C69）。暂停后再次点击下载可续传。SHA-256 通过后才会将临时文件改名为 IPSW。也可手动选择同版可信 IPSW，本地文件检查 BuildManifest 中的设备和构建号，来源由用户确认。
+3. 点击「开始安装」。提取器可能联网获取 Apple 恢复元数据。安装会提取 UIKit、主屏幕、信任缓存、共享缓存和服务资源。仅在完整安装 24C69/D27AP 时允许[已知缺失的 8 个服务程序](../iNT/tools/firmware/phase5a_services.py)，其余程序缺失仍会报错。宿主验证通过后再发布目录。重复安装使用新目录。
+4. 已有系统时，点击「使用已有系统目录」选择含 `usr/lib/dyld` 的根目录。下次启动自动复用。只有应用模式资源的目录仍可打开应用库。
+
+## 启动与管理
+
+- **系统模式** 通过 `wsapple.ps1 ios --boot` 打开 iNT 窗口。使用默认 iDroid 策略、独立数据卷、390×844@3、192 进程上限、关闭网络及 6 倍客体时钟分频。主屏幕与交互取决于宿主、固件和图形后端。关闭 iNT 系统窗口即可结束会话。
+- **应用模式** 使用 `ipa.py` 的安装目录和版本检查。可以安装、按名称或标识符搜索、更新、启动及卸载 IPA。运行中再次启动会尝试唤回窗口。卸载保留应用与数据的归档，路径会显示在窗口下方。只安装可信应用。
+- 默认复用 iNT Manager 的 `library.json` 中的应用库，未配置时使用 `%LOCALAPPDATA%\iUWP\Apps`。系统选择保存在 `Launcher\system.txt`，下载位置在 `Launcher\storage.txt`，每个系统路径对应单独的 `Launcher\SystemData` 子目录。可用绝对路径环境变量 `INT_MANAGER_PROFILE` 隔离上述配置与应用库。
+
+## 验证
+
+在交互式桌面运行 PowerShell 7.4+。测试在 `build` 下创建独立配置，不改动日常应用库。省略参数只检查首次引导。完整测试需要预先准备 TapLamp 样例和可用系统目录。
+
+```powershell
+./launcher/test.ps1
+./launcher/test.ps1 -Sysroot D:/ios/firmware -Ipa ./iNT/build/TapLamp.ipa -Identifier org.ioswine.fixture.taplamp
+./iNT/.venv/Scripts/python.exe -B ./iNT/tools/firmware/test_phase5a_services.py
+```

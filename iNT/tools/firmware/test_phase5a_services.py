@@ -4,10 +4,17 @@ import unittest
 
 from phase5a_services import (driver_executable, driver_plists, early_helpers, framework_metadata, framework_models,
                               launch_plists, location, missing_files, programs, resources, safari_resources,
-                              service_tree_files, supporting_files)
+                              service_tree_files, supporting_files, unexpected_gaps)
 
 
 class ServicePaths(unittest.TestCase):
+    def test_launcher_exceptions_require_matching_build_device_and_opt_in(self):
+        gaps = {"/usr/sbin/sntpd", "/sbin/launchd"}
+        self.assertEqual(unexpected_gaps(gaps, "24C69", "D27AP", True), {"/sbin/launchd"})
+        self.assertEqual(unexpected_gaps(gaps, "24C69", "d27ap"), gaps)
+        self.assertEqual(unexpected_gaps(gaps, "24C70", "d27ap", True), gaps)
+        self.assertEqual(unexpected_gaps(gaps, "24C69", "d28ap", True), gaps)
+
     def test_usd_resources_fill_existing_os_tree_without_dylib_links(self):
         paths = ["usr/lib/usd/usd/plugInfo.json",
                  "usr/lib/usd/usd/glf/resources/plugInfo.json",

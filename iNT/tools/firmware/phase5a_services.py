@@ -332,6 +332,20 @@ def missing_files(root, paths):
     return groups
 
 
+def unexpected_gaps(missing, build, device, allow_known=False):
+    if allow_known and build == "24C69" and device.lower() == "d27ap":
+        # These launchd registrations have no executable on any of the
+        # three restore volumes. Keep reporting them in the inventory.
+        return missing - {
+            "/usr/appleinternal/libexec/ptdremoted", "/usr/local/libexec/harbord",
+            "/usr/sbin/dietapplecamerad", "/usr/sbin/sntpd",
+            "/Applications/Siri AI.app/Siri AI", "/usr/local/libexec/carrierutilitiesd",
+            "/usr/local/bin/cellularcertd",
+            "/System/Library/PrivateFrameworks/RealityCamera.framework/realitycamerad",
+        }
+    return missing
+
+
 def populate(args):
     root = args.root.resolve(strict=True)
     with tempfile.TemporaryDirectory() as tmp:
@@ -421,6 +435,8 @@ def populate(args):
                                        b"\xca\xfe\xba\xbf"):
                 raise ValueError(f"Expected Mach-O executable for {key}: {program}")
     print(f"Checked {len(jobs)} entries, {len(paths)} executable paths")
+    if full:
+        missing = unexpected_gaps(missing, build, args.device, getattr(args, "allow_known_24c69_gaps", False))
     if missing:
         raise SystemExit(f"{len(missing)} executables absent from firmware")
 
@@ -431,6 +447,8 @@ if __name__ == "__main__":
     parser.add_argument("root", type=Path)
     parser.add_argument("--extractor", type=Path, required=True)
     parser.add_argument("--device", required=True)
+    parser.add_argument("--allow-known-24c69-gaps", action="store_true",
+                        help="allow only known absent D27AP 24C69 binaries for launcher installations")
     subset = parser.add_mutually_exclusive_group()
     subset.add_argument("--daemons-only", action="store_true",
                         help="populate every LaunchDaemon without installing additional app extensions")

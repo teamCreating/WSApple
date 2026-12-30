@@ -1,6 +1,6 @@
 #requires -Version 7.0
 [CmdletBinding()]
-param([switch]$Test, [switch]$Arm64, [string]$Sysroot, [switch]$Library, [switch]$SystemGpu)
+param([switch]$Test, [switch]$Arm64, [string]$Sysroot, [switch]$Library, [switch]$SystemGpu, [switch]$Launcher)
 $ErrorActionPreference = 'Stop'
 Push-Location $PSScriptRoot
 try {
@@ -34,7 +34,7 @@ try {
         Invoke-BuildTool uv venv --python 3.13 .venv
     }
     Invoke-BuildTool uv pip install --python .venv/Scripts/python.exe ziglang==0.14.1
-    if ($Test -or $Sysroot -or $Library) {
+    if ($Test -or $Sysroot -or $Library -or $Launcher) {
         Invoke-BuildTool uv pip install --python .venv/Scripts/python.exe Pillow==13.0.0
     }
     $packages = '.venv/Lib/site-packages'
@@ -109,7 +109,7 @@ try {
         Invoke-BuildTool $zig cc -target aarch64-ios -c -O2 -ffreestanding -mno-red-zone -fno-stack-protector $source.FullName -o "build/$name.o"
         Invoke-BuildTool $zig build-exe "build/$name.o" -target aarch64-ios "-L$packages/ziglang/lib/libc/darwin" -fentry=_main -fno-compiler-rt "-femit-bin=build/$name"
     }
-    if ($Test -or $Sysroot -or $Library) {
+    if ($Test -or $Sysroot -or $Library -or $Launcher) {
         Invoke-BuildTool $zig cc -target aarch64-ios -c -O2 -ffreestanding -mno-red-zone -fno-stack-protector src/guest/present.c -o build/submit.o
         foreach ($unit in 'snapshot', 'touch', 'keyboard') {
             Invoke-BuildTool $zig clang -target arm64-apple-ios17.0 -isystem "$packages/ziglang/lib/include" -c -O2 -ffreestanding -mno-red-zone -fno-stack-protector "third_party/ioswine/$unit.m" -o "build/$unit.o"
