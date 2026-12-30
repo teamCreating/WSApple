@@ -90,7 +90,9 @@ struct SystemApplication {
     CdHash hash;
     bool requiresContainer = false;
     uint8_t category = 14;
+    bool widgetRenderer = false;
 };
+inline constexpr std::string_view widgetRendererEntitlement = "com.apple.chrono.widgetRenderer";
 inline constexpr std::string_view containerRequiredEntitlement = "com.apple.private.security.container-required";
 inline constexpr SystemApplication systemApplications[] = {
     {"/Applications/Setup.app/Setup", "com.apple.purplebuddy",
@@ -99,6 +101,11 @@ inline constexpr SystemApplication systemApplications[] = {
      {0xe5,0xb6,0xdf,0x2b,0x04,0xac,0x25,0xec,0xcf,0x87,0x40,0xbf,0x0f,0xea,0xe6,0x16,0x37,0x7d,0x3e,0xb8}, false},
     {"/Applications/MobilePhone.app/MobilePhone", "com.apple.mobilephone",
      {0x98,0x6b,0x05,0x1b,0x1a,0x98,0x3c,0x4e,0x56,0x99,0xe8,0x0e,0x82,0xc1,0x28,0x08,0x35,0xba,0x01,0x6a}, true},
+    // D27AP 24C69 hidden scene hosts have no explicit container-required entitlement.
+    {"/Applications/WidgetRenderer_Default.app/WidgetRenderer_Default", "com.apple.chrono.WidgetRenderer-Default",
+     {0xa5,0x7f,0x37,0x4d,0x16,0x7e,0x25,0x00,0x3c,0x0c,0xaa,0x61,0xc0,0x46,0x71,0xae,0x4b,0x35,0x18,0x00}, false, 14, true},
+    {"/Applications/WidgetRenderer_Snapshots.app/WidgetRenderer_Snapshots", "com.apple.chrono.WidgetRenderer-Snapshots",
+     {0x84,0xeb,0x6d,0xb9,0x28,0xea,0x0f,0x8a,0xb6,0x2a,0x4a,0x3c,0xf2,0x80,0xff,0xfb,0x00,0x4a,0xff,0xd1}, false, 14, true},
 };
 
 // Category 16 applications live in a class-1 bundle container. Their class-2
@@ -287,6 +294,8 @@ struct BootSigning {
             member->hashType != 2 || (identity.flags & required) != required || identity.serviceProxy ||
             identity.derEntitlementsError || identity.derEntitlements.empty()) return nullptr;
         if (identity.identifier != app->identifier || identity.cdHash != app->hash) return nullptr;
+        if (app->widgetRenderer && !derBooleanEntitlement(identity.derEntitlements, widgetRendererEntitlement))
+            return nullptr;
         if (app->requiresContainer && !derBooleanEntitlement(identity.derEntitlements, containerRequiredEntitlement))
             return nullptr;
         if (app->category == 16 &&

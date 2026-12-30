@@ -513,6 +513,15 @@ class BootEvidence(unittest.TestCase):
     def test_d27_setup_and_home_resources(self):
         paths = Path(__file__).resolve().parents[1] / "tools/firmware/phase5a.paths"
         extra = set(paths.read_text(encoding="utf-8").splitlines())
+        for role in ("Default", "Snapshots"):
+            renderer = f"Applications/WidgetRenderer_{role}.app"
+            self.assertIn(renderer, extra)
+            self.assertIn(renderer + "/Base.lproj/LaunchScreen.storyboardc", extra)
+            self.assertIn(renderer + "/_CodeSignature", extra)
+        for framework in ("WidgetRenderer", "ChronoKit", "ChronoUIServices"):
+            directory = f"System/Library/PrivateFrameworks/{framework}.framework"
+            self.assertIn(directory, extra)
+            self.assertIn(directory + "/_CodeSignature", extra)
         for size in ("default", "medium", "large"):
             preview = f"Applications/Setup.app/LTR-Light-{size}~iphone.ca"
             self.assertIn(preview, extra)

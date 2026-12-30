@@ -242,6 +242,7 @@ static bool checkSystemApplications() {
         signedApp.identity.derEntitlementsError = 0;
         signedApp.identity.derEntitlements = app.requiresContainer
             ? makeDerBooleanBlob(containerRequiredEntitlement, true)
+            : app.widgetRenderer ? makeDerBooleanBlob(widgetRendererEntitlement, true)
             : std::vector<uint8_t>{1};
         signedApp.member = StaticTrustEntry{2, 0, 14};
         auto allowed = [&] {
@@ -256,7 +257,7 @@ static bool checkSystemApplications() {
             signedApp.allowsSystemApplication("/Applications/Spotlight.app/Spotlight", 1,
                                               validContainer, "com.apple.Spotlight")) return false;
         if (!app.requiresContainer) {
-            // Setup/Preferences keep existing no-sandbox behavior and still enforce container/id consistency.
+            // A supplied data container still needs a matching identifier.
             if (!signedApp.allowsSystemApplication(app.executable, 1, "", "") ||
                 !signedApp.allowsSystemApplication(app.executable, 1, validContainer, app.identifier) ||
                 signedApp.allowsSystemApplication(app.executable, 1, validContainer, "") ||
@@ -277,6 +278,9 @@ static bool checkSystemApplications() {
                 ? !other.allowsSystemApplication(app.executable, 1, validContainer, app.identifier)
                 : !other.allowsSystemApplication(app.executable, 1);
         };
+        if (app.widgetRenderer && !reject([](auto& a) {
+                a.identity.derEntitlements = makeDerBooleanBlob(widgetRendererEntitlement, false);
+            })) return false;
         if (!reject([](auto& a) { a.identity.cdHash[0] ^= 1; }) ||
             !reject([](auto& a) { a.identity.identifier += ".other"; }) ||
             !reject([](auto& a) { a.identity.flags &= ~bootStatusPlatform; }) ||
@@ -2113,6 +2117,27 @@ static bool checkBooleanEntitlementsSinglePass() {
 }
 
 // Opt-in offline check of real, unmodified 24C69 app images on a prepared volume.
+static int verifyWidgetRenderers(std::filesystem::path root) {
+    using namespace iuwp;
+    root = std::filesystem::canonical(root);
+    auto cache = codesign::BootTrust::open(root);
+    if (!cache->matchesSystemLaunchProfile()) return 43;
+    unsigned verified = 0;
+    for (const auto& app : codesign::systemApplications) {
+        if (!app.widgetRenderer) continue;
+        auto bytes = readImage(root / app.executable.substr(1));
+        auto image = parse(bytes, LoadMode::dynamic);
+        auto checked = codesign::bootSigning(image, bytes, cache.get(), app.executable, root);
+        if (!checked.allowsSystemApplication(app.executable, 1, "", app.identifier) ||
+            checked.allowsSystemApplication(app.executable, 2) ||
+            checked.allowsSystemApplication(app.executable, 1, "", "com.apple.Preferences") ||
+            checked.allowsSystemApplication(std::string(app.executable) + ".old", 1) ||
+            checked.allowsSystemService(1)) return 57;
+        ++verified;
+    }
+    return verified == 2 ? 0 : 58;
+}
+
 static int verifySystemExtensions(std::filesystem::path root, std::filesystem::path data, bool postersOnly) {
     using namespace iuwp;
     root = std::filesystem::canonical(root);
@@ -2346,6 +2371,8 @@ int wmain(int argc, wchar_t** argv) {
         std::cerr << "Plaintext framework signature checks failed\n";
         return 21;
     }
+    if (argc == 3 && std::wstring_view(argv[1]) == L"--widget-renderers")
+        return verifyWidgetRenderers(argv[2]);
     if (argc == 4 && (std::wstring_view(argv[1]) == L"--poster-providers" ||
                       std::wstring_view(argv[1]) == L"--system-extensions"))
         return verifySystemExtensions(argv[2], argv[3], std::wstring_view(argv[1]) == L"--poster-providers");

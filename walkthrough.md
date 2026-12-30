@@ -4651,3 +4651,9 @@ Celosia 在 0xe18b8 检查 2 或 4 倍采样，不支持时走 0xe196c 记录 MT
 核对 24C69 MercuryPosterExtension 的 0xe5d58 和 0x14998，前者给多采样目标设置解析纹理，后者通过 IOSurface 创建 Metal 纹理。旧插件只能绑定 BGRA8Unorm，无法作为 Celosia 格式 81 的解析目标。保留同一 D3D11 BGRA8 共享图像及原始传输格式，仅为请求方创建带 sRGB 转换的 Vulkan 视图。请求字段 b 只接受 0 和 81，保留原有本地 ID、所有权、大小及锁检查。旧桥仍能绑定线性视图，缺新导出时拒绝 sRGB 请求。ARM64 构建流程也检查新导出。
 
 本机 x64 系统宿主、两个插件和 Rust release DLL 已重建，4 条既有 imeCaret 警告。trust_ports、system_gpu、system_gpu_panel 及 13 项 GPU 回归通过。交替以线性和 sRGB 视图首次绑定同一共享图像，跨客户端检查各分量和 alpha。经 IOSurfaceStore 的第二个任务写入后，第一个任务锁定可读回正确字节，非法格式及越界参数仍被拒绝。独立 ARM64 通过原版 MTKTextureLoader 读取 7 张手机花瓣 PNG，启用私有存储和 mipmap 并关闭 sRGB 解码，7 次拷贝均完成。见 build/p2/mtk239/mtk.log，客体退出 0，外层 --frame 没有窗口帧返回 125。未验证 Windows ARM64 构建和整机壁纸，本次未冷启动。
+
+## 2026-12-30 12:37:59 UTC+08:00 · 补齐主屏小组件的原版场景和快照渲染器
+
+离线解读第 238 轮原生 Persist/0000000000000016.tracev3。SpringBoard[26] 的映像版本 27 有 255 条 com.apple.chrono.WidgetRenderer-Default 启动失败，RunningBoard 返回无法取得有效 LSApplicationProxy。测试根和三个现有 csstore 均缺少该应用。原版 24C69 D27AP OS 卷的 Default、Snapshots 均为隐藏的 iPhone 系统应用。补录两个应用、启动故事板、签名及三个框架资源目录。未加入 CarPlay、StandBy 等其他设备或场景应用。
+
+按两个原版 CodeDirectory 的标识及哈希、系统静态信任缓存类别 14 和签名 DER 中的 com.apple.chrono.widgetRenderer 布尔值匹配，沿用 init 父进程、平台、签名及容器一致性检查。未添加常驻进程，未修改 LaunchServices 数据库、图标缓存或布局。离线从同版 IPSW 提取，逐字节比较后仅在 build/home220/root 新增缺失的 19 个文件共 200703 字节。171 项 Python 测试、签名正反例、三款暂存应用及新增 --widget-renderers 实卷核验通过。x64 优化构建通过，保留既有 4 条 imeCaret 警告。尚需下次实际启动确认旧库刷新、应用换像与小组件内容。
