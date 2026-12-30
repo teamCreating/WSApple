@@ -50,7 +50,7 @@ typedef void (^Completion)(id);
 typedef struct { UInt location, length; } ByteRange;
 enum { texture1D = 0, texture2D = 2, textureArray = 3, textureMS = 4, textureCube = 5, texture3D = 7 };
 enum { a8 = 1, r8 = 10, r16 = 20, r16Uint = 23, r16Float = 25, rg8 = 30,
-       r32Float = 55, rgba8 = 70, bgra8 = 80, bgra8SRGB = 81, rg32Float = 105, rgba16Float = 115,
+       r32Float = 55, rgba8 = 70, bgra8 = 80, bgra8SRGB = IUWP_GPU_SURFACE_SRGB, rg32Float = 105, rgba16Float = 115,
        depth16 = 250, depth32 = 252, depth32Stencil8 = 260 };
 enum { memoryless = 3, resolveSamples = 2 };
 enum { shaderRead = 1, shaderWrite = 2, renderTarget = 4, loadClear = 2, store = 1, privateStorage = 2 };
@@ -605,7 +605,7 @@ static _Bool renderColor(UInt format) {
 }
 static _Bool isResidentColor(IUWPGPUTexture *t) {
     return t && !t->parent && t->layout.type == texture2D && t->layout.count == 1 &&
-           (t->surface ? t.pixelFormat == bgra8 : renderColor(t.pixelFormat));
+           (t->surface ? (t.pixelFormat == bgra8 || t.pixelFormat == bgra8SRGB) : renderColor(t.pixelFormat));
 }
 static _Bool transferColor(IUWPGPUTexture *t, _Bool upload) {
     uint32_t w = t.width, h = t.height, aspect = 0;
@@ -2960,10 +2960,12 @@ TRACE_MISSING_SELECTOR
     // IOSurface uses a FourCC, while the Metal descriptor uses MTLPixelFormat.
     if (!surfaceWidth || !surfaceHeight || !localID || surfaceFormat != 0x42475241u ||
         surfaceWidth != desc.width || surfaceHeight != desc.height || desc.textureType != texture2D ||
-        desc.pixelFormat != bgra8 || desc.mipmapLevelCount != 1 || desc.sampleCount != 1)
+        (desc.pixelFormat != bgra8 && desc.pixelFormat != bgra8SRGB) ||
+        desc.mipmapLevelCount != 1 || desc.sampleCount != 1)
         return 0;
     TextureLayout layout = {0};
-    if (!makeLayout(&layout, desc) || layout.type != texture2D || layout.format != bgra8 ||
+    if (!makeLayout(&layout, desc) || layout.type != texture2D ||
+        (layout.format != bgra8 && layout.format != bgra8SRGB) ||
         layout.count != 1 || layout.slices != 1) return 0;
     CFRetain(surface);
     IUWPGPUTexture *texture = [IUWPGPUTexture new];
@@ -2975,7 +2977,8 @@ TRACE_MISSING_SELECTOR
     texture->surface = (void *)surface;
     texture->surfaceID = localID;
     texture->attachment = iuwp_gpu_command((IuwpGpuRequest){.op=IuwpSurfaceAttachment,
-        .a=localID, .b=0, .width=(uint32_t)surfaceWidth, .height=(uint32_t)surfaceHeight});
+        .a=localID, .b=layout.format == bgra8SRGB ? IUWP_GPU_SURFACE_SRGB : 0,
+        .width=(uint32_t)surfaceWidth, .height=(uint32_t)surfaceHeight});
     if (!texture->attachment) {
         GPU_TRACE(8, "surface attachment rejected id=%u\n", localID);
         [texture release];

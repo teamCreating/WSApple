@@ -222,7 +222,8 @@ public:
         if (!graphics || !op || (op > IuwpSurfaceAttachment && op != IuwpDispatch)) return 0;
         gpu::Request q{op, a, b, w, h};
         if (op == IuwpSurfaceAttachment) {
-            if (b || !data.empty() || !pixels.empty() || validateScanout(a, w, h, size_t(w) * 4)) return 0;
+            if ((b && b != IUWP_GPU_SURFACE_SRGB) || !data.empty() || !pixels.empty() ||
+                validateScanout(a, w, h, size_t(w) * 4)) return 0;
             auto backing = share(a);
             if (!backing) return 0;
             SurfaceLock lock(*backing);

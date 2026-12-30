@@ -835,11 +835,12 @@ impl Client {
         handle: std::os::windows::io::BorrowedHandle<'_>,
         width: u32,
         height: u32,
+        srgb: bool,
     ) -> Option<u32> {
         if self.objects.len() >= 4096 || self.serial >= (1 << 28) - 1 {
             return None;
         }
-        let texture = shared::import_texture(handle, width, height)?;
+        let texture = shared::import_texture(handle, width, height, srgb)?;
         self.serial += 1;
         let name = self.serial;
         self.objects.insert(name, Object::ColorTarget(Arc::new(texture)));

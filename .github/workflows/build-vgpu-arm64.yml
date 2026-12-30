@@ -76,7 +76,8 @@ jobs:
             'wsm_reims_command_v1',
             'wsm_reims_device_name_v1',
             'wsm_reims_adapter_luid_v1',
-            'wsm_reims_import_shared_v1'
+            'wsm_reims_import_shared_v1',
+            'wsm_reims_import_shared_srgb_v1'
           )) {
             if (!($exports -match "\b$sym\b")) {
               throw "Missing export: $sym"

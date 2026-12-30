@@ -535,16 +535,20 @@ static int metalRPC() {
           !msg[8] && msg[64] == 0xffff0000 && calls == 1);
     app.kernel.gpuCommand = [&](uint32_t op, uint32_t a, uint32_t b, auto data, uint32_t w, uint32_t h, auto pixels) {
         ++calls;
-        return op == IuwpSurfaceAttachment && a == 42 && !b && data.empty() && w == 8 && h == 4 && pixels.empty()
-            ? 123u : 0u;
+        return op == IuwpSurfaceAttachment && a == 42 && data.empty() && w == 8 && h == 4 && pixels.empty()
+            ? 123u + b : 0u;
     };
     uint32_t command[12]{0, 1, 0, 0, 0, 0, IuwpSurfaceAttachment, 42, 0, 0, 8, 4};
     CHECK(!rpc(gpu, IUWP_GPU_COMMAND, command) && msg[1] == 40 && msg[5] == IUWP_GPU_COMMAND + 100 &&
           !msg[8] && msg[9] == 123 && calls == 2);
-    command[4] = 256; // IOSurface attachment must not carry a guest pixel pointer.
+    command[8] = 82;
     CHECK(!rpc(gpu, IUWP_GPU_COMMAND, command) && msg[8] == 4 && calls == 2);
+    command[8] = IUWP_GPU_SURFACE_SRGB;
+    CHECK(!rpc(gpu, IUWP_GPU_COMMAND, command) && !msg[8] && msg[9] == 204 && calls == 3);
+    command[4] = 256; // IOSurface attachment must not carry a guest pixel pointer.
+    CHECK(!rpc(gpu, IUWP_GPU_COMMAND, command) && msg[8] == 4 && calls == 3);
     CHECK(!trap(M__kernelrpc_mach_port_deallocate_trap, {task, gpu}));
-    CHECK(rpc(gpu, IUWP_GPU_CLEAR, clear) == idroid::ipc::MACH_SEND_INVALID_DEST && calls == 2);
+    CHECK(rpc(gpu, IUWP_GPU_CLEAR, clear) == idroid::ipc::MACH_SEND_INVALID_DEST && calls == 3);
     return 0;
 }
 

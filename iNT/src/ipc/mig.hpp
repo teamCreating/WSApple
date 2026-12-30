@@ -860,7 +860,8 @@ public:
                 bool(q.length) != bool(q.data) || q.data > UINT64_MAX - q.length ||
                 q.width > IUWP_GPU_MAX_DIMENSION || q.height > IUWP_GPU_MAX_DIMENSION ||
                 size > IUWP_GPU_MAX_BYTES ||
-                (surface ? (!q.a || q.b || !q.width || !q.height || q.data || q.length || q.pixels)
+                (surface ? (!q.a || (q.b && q.b != IUWP_GPU_SURFACE_SRGB) ||
+                            !q.width || !q.height || q.data || q.length || q.pixels)
                          : (usesPixels != bool(size) || usesPixels != bool(q.pixels) ||
                             q.pixels > UINT64_MAX - size)))
                 return response(m, invalidArgument);

@@ -624,6 +624,15 @@ bool runTest() {
     CHECK(firstGuest.seed(seedOutB) == 3);
     CHECK(readResident(secondStore, secondObject, gpuPixels));
     CHECK(pixelsMatch(gpuPixels, redColor));
+    CHECK(!secondStore.gpuCommand(IuwpSurfaceAttachment, secondId, 82, {}, width, height, {}));
+    const auto srgb = secondStore.gpuCommand(
+        IuwpSurfaceAttachment, secondId, IUWP_GPU_SURFACE_SRGB, {}, width, height, {});
+    CHECK(srgb != 0);
+    CHECK(clearResident(secondStore, srgb, {0.5, 0.25, 0, 0.5}));
+    CHECK(firstStore.trap(firstGuest, 2, firstId, 0, seedOutA) == 0);
+    CHECK(backingMatches(firstPixels, {188./255, 137./255, 0, 0.5}));
+    CHECK(firstStore.trap(firstGuest, 3, firstId, 0, seedOutB) == 0);
+    CHECK(secondStore.gpuCommand(IuwpRelease, srgb, 0, {}, 0, 0, {}));
     return true;
 }
 

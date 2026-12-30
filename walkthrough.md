@@ -4645,3 +4645,9 @@ Celosia 在 0xe18b8 检查 2 或 4 倍采样，不支持时走 0xe196c 记录 MT
 按 MercuryPosterExtension 的 0xe3258 至 0xe331c 复查，原版使用 textureType=4、storageMode=3、usage=4，先申请 Depth16 再用同一描述符申请 BGRA8 sRGB。Metal 设备按采样数实际探测 1×1 深度附件，释放后仅在当前设备缓存成功结果。支持 2 和 4 倍临时附件，校验采样、尺寸、格式、解析目标及加载和存储动作。跳过客体像素副本，结束后释放临时深度句柄。单采样管线保持旧参数布局。补齐图形桥 BGRA8 sRGB 采样上传。未支持跨提交加载多重采样、持久多采样存储、多重采样模板或直接绑定 sRGB IOSurface，超出单次提交容量时返回失败。
 
 重建两个插件、metalpass 和 Rust 图形桥，已将校验一致的 DLL 放入 iNT/build。24C69 arm64e 插件加载回归及完整 GPU 13 项测试通过。新增独立 ARM64 用例，负例拒绝缺少解析目标的编码器，正例从 2 和 4 倍临时附件各读回 64 个像素并校验颜色与边缘。最终系统插件在 build/p2/mercury238/armms.log 中提交成功，celpipe.log 中原版 Celosia 的 4 种常量与 2 种采样组合共 8 条管线均创建成功。两探针客体退出 0，外层 --frame 无窗口帧返回 125。未重启系统，未绘制真实壁纸场景或验证主屏。
+
+## 2026-12-30 12:27:29 UTC+08:00 · 为系统共享 IOSurface 增加 BGRA8 sRGB 视图
+
+核对 24C69 MercuryPosterExtension 的 0xe5d58 和 0x14998，前者给多采样目标设置解析纹理，后者通过 IOSurface 创建 Metal 纹理。旧插件只能绑定 BGRA8Unorm，无法作为 Celosia 格式 81 的解析目标。保留同一 D3D11 BGRA8 共享图像及原始传输格式，仅为请求方创建带 sRGB 转换的 Vulkan 视图。请求字段 b 只接受 0 和 81，保留原有本地 ID、所有权、大小及锁检查。旧桥仍能绑定线性视图，缺新导出时拒绝 sRGB 请求。ARM64 构建流程也检查新导出。
+
+本机 x64 系统宿主、两个插件和 Rust release DLL 已重建，4 条既有 imeCaret 警告。trust_ports、system_gpu、system_gpu_panel 及 13 项 GPU 回归通过。交替以线性和 sRGB 视图首次绑定同一共享图像，跨客户端检查各分量和 alpha。经 IOSurfaceStore 的第二个任务写入后，第一个任务锁定可读回正确字节，非法格式及越界参数仍被拒绝。独立 ARM64 通过原版 MTKTextureLoader 读取 7 张手机花瓣 PNG，启用私有存储和 mipmap 并关闭 sRGB 解码，7 次拷贝均完成。见 build/p2/mtk239/mtk.log，客体退出 0，外层 --frame 没有窗口帧返回 125。未验证 Windows ARM64 构建和整机壁纸，本次未冷启动。

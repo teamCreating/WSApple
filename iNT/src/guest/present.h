@@ -33,6 +33,9 @@
 // IuwpDrawResident.b reserves bit 31 for intermediate encoders. With
 // target zero and no payload this flag finishes outstanding resident work.
 #define IUWP_GPU_CONTINUE_PASS (1u << 31)
+// IuwpSurfaceAttachment.b selects a view of the same BGRA8 bytes.
+// Zero preserves the original linear view and wire layout.
+#define IUWP_GPU_SURFACE_SRGB 81u
 enum { IuwpLibrary = 1, IuwpFunction, IuwpPipeline, IuwpDraw, IuwpRelease,
        IuwpAttachment, IuwpReadAspect, IuwpWriteAspect, IuwpSampleTexture, IuwpStageBuffer,
        IuwpFragmentTextures, IuwpDrawResident, IuwpSurfaceAttachment,

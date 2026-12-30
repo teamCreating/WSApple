@@ -39,10 +39,10 @@ inline std::filesystem::path systemBridgePath() {
 // validated DLL for the lifetime of this process, including the GPU worker.
 class Bridge {
     HMODULE dll;
+protected:
     template<class F> F lookup(const char* symbol) const {
         return std::bit_cast<F>(GetProcAddress(dll, symbol));
     }
-protected:
     template<class F> F required(const char* symbol) const {
         auto fn = lookup<F>(symbol);
         if (!fn) throw std::runtime_error(std::string("WSM_REIMS_DLL lacks ") + symbol);

@@ -23,7 +23,7 @@ struct Request {
             return key && !client && !length && ((!width && !height) || bytes());
         case clear: return bytes() && length == sizeof(IuwpClearColor);
         case upload: case download: case snapshot: return key && bytes() && !length;
-        case IuwpSurfaceAttachment: return bytes() && !length && !a && !b;
+        case IuwpSurfaceAttachment: return bytes() && !length && !a && (!b || b == IUWP_GPU_SURFACE_SRGB);
         case IuwpDraw: case IuwpReadAspect: case IuwpWriteAspect: case IuwpDispatch: return bytes() != 0;
         default: return !width && !height && ((op && op <= IuwpDrawResident) ||
             op == open || op == close || op == stop);
