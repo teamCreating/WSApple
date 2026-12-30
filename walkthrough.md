@@ -5079,3 +5079,9 @@ The previous system session ended with only the tail of launchd warnings visible
 Added 30 removable apps to the existing first-boot policy. Each entry binds the firmware executable SHA-256, identifier, CodeDirectory hash and explicit signed container requirement to the matching 24C69 static trust cache. Kept the existing parent, category, DER entitlement and container checks. Bundles without an explicit supported container policy remain excluded. Existing volumes keep their installation state.
 
 Enumerated complete regular-file trees for 28 apps. Health and Reminders have Windows-incompatible wildcard credential names, so their root files, signatures, app intents and plug-ins use scoped extraction. Validated 4,408 listed files against the local root. The x64 launcher created 33 bundle containers on a fresh volume. The native codesign --staged-apps test passed for all 33, along with 29 firmware tests and 8 iDroid tests. These checks cover staging and launch authorization, not foreground rendering.
+
+## 2026-12-31 01:26:34 +08:00 — Registered app verification
+
+The native --registered-apps test stopped on an image open in a deep launcher profile with widget paths up to 277 characters. Read the verified app and widget paths through the same handle-relative mounted-image operations as the system worker. The same profile now passes all 33 registrations, including the required data container and widget checks.
+
+SpringBoard wrote two pages and four dock entries. The first foreground attempt was interrupted by repeated backboardd render-pipeline failures. The packaged bridge dated December 28 predates the December 30 GPU changes. Rebuilt wsm_reims.dll and verified the installed copy matches the new release binary before restarting through WinUI.

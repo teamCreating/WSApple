@@ -2381,7 +2381,11 @@ static int verifyStagedApps(std::filesystem::path root, std::filesystem::path da
             std::filesystem::path target;
             if (!system_process::systemExecutable(root, data, guest, false, target).error ||
                 system_process::systemExecutable(root, data, guest, true, target).error) return 44;
-            auto bytes = readImage(target);
+            // Use the worker's handle-relative lookup for installed images.
+            // Deeply nested widgets can exceed Win32 MAX_PATH.
+            inbox::Entry program;
+            if (!openMountedImage(target, program)) return 44;
+            auto bytes = readMountedImage(program);
             auto image = parse(bytes, LoadMode::dynamic);
             auto checked = codesign::bootSigning(image, bytes, cache.get());
             constexpr std::string_view container =
@@ -2425,7 +2429,9 @@ static int verifyStagedApps(std::filesystem::path root, std::filesystem::path da
                         !system_process::systemExecutable(root, data, id, true, target).error ||
                         !system_process::systemExecutable(root, data, id + ".copy", false, target, true).error ||
                         system_process::systemExecutable(root, data, id, false, target, true).error) return 57;
-                    auto file = readImage(target);
+                    inbox::Entry extension;
+                    if (!openMountedImage(target, extension)) return 57;
+                    auto file = readMountedImage(extension);
                     auto signedWidget = codesign::bootSigning(parse(file, LoadMode::dynamic), file, cache.get());
                     auto plugin = request;
                     plugin.proxyApplication = false;
