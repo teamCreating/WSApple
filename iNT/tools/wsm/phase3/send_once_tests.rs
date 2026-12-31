@@ -54,6 +54,42 @@ fn empty_queue(task: &mut Task, port: u32) {
     assert_eq!(task.0.mach_msg(&mut task.1, 0, 0, BUF, 64, port, 0x102, 0), 0x10004003);
 }
 
+#[test]
+fn expanded_boot_rpc_queued_before_service_start() {
+    let mut root = unsafe { Box::from_raw(phase3_boot_root_v4(1, 0, 0, 1, 1)) };
+    let bootstrap = root.0.allocate(1).unwrap();
+    let service = root.0.allocate(1).unwrap();
+    assert_eq!(root.0.insert(bootstrap, bootstrap, 20), 0);
+    assert_eq!(root.0.insert(service, service, 20), 0);
+    let (mut caller, target) = worker(&mut root, service, 2);
+    let reply = caller.0.allocate(1).unwrap();
+    let mut elapsed = Vec::new();
+    for pid in 3..67 {
+        // The client sends before the server exists. Hand off the receive right,
+        // verify the authenticated request, then return the real send-once reply.
+        send_header(&mut caller, [0x1513, 24, target, reply, 0, 0x40000000]);
+        let begin = Instant::now();
+        let (mut server, parent) = worker(&mut root, bootstrap, pid);
+        let inbox = server.0.allocate(1).unwrap();
+        assert_eq!(send_right(&mut server, parent, inbox, 20, 0x100), 0);
+        let forward = received_right(&mut root, bootstrap);
+        assert_eq!(send_right(&mut root, forward, service, 16, 0x101), 0);
+        let listener = received_right(&mut server, inbox);
+        assert_eq!(server.0.mach_msg(&mut server.1, 0, 0, BUF, 64, listener, 0x102, 0), 0);
+        assert_eq!(server.0.last_boot_audit().unwrap().pid, 2);
+        let once = server.1.read_u32(BUF + 8).unwrap();
+        send_header(&mut server, [18, 24, once, 0, 0, 0x40000001]);
+        assert_eq!(caller.0.mach_msg(&mut caller.1, 0, 0, BUF, 64, reply, 0x102, 0), 0);
+        elapsed.push(begin.elapsed().as_micros());
+        assert_eq!(caller.0.last_boot_audit().unwrap().pid, pid);
+        assert_eq!(caller.1.read_u32(BUF + 20), Some(0x40000001));
+        assert_eq!(send_right(&mut server, parent, listener, 16, 0x102), 0);
+        assert_eq!(received_right(&mut root, bootstrap), service);
+    }
+    elapsed.sort_unstable();
+    eprintln!("{} cold server RPCs, median {} us, p95 {} us", elapsed.len(), elapsed[31], elapsed[60]);
+}
+
 fn expect_abandoned(task: &mut Task, reply: u32) {
     assert_eq!(task.0.mach_msg(&mut task.1, 0, 0, BUF, 64, reply, 0x102, 2000), 0);
     for (i, word) in [18 << 8, 24, 0, reply, 0, 71].into_iter().enumerate() {

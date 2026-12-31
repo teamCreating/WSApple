@@ -5479,3 +5479,19 @@ The x64 launcher built with zero warnings and errors. Tested settings persistenc
 The current x64 translator flushed the whole arena when allocation failed. Divide arenas with at least 2 MiB of usable space into four FIFO regions and reclaim only the oldest on overflow. Walk its TBs in reverse allocation order, remove hash, page, direct-link, jump cache and host-PC references, and drop the dispatcher's previous block before resuming. Keep explicit flushes and small-arena fallback. Look up fault PCs across the full reservation. Give out-of-execution cache requests an exception frame so a full arena returns a recoverable error.
 
 Built the pinned Unicorn archive and ran regions, budget, SVC, SVC results, indirect branch and shared TLB tests. A 4 MiB guest regression forced 74 rotations, retained a recent block across the first rotation, retranslated the oldest, and checked direct branches, exact load fault PC, explicit flush, revocation and replacement. This checks cache behavior. The historical 17.9% estimate has not been measured in a new system boot.
+
+## 2027-01-01 02:04:29 UTC+08:00 · Reduce first-contact waits on the boot IPC path
+
+The archived analysis in docs/phase5a-ios-status.md records 30.314 seconds spent attaching the installd proxy in run 119. Runs 123/124 and 125/126 found shorter first pipe round trips with ready receivers, with inconsistent overall startup progress. The existing server reserve was opt-in and synchronously created each replacement on the dispatch path. For expanded launchd boots, prepare up to eight one-use pipe servers in the background and replace each assigned slot asynchronously. Keep bootstrap checks, direct creation on an empty reserve, the host override, small-session defaults and the older bridge ABI. Scheduling experiments on ordinary services do not cover the initial proxy wait.
+
+Record monotonic host times inside opt-in WSM route snapshots. The offline report joins complete requests and replies by grant serial, attributes the actual reader, and separates queue, service and return time. It leaves durations absent for incomplete, ambiguous or older records. No service is skipped and the caller still needs its real reply.
+
+Verified the x64 Release bridge and native port tests including service bootstrap, hybrid notification and status batches. Passed 49 bridge, 55 standard IPC, 93 collector and 23 wait analysis tests. The optional no-default-features IPC unit-test build failed on missing PartialEq for the existing HID Input type. The bridge itself built with that feature selection.
+
+In six alternating pairs of the expanded_boot_rpc_queued_before_service_start fixture, each arm queued 384 requests before creating the receiving task, transferred the listener and verified each reply over real private pipes. With host route tracing, median kernel enqueue to reply dequeue was 547 microseconds with the reserve disabled and 467 enabled. P95 was 1342 and 619 microseconds respectively, with request queue P95 at 754 and 455 microseconds. This controlled sample excludes guest initialization. No full-system boot was run here, and the historical 99.86-second lsd request and impact on first frame remain unverified.
+
+## 2027-01-01 02:05:55 UTC+08:00 · Match HID event equality across IPC feature sets
+
+The headless IPC build defines its own Input enum. It lacked the PartialEq implementation already derived by the desktop equivalent, preventing the pending-key queue assertions from compiling. Derive the same trait on the fallback type. The queue, event fields and tests are unchanged.
+
+The Release IPC suite passed all 55 tests both with and without default features. All 49 Phase 3 bridge tests passed with the headless dependency.
