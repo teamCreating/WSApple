@@ -498,14 +498,24 @@ class Process {
         }
     }
 
-    bool faultAnonymous(uint64_t base) {
-        if (!covers(coldAnonymous, base, base + kPage) || privateAvailable() < kPage) return false;
-        memory.map(base, kPage, 3, {});
-        Page page{3, 3, true};
-        page.setRegion(base, kPage);
-        pages.emplace(base, std::move(page));
-        removeSpan(coldAnonymous, base, base + kPage);
-        return true;
+    // Ordinary faults commit a single page. A protection change can cover
+    // a whole cold run, stopping at the next resident page or reservation end.
+    uint64_t faultAnonymous(uint64_t base, uint64_t limit = kPage) {
+        auto next = coldAnonymous.upper_bound(base);
+        if (next == coldAnonymous.begin()) return 0;
+        const auto end = std::prev(next)->second;
+        if (end <= base) return 0;
+        const auto size = std::min(limit, end - base);
+        if (privateAvailable() < size) return 0;
+        memory.map(base, size, 3, {});
+        auto hint = pages.lower_bound(base);
+        for (auto p = base; p < base + size; p += kPage) {
+            Page page{3, 3, true};
+            page.setRegion(p, kPage);
+            pages.emplace_hint(hint, p, std::move(page));
+        }
+        removeSpan(coldAnonymous, base, base + size);
+        return size;
     }
     void reserve(uint64_t base, uint64_t size, unsigned prot, Bytes data, bool releasable,
                  unsigned maximum = 0, std::shared_ptr<Files::Media> media = {},
@@ -4133,8 +4143,11 @@ class Process {
             if (prot == 3 && covers(coldAnonymous, base, base + size)) return krSuccess;
             if (size > maxMapped) return krSpace;
             // Only commit the affected slice, never the surrounding arena.
-            for (auto p = base; p < base + size; p += kPage)
-                if (!pages.contains(p) && !faultAnonymous(p)) return krSpace;
+            for (auto p = base; p < base + size;) {
+                auto length = pages.contains(p) ? kPage : faultAnonymous(p, base + size - p);
+                if (!length) return krSpace;
+                p += length;
+            }
         }
         // Validate the entire range without faulting in or signing its pages.
         // Unicorn flushes the virtual TLB and jump cache on protection
