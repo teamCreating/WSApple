@@ -6,10 +6,12 @@ param(
     [string]$ZigPath = "$PSScriptRoot/../.venv/Lib/site-packages/ziglang/zig.exe",
     [string]$Source = "$PSScriptRoot/../.cache/unicorn-src",
     [string]$Output = "$PSScriptRoot/../build/$Architecture/unicorn.a",
-    [switch]$PairedLoads
+    [switch]$PairedLoads,
+    [switch]$PairedStores
 )
 $ErrorActionPreference = 'Stop'
-if ($PairedLoads -and $Architecture -ne 'x64') { throw 'Paired loads require the x64 backend' }
+if ($PairedStores) { $PairedLoads = $true } # Reuse the 16-byte TLB span check.
+if ($PairedLoads -and $Architecture -ne 'x64') { throw 'Paired accesses require the x64 backend' }
 $zig = (Resolve-Path -LiteralPath $ZigPath).Path
 $outputFile = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Output)
 $revision = '8028ec436f2d9376525352dd38ed9ed6b9f6be10' # Unicorn 2.1.4
@@ -49,6 +51,10 @@ if ($Architecture -eq 'x64') {
     if ($PairedLoads) {
         $pairLoad = "$PSScriptRoot/unicorn/paired-loads.patch"
         $key += " paired-loads $((Get-FileHash -LiteralPath $pairLoad).Hash)"
+    }
+    if ($PairedStores) {
+        $pairStore = "$PSScriptRoot/unicorn/paired-stores.patch"
+        $key += " paired-stores $((Get-FileHash -LiteralPath $pairStore).Hash)"
     }
     $simd = "$PSScriptRoot/unicorn/pauth-ssse3.h"
     $key += " $((Get-FileHash -LiteralPath $simd).Hash)"
@@ -159,6 +165,11 @@ try {
             (Get-Content -LiteralPath $pairLoad -Raw).Replace("`r`n", "`n") |
                 git -C $repo apply --cached --whitespace=error -
             if ($LASTEXITCODE) { throw 'Cannot install the x64 A64 load-pair experiment' }
+        }
+        if ($PairedStores) {
+            (Get-Content -LiteralPath $pairStore -Raw).Replace("`r`n", "`n") |
+                git -C $repo apply --cached --whitespace=error -
+            if ($LASTEXITCODE) { throw 'Cannot install the x64 A64 store-pair experiment' }
         }
     }
     if ($Architecture -eq 'arm64') {

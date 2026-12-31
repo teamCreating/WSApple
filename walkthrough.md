@@ -5436,3 +5436,28 @@ On 94d840c, build A using `./iNT/tools/build-unicorn.ps1 -Output ./build/a/unico
 Both archives passed 4 and 16 KiB page checks with a virtual TLB, disjoint code and data, regular and unaligned pairs, a missing or read-protected second page, register and PC preservation on failure, recovery after restoring permissions, base aliasing, ordered hooks and an MMIO stop during the first read. The candidate also passed unicorn_budget, unicorn_shared_tlb, unicorn_store_exit and unicorn_indirect. No whole-application timing was taken.
 
 The normal permission tests follow `Engine::protect` in `engines/ios/unicorn.cpp`, which flushes the TLB with a shared cache. Run `./iNT/build/cpu6/A.exe --unflushed` and `./iNT/build/cpu6/B.exe --unflushed` separately for the physical-mapping negative control without a cache. Both returned 3 on this machine. After warming a pair across a page boundary and changing the second page from all access to write-only, both could still read the previous second word on both page sizes until a TLB flush. Both then reported UC_ERR_READ_PROT. This existing issue in the cache-free path needs a separate permission-invalidation fix. The pair optimization is disabled on that path.
+
+## 2026-12-31 22:25:31 +08:00 CPU6 paired GPR stores on Windows x64
+
+Added the optional `-PairedStores` experiment on top of `-PairedLoads`. The default build remains unchanged. For independent, nonzero 64-bit little-endian GPR sources with no writeback overlap, the local cached iOS runner can check one full write tag for the 16-byte span and issue two ordered 8-byte stores on an ordinary RAM hit. This is not an atomic 16-byte write. The existing A64 front end performs writeback after both stores. Hooks, other register classes, special operands, nonlocal runners and missing cache configuration retain scalar stores.
+
+A miss, a dirty tracking flag or a page crossing uses the original single-store helper twice with the same restore PC. Each call checks for exit before proceeding. An initial implementation saved the high source before calling the first helper, which failed when a first-word MMIO callback replaced that register. The final helper receives the guest register number and reads its value after the first write. Both A and B passed the new callback regression on 4 and 16 KiB pages. They also passed partial writes on missing or protected second pages, first-page protection, permission restoration with explicit TLB flushes, unaligned pairs, hook ordering, MMIO stop after the first word, executable-page rewriting with no manual TB invalidation, copy and stack checks. B passed unicorn_pair_load, unicorn_budget, unicorn_shared_tlb, unicorn_store_exit and unicorn_indirect. No host protection changes were made.
+
+Reproduce with PowerShell 7 from the repository root. A is the load-only 5c0f721 baseline, B adds paired stores. Archive SHA-256 values were `988FA0A24840A270ADEB8A20B8C6302857051CF415466E7CF583EA29AED8BF56` and `F9784E5BC511CA2E0DBA51122B83F0489CBCE41C95F48FE99F36205EFD3E7791`.
+
+```powershell
+./iNT/tools/build-unicorn.ps1 -Architecture x64 -PairedLoads -Output ./build/a/unicorn.a
+./iNT/tools/build-unicorn.ps1 -Architecture x64 -PairedStores -Output ./build/b/unicorn.a
+./iNT/tests/unicorn_pair_load.ps1 -Stores -Baseline ./build/a/unicorn.a -Candidate ./build/b/unicorn.a
+```
+
+[Raw store measurements](docs/ios-unicorn-pair-store-5c0f721.csv) contain 12 alternating AB/BA runs under the shared timing mutex. Each process warms up once per case and measures five batches of 100,000 loops with eight operations per loop. Values are medians of the per-process medians in thread cycles per operation. Decreases use the median of 100 × (1 − B/A) over the paired runs. Copy counts one LDP plus one STP per 16 bytes, cycling over a 128-byte working set. Stack counts one pre-indexed STP plus one post-indexed LDP on the same stack slot. These are hot-loop results only.
+
+| Operation | A cycles | B cycles | Median within-pair decrease | B wins |
+|---|---:|---:|---:|---:|
+| STP | 3.399 | 2.018 | 40.05% | 12/12 |
+| STNP | 3.209 | 1.957 | 40.05% | 12/12 |
+| Copy | 5.185 | 4.078 | 24.03% | 12/12 |
+| Stack | 6.236 | 7.060 | −7.39% | 0/12 |
+
+The stack case regressed in every pair. Keep this version experimental and evaluate retaining the scalar path for stores with SP writeback.
