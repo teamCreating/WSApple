@@ -107,6 +107,9 @@ try {
                 $tlbTest = "build/$architecture/unicorn_shared_tlb.exe"
                 Invoke-BuildTool $zig cc -target $target -O2 -Wall -Wextra "-Ibuild/$architecture/include" tests/unicorn_shared_tlb.c "build/$architecture/unicorn.a" -o $tlbTest
                 Invoke-BuildTool "./$tlbTest"
+                $commitTest = "build/$architecture/unicorn_jit_commit.exe"
+                Invoke-BuildTool $zig cc -target $target -O2 -Wall -Wextra "-Ibuild/$architecture/include" tests/unicorn_jit_commit.c "build/$architecture/unicorn.a" -o $commitTest
+                Invoke-BuildTool "./$commitTest"
             }
         }
     }

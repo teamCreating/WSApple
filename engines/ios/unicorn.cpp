@@ -10,6 +10,7 @@
 #include <memory>
 
 #if defined(__x86_64__) || defined(_M_X64)
+extern "C" void iuwp_use_daemon_jit(uc_engine*);
 extern "C" size_t iuwp_trim_jit(uc_engine*, unsigned*);
 #endif
 extern "C" void iuwp_clrex(uc_engine*);
@@ -952,6 +953,7 @@ public:
             const unsigned mib = paths.signing.identifier == "com.apple.lsd" ? 128 : 32;
             check(uc_ctl_set_tcg_buffer_size(uc, mib << 20));
 #if defined(__x86_64__) || defined(_M_X64)
+            iuwp_use_daemon_jit(uc);
             smallDaemonCache = true;
 #endif
             if (trace) std::fprintf(stderr, "boot-daemon-tcg pid=%u limit_mib=%u\n", paths.systemPid, mib);
