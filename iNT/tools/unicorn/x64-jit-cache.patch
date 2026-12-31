@@ -1,9 +1,10 @@
 --- a/include/uc_priv.h
 +++ b/include/uc_priv.h
-@@ -366,6 +366,7 @@
+@@ -366,7 +366,8 @@
      int hooks_count[UC_HOOK_MAX];
      bool iuwp_budget;
      bool iuwp_local_stop;
+     bool iuwp_identity_ram, iuwp_scoped_ram_update;
 +    bool iuwp_compact_jit;
      uint64_t iuwp_cache_base, iuwp_cache_end;
      uint64_t *iuwp_translation_stats; /* nanoseconds, completed, unwound */

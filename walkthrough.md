@@ -5724,3 +5724,9 @@ Removed 25 isolated launcher test profiles, two Phase 3 export check directories
 ## 2027-01-01 02:56:32 UTC+08:00 — Compare the cold installd request with the prior runs
 
 Reconciled the concurrent local cleanup log. In the fresh 203ead1 run, route 62271 (lsd 115 to installd 272) took 13.356346 s queued, 1.905855 s in the receiver and 0.316 ms on return. All 63 requests through the application scan completed with a 3.814 ms median. Earlier cold runs queued for 10.579 and 11.620 s. Receive time improved in this sample but the queue did not. Three notifyd sends blocked during an approximately 2.56 s clock interval and launchd RPCs spanned multiple service launches under severe host memory pressure. No working-set trim occurred in installd before its first dequeue. Host load differed between samples.
+
+## 2027-01-01 03:04:11 UTC+08:00 — Verify the Chrono writeback and rebuild against the current JIT
+
+The second fresh 24C69 run received the LS replies in SpringBoard and liveactivitiesd. The latter replied to chronod 201, which flushed the relevance cache twice, renamed it into place and reopened it. The earlier chronod 122 failed before this path. No frame yet. SpringBoard then blocked on powerexperienced.resourceusage, with two queued 300-byte calls. With all 143 child slots occupied, launchd reported at least 16 trampoline failures for the provider. Stopped this isolated diagnostic after about 868 seconds. The next measurement uses the launcher's 192 process capacity.
+
+Rebuilding both the JIT and scoped TLB patches uncovered a context collision at the shared engine header. Updated the JIT hunk to retain the two identity mapping flags. All nine combined x64 translator probes passed, including JIT reclamation, TLB, pairs, native bodies and invalidation.
