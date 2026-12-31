@@ -5567,3 +5567,10 @@ Ran nine x64 fixtures against the private instrumented experiment archive with a
 ## 2027-01-01T04:18:45+08:00 — JIT 2 full-service A/B on 24C69
 
 Ran B then A with fixed dyld history, launchd body sharing, fresh data and the full service inventory. Added reproducible test-only counters, paired worker analysis and records under iNT/docs/jit-2. Generated code changed from 11258.3 to 12915.65 MiB, rotations from 1199 to 1370 and the native copy rate from 3.454% to 7.908%. Both runs loaded SpringBoard but reached the 180-second time limit without a frame. Memory pressure, a saturated host table and heterogeneous core placement limit timing conclusions. No merge or production default change.
+
+## 2027-01-01T04:47:19+08:00 — JIT 2 supplementary system panel pair
+
+Isolated the 300-second GPU panel pair from the original full-service runs.
+Checked the seed digest, live record count, service policy, guest clock and GPU selection.
+Updated reporting for the guest clock divisor and recorded panel file timing and pixel range.
+The two new publishers raised reuse from 0.230% to 6.058%, but the first panel file appeared 4.5 s later and both captures were nearly black (maximum RGB component 2 and 1). Even among the 195 matched proxy transfers, higher reuse coincided with a higher median elapsed time per block. P-core share also differed by 4.2 percentage points. The data support broader reuse without establishing any startup speedup. Neither run verifies an interactive desktop. Details and counters are in iNT/docs/jit-2.

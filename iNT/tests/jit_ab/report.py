@@ -46,13 +46,13 @@ def host_cost(series):
                 min_disk_mib=min(x["diskMiB"] for x in series))
 
 
-def log_stats(folder):
+def log_stats(folder, divisor):
     text = (folder / "startup.stderr.log").read_text(encoding="utf-8", errors="replace")
     first = re.search(r"metric-first-clock tick=(\d+)", text)
     ticks = list(map(int, re.findall(r"metric-spawn pid=\d+ suspended=\d+ tick=(\d+)", text)))
     result = {"spawns": len(ticks)}
     for n in (64, 128, 192, 256, 320, 384):
-        result[f"spawn{n}_s"] = (round((ticks[n-1] - int(first[1])) / FREQUENCY, 3)
+        result[f"spawn{n}_s"] = (round((ticks[n-1] - int(first[1])) * divisor / FREQUENCY, 3)
                                   if first and len(ticks) >= n else None)
     result["panel"] = (folder / "panel.bmp").is_file() and "system-panel pid=" in text
     paths = {}
@@ -65,6 +65,35 @@ def log_stats(folder):
     return result
 
 
+def panel_stats(folder, info, meta, divisor):
+    import hashlib
+    from PIL import Image
+    log = folder / "startup.stderr.log"
+    text = log.read_text(encoding="utf-8", errors="replace")
+    frame = folder / "panel.bmp"
+    policy = (folder / "idroid-services.tsv").read_bytes()
+    result = dict(clock_divisor=divisor, seed=meta["seed"], live_records=meta["live_records"],
+                  policy=hashlib.sha256(policy).hexdigest(),
+                  gpu_active="compositor=gpu metal=1" in text,
+                  trace_verified=info.get("panelOutput", {}).get("verified", False))
+    submission = re.search(r"system-panel pid=(\d+) version=(\d+).*?size=(\d+)x(\d+) sequence=(\d+)", text)
+    if not frame.exists() or not submission:
+        return result
+    pid, version, width, height, seq = map(int, submission.groups())
+    worker = (folder / "workers" / f"{pid}.stderr.log").read_text(encoding="utf-8", errors="replace")
+    with Image.open(frame) as im:
+        if im.size != (width, height):
+            raise ValueError("Panel geometry differs from the reported dimensions")
+        extrema = im.convert("RGB").getextrema()
+    result.update(backboardd=bool(re.search(
+        rf"system-image pid={pid} .*?version={version} .*?path=/usr/libexec/backboardd$", worker, re.M)),
+        panel_sequence=seq, width=width, height=height,
+        rgb_min=min(v[0] for v in extrema), rgb_max=max(v[1] for v in extrema),
+        panel_file_s=round((frame.stat().st_birthtime_ns - log.stat().st_birthtime_ns) / 1e9, 3),
+        panel_poll_s=round((meta["panel"]-meta["tick"])/1000, 3) if "panel" in meta else None)
+    return result
+
+
 def read_arm(path):
     meta = json.loads((path/"run.json").read_text())
     series = [json.loads(line) for line in (path/"host.jsonl").read_text().splitlines()]
@@ -74,7 +103,10 @@ def read_arm(path):
     item.update(exit=info.get("exitClassification", {}).get("category"),
                 guest_s=round(meta["timing"]["guestRunMs"]/1000, 3))
     item.update(host_cost(series))
-    item.update(log_stats(path/"boot"))
+    divisor = info["bootClockDivisor"]
+    item.update(log_stats(path/"boot", divisor))
+    if meta.get("seed"):
+        item.update(panel_stats(path/"boot", info, meta, divisor))
     cpus = meta["efficiency"]
     totals = collections.Counter()
     sites, overflow, engines = [], 0, 0

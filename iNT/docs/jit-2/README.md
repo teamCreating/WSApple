@@ -40,3 +40,56 @@ The figures are observations from one pair. Keep the experiment isolated.
 
 See [the full counters](boots.csv), [the matched subset](matched.csv)
 and [test setup, definitions and limitations](../../tests/jit_ab/README.md).
+
+## Separate GPU panel trial
+
+Ran A then B on an Intel Arc 130T. The supplemental profile used 192 slots,
+a 300 s host budget, a guest clock divisor of three and a headless GPU panel.
+Each stopped iDroid system volume was cloned from the same seed, rebinding
+9,357 live ownership records. Both generated the same service-policy digest.
+This is a separate, reduced-service profile. Do not compare its totals
+directly with the full cold-boot run above.
+
+| Metric | A | B |
+|---|---:|---:|
+| First panel BMP creation (s) | 252.029 | 256.539 |
+| Maximum captured RGB channel | 2 | 1 |
+| Recorded launches | 246 | 257 |
+| 192nd launch (s) | 173.488 | 190.102 |
+| Inserted blocks | 59766926 | 60150787 |
+| Generated code (MiB) | 22064.63 | 22198.69 |
+| Region rotations | 3043 | 3065 |
+| Native copies | 137308 | 3643941 |
+| Native copy rate (%) | 0.23 | 6.058 |
+| Aggregate translation elapsed (s) | 600.699 | 601.231 |
+| Sampled host CPU (s) | 2647.578 | 2622.812 |
+| Estimated other CPU (%) | 16.29 | 16.049 |
+| P-core share of retained site events (%) | 33.574 | 37.81 |
+| Site events beyond sample limit | 16318 | 15356 |
+| Minimum commit headroom (MiB) | 298 | 226 |
+| Minimum C drive free (MiB) | 57505 | 56344 |
+| Copies from first additional section | 0 | 1114144 |
+| Copies from second additional section | 0 | 2389265 |
+
+The two new publishers raised reuse from 0.230% to 6.058%, but the first panel file appeared 4.5 s later and both captures were nearly black (maximum RGB component 2 and 1). Even among the 195 matched proxy transfers, higher reuse coincided with a higher median elapsed time per block. P-core share also differed by 4.2 percentage points. The data support broader reuse without establishing any startup speedup.
+
+Where present, the first BMP matched a sequence-one panel record and the
+worker log for the corresponding backboardd PID and image version. File
+creation times start at the opening of the host stderr log. The metrics
+collector does not verify the trace identity chain. These captures cannot
+establish home-screen readiness, window paint or interactivity. Both sessions
+ended at their time limit. Only one run was made per arm. Per-engine limits
+truncate the site sample in this trial. Total block and byte counts remain
+independent of sampling. See [GPU observations](gpu.csv) and
+[matched workers](gpu-matched.csv).
+
+To repeat this supplemental pair, use a stopped, compatible test-only
+iDroid volume on the same drive as the output and an empty short path for
+$gpuRuns. Supply the existing GPU bridge in $bridge. Keep the source volume
+offline during cloning. The script never boots the original volume.
+
+```powershell
+& $python -B -u "$tools/run.py" --build $bin --tree $base --output $gpuRuns --sysroot $sysroot --profile idroid --seed $seed --gpu $bridge --divisor 3 --slots 192 --seconds 300 2a 2b
+& $python -B "$tools/report.py" "$gpuRuns/2a" "$gpuRuns/2b" > "$gpuRuns/gpu.csv"
+& $python -B "$tools/matched.py" "$gpuRuns/2a" "$gpuRuns/2b" > "$gpuRuns/gpu-matched.csv"
+```
