@@ -2985,7 +2985,7 @@ public:
         // Only the send right crosses the worker boundary. The receive
         // right, including its guard and context, stays in the parent.
         if (port.published || port.connectionFor || timers.contains(it->first) ||
-            !session.bootRoot({selfPid, kernel.uid, kernel.gid, kernel.auditVersion})) return {};
+            !session.bootRoot({selfPid, kernel.uid, kernel.gid, kernel.auditVersion}, activeCadence.enabled)) return {};
         // Prepare both host aliases before handing either to the worker.
         // Roll back new aliases and added send references on every failure.
         struct Shadow {

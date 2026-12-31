@@ -38,6 +38,7 @@ const BAD_RECEIVER: u32 = 0x10004002;
 // Host-only diagnostics. Keep packet data and object IDs out of the trace,
 // and never perform console I/O under the shared kernel lock.
 struct BootRoute {
+    host_us: u128,
     sequence: Id,
     size: usize,
     reply_to: Id,
@@ -64,6 +65,10 @@ impl BootRoute {
         if !legacy && !request && msg.sender.reply_to == 0 {
             return None;
         }
+        // Enqueue and dequeue are serialized by this kernel. Record their
+        // times here, since the diagnostic writes outside the lock can race.
+        static ORIGIN: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+        let host_us = ORIGIN.get_or_init(Instant::now).elapsed().as_micros();
         let port = state.ports.get(&dest)?;
         let transit = port.transit.is_some();
         let owner_by_event = |p: &Port| state.tasks.values().find(|task| {
@@ -90,7 +95,7 @@ impl BootRoute {
             }),
             None => None,
         };
-        Some(Self { sequence: msg.sequence, size: msg.packet.bytes.len(), reply_to: msg.sender.reply_to,
+        Some(Self { host_us, sequence: msg.sequence, size: msg.packet.bytes.len(), reply_to: msg.sender.reply_to,
                     sender, receiver: owner.and_then(|t| t.boot_audit),
                     message, transit, carrier, hops })
     }
@@ -100,9 +105,9 @@ impl BootRoute {
         let (pid, version) = self.receiver.map_or((0, 0), |r| (r.pid, r.version));
         let (carrier, generation) = self.carrier.map_or((0, 0), |r| (r.pid, r.version));
         let line = format!(
-            "\niUWPBootRoute stage={} seq={} id={:x} from={}/{} to={}/{} transit={} size={} reply_to={} hops={} carrier={}/{}\n",
+            "\niUWPBootRoute stage={} seq={} id={:x} from={}/{} to={}/{} transit={} size={} reply_to={} hops={} carrier={}/{} host_us={}\n",
             stage, self.sequence, self.message, self.sender.pid, self.sender.version,
-            pid, version, u8::from(self.transit), self.size, self.reply_to, self.hops, carrier, generation);
+            pid, version, u8::from(self.transit), self.size, self.reply_to, self.hops, carrier, generation, self.host_us);
         // C++ emits one launch record across multiple stderr writes. Never
         // splice a route into a partially written identity in dedicated mode.
         static LOG: std::sync::OnceLock<Option<std::io::Result<Mutex<std::fs::File>>>> = std::sync::OnceLock::new();

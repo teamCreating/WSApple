@@ -153,6 +153,27 @@ class WaitTests(unittest.TestCase):
             self.assertEqual(ipc.rpc_progress(routes)[58],
                              dict(dequeuedWithoutObservedReply=1, replyDequeued=1))
 
+    def test_rpc_timing_uses_kernel_clock_and_only_complete_replies(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "startup.stderr.log").touch()
+            def exchange(seq, times):
+                for index, stamp in enumerate(times):
+                    stage = "dequeue" if index % 2 else "enqueue"
+                    src, dest = ("58/132", "99/181") if index < 2 else ("99/181", "58/132")
+                    yield (f"iUWPBootRoute stage={stage} seq={seq + index // 2} id=40000000 "
+                           f"from={src} to={dest} transit=0 size=24 reply_to={seq if index >= 2 else 0} "
+                           f"hops=0 carrier=0/0 host_us={stamp}\n")
+            rows = [*exchange(1, [0, 20, 30, 42]), *exchange(3, [45, 44, 48, 60]),
+                    *exchange(5, [61, 62, 63, 64]), *exchange(7, [71, 72, 73])]
+            (root / "boot-routes.log").write_text("".join(reversed(rows)))
+            report = ipc.analyze(root)
+            peer, = report["rpcPeers"]
+            self.assertEqual(peer["timedReplies"], 2)
+            self.assertEqual(peer["slowest"], dict(sequence=1, timingUs=dict(
+                requestQueue=20, service=10, replyQueue=12, total=42)))
+            self.assertEqual(peer["incomplete"], [7])
+
     def test_rpc_peers_separate_transit_actual_reader_and_stale_audit(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

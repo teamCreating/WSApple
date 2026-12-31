@@ -136,22 +136,37 @@ impl Drop for ServiceLease {
 use std::sync::mpsc::{self, Receiver, Sender};
 type Job = Box<dyn FnOnce() + Send>;
 pub(super) struct ServerReserve {
+    #[cfg(test)]
     register: Sender<Sender<Job>>,
     ready: Receiver<Sender<Job>>,
+    replenish: Sender<()>,
 }
 
 impl ServerReserve {
     fn new(count: usize) -> Self {
         let (register, ready) = mpsc::channel();
-        let pool = Self { register, ready };
-        for _ in 0..count {
-            pool.refill();
+        let (replenish, requests) = mpsc::channel();
+        // Creating a replacement thread can itself stall under boot load.
+        // Keep both initial creation and refill off launchd's emulation thread.
+        // Each consumed slot issues at most one request, bounding spare threads
+        // (including those still starting) by the initial count.
+        let slots = register.clone();
+        let _ = std::thread::Builder::new().spawn(move || {
+            for _ in 0..count {
+                Self::refill(slots.clone());
+            }
+            while requests.recv().is_ok() {
+                Self::refill(slots.clone());
+            }
+        });
+        Self {
+            #[cfg(test)]
+            register,
+            ready, replenish,
         }
-        pool
     }
 
-    fn refill(&self) {
-        let register = self.register.clone();
+    fn refill(register: Sender<Sender<Job>>) {
         let _ = std::thread::Builder::new().spawn(move || {
             let (send, recv) = mpsc::channel();
             if register.send(send).is_ok() && let Ok(job) = recv.recv() {
@@ -163,7 +178,7 @@ impl ServerReserve {
     fn dispatch(pool: Option<&mut Self>, work: impl FnOnce() + Send + 'static) -> bool {
         if let Some(pool) = pool && let Ok(thread) = pool.ready.try_recv() {
             let sent = thread.send(Box::new(work));
-            pool.refill();
+            let _ = pool.replenish.send(());
             return match sent {
                 Ok(()) => true,
                 Err(error) => std::thread::Builder::new().spawn(error.0).is_ok(),
@@ -208,6 +223,17 @@ fn serve_child(root: &mut Task, name: u32, second: u32, pipe: Pipe, audit: BootA
 
 #[unsafe(no_mangle)]
 pub extern "C" fn phase3_boot_root_v3(pid: u32, uid: u32, gid: u32, version: u32) -> *mut Task {
+    phase3_boot_root_v4(pid, uid, gid, version, 0)
+}
+
+fn reserve_enabled(pid: u32, expanded: bool, setting: Option<&str>) -> bool {
+    pid == 1 && setting.map_or(expanded, |s| s == "1")
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn phase3_boot_root_v4(
+    pid: u32, uid: u32, gid: u32, version: u32, expanded: u32,
+) -> *mut Task {
     let Ok(vm) = staging() else {
         return std::ptr::null_mut();
     };
@@ -224,7 +250,8 @@ pub extern "C" fn phase3_boot_root_v3(pid: u32, uid: u32, gid: u32, version: u32
             return std::ptr::null_mut();
         }
     }
-    let reserve = (pid == 1 && std::env::var("IUWP_BOOT_IPC_RESERVE").as_deref() == Ok("1"))
+    let setting = std::env::var("IUWP_BOOT_IPC_RESERVE").ok();
+    let reserve = reserve_enabled(pid, expanded == 1, setting.as_deref())
         .then(|| ServerReserve::new(8));
     Box::into_raw(Box::new(Task(client, vm, reserve)))
 }
@@ -1308,9 +1335,19 @@ mod tests {
 
 #[cfg(test)]
 mod reserve_tests {
-    use super::ServerReserve;
+    use super::{ServerReserve, reserve_enabled};
     use std::sync::mpsc;
     use std::time::Duration;
+
+    #[test]
+    fn default_only_applies_to_expanded_init() {
+        assert!(reserve_enabled(1, true, None));
+        assert!(!reserve_enabled(1, false, None));
+        assert!(!reserve_enabled(1, true, Some("0")));
+        assert!(!reserve_enabled(1, true, Some("other")));
+        assert!(reserve_enabled(1, false, Some("1")));
+        assert!(!reserve_enabled(2, true, Some("1")));
+    }
 
     #[test]
     fn no_worker_falls_back_to_direct_launch() {

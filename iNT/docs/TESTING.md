@@ -285,6 +285,8 @@ SpringBoard 也会发出 92 字节的同步 `0x9c42`，在消息头指定一次�
 
 此模式省略逐调用身份和输入证据，phase5a.json 的 evidenceMode 为 metrics。boot_acceptance.py 不接受它作为图形或整机验收。正式测量请移除该选项，以新卷复测。
 
-### Phase 5A 首次 IPC 连接实验
+### Phase 5A first IPC connection and RPC timing
 
-构建当前 `iuwp_phase3.dll`，在启动采集器的宿主进程环境设置 `IUWP_BOOT_IPC_RESERVE=1`。默认关闭。只在 PID 1 的本地桥保留最多 8 个已完成启动、尚未获分配的线程，每个线程最多承担一条私有管道。空位不足回退直接创建。对照时使用相同二进制、采证级别和独立新卷，关闭实验可将值设为 0。这个开关与低频计时相互独立，不能通过客体 `--system-env` 启用。
+Build the host and `iuwp_phase3.dll` together. Verified launchd sessions with more than 64 process slots request up to eight ready IPC server threads by default. PID 1 creates and replenishes them in the background. Each thread serves a single private pipe after bootstrap authorization. An empty reserve falls back to ordinary thread creation. Set the host variable `IUWP_BOOT_IPC_RESERVE` to `0` or `1` for paired runs on separate fresh volumes. Guest environment overrides do not affect this option. Older bridges use the previous explicit opt-in behavior.
+
+For detailed tracing, set `IUWP_BOOT_ROUTE_ID=40000000` and `IUWP_BOOT_ROUTE_FILE` to a new absolute `boot-routes.log` in the evidence directory. Use trace mode and run `python -B iNT/tests/boot_ipc_waits.py <evidence-directory>`. For each peer pair, `rpcPeers[].slowest` identifies the longest complete request by serial. The host monotonic timestamps separate request queue time (including service startup), time between request dequeue and reply enqueue (including nested work), and reply queue time. These intervals exclude caller-side processing. A reply grant alone cannot establish that a guest thread was blocked. Older or incomplete traces retain their delivery status without inferred durations.
