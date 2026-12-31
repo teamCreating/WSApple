@@ -5430,3 +5430,65 @@ Compared this branch with 94d840c in separate x64 release builds on Windows. Eac
 A then B reached the marker in 24.344 and 21.639 seconds. Both samples had 64 spawns and 47 live hosts. Aggregate private commit was 4,440.66 and 3,973.24 MiB respectively. This is a 467.42 MiB reduction in this pair. Scheduling and page-touch differences can influence the result.
 
 Built tests/system/anonymous_commit.c like arenas.c with the Darwin linker and libSystem.tbd. Ran tests/anonymous_commit.py with baseline, candidate, sysroot and guest arguments in ABBA order. A 32 MiB mmap and 32 MiB Mach allocation together raised private commit by 64.91 MiB versus 0.78 MiB at reservation, about 65 versus 1.63 to 1.70 MiB at 1% touched, and 65 versus 17.26 to 17.38 MiB at 25%. Fully touched memory cost 66.18 MiB versus about 65 MiB eager. After unmapping, about 2 MiB remained above the initial sample versus 1.12 to 1.74 MiB eager. The guest verified zero fill, protection changes, written bytes, partial unmapping and fixed replacement. Dense workloads pay extra mapping overhead.
+
+## 2026-12-31 22:13:49 +08:00 — CPU 6, share one x64 software TLB check across A64 load pairs
+
+Added an opt-in `-PairedLoads` patch to the Windows x64 Unicorn build. Ordinary little-endian 64-bit GPR LDP and LDNP with distinct nonzero destinations can use the pair operation in the locally stopped, cache-configured iOS runner. The generated code selects the TLB entry with the starting address and compares the page of the final byte against its read tag. A hit performs two ordered 8-byte loads. A miss uses the original helper twice with the original access widths and guest restore PC. Both calls test for a local exit before publishing either register. Writeback remains in the A64 front end. Vector, signed, zero-register, hooked and cache-free cases retain the regular path. Stores are unchanged. An earlier alignment-only check made +8 loads take about 156 thread cycles per pair. It was replaced with the full 16-byte page-span check before the formal comparison.
+
+On 94d840c, build A using `./iNT/tools/build-unicorn.ps1 -Output ./build/a/unicorn.a` and B using `./iNT/tools/build-unicorn.ps1 -PairedLoads -Output ./build/b/unicorn.a`. Run `./iNT/tests/unicorn_pair_load.ps1 -Baseline ./build/a/unicorn.a -Candidate ./build/b/unicorn.a` from PowerShell 7. The measured x64 archives had SHA-256 prefixes 522CD3005F6D933C and 988FA0A24840A270. Each process checks the sums of both destinations after eight pairs per loop for 100,000 loops. After a warmup, take the median of five batches, then the median across 12 alternating AB/BA pairs. Thread cycles include the accumulator and loop instructions. The raw samples are in [the comparison CSV](docs/ios-unicorn-pair-load-94d840c.csv).
+
+| Case | A cycles/pair | B cycles/pair | Median within-pair decrease | B wins |
+|---|---:|---:|---:|---:|
+| LDP | 5.520 | 3.671 | 30.05% | 12/12 |
+| LDNP | 5.525 | 3.766 | 29.99% | 12/12 |
+| LDP at offset 8 | 5.287 | 3.687 | 31.40% | 12/12 |
+
+Both archives passed 4 and 16 KiB page checks with a virtual TLB, disjoint code and data, regular and unaligned pairs, a missing or read-protected second page, register and PC preservation on failure, recovery after restoring permissions, base aliasing, ordered hooks and an MMIO stop during the first read. The candidate also passed unicorn_budget, unicorn_shared_tlb, unicorn_store_exit and unicorn_indirect. No whole-application timing was taken.
+
+The normal permission tests follow `Engine::protect` in `engines/ios/unicorn.cpp`, which flushes the TLB with a shared cache. Run `./iNT/build/cpu6/A.exe --unflushed` and `./iNT/build/cpu6/B.exe --unflushed` separately for the physical-mapping negative control without a cache. Both returned 3 on this machine. After warming a pair across a page boundary and changing the second page from all access to write-only, both could still read the previous second word on both page sizes until a TLB flush. Both then reported UC_ERR_READ_PROT. This existing issue in the cache-free path needs a separate permission-invalidation fix. The pair optimization is disabled on that path.
+
+## 2026-12-31 22:25:31 +08:00 CPU6 paired GPR stores on Windows x64
+
+Added the optional `-PairedStores` experiment on top of `-PairedLoads`. The default build remains unchanged. For independent, nonzero 64-bit little-endian GPR sources with no writeback overlap, the local cached iOS runner can check one full write tag for the 16-byte span and issue two ordered 8-byte stores on an ordinary RAM hit. This is not an atomic 16-byte write. The existing A64 front end performs writeback after both stores. Hooks, other register classes, special operands, nonlocal runners and missing cache configuration retain scalar stores.
+
+A miss, a dirty tracking flag or a page crossing uses the original single-store helper twice with the same restore PC. Each call checks for exit before proceeding. An initial implementation saved the high source before calling the first helper, which failed when a first-word MMIO callback replaced that register. The final helper receives the guest register number and reads its value after the first write. Both A and B passed the new callback regression on 4 and 16 KiB pages. They also passed partial writes on missing or protected second pages, first-page protection, permission restoration with explicit TLB flushes, unaligned pairs, hook ordering, MMIO stop after the first word, executable-page rewriting with no manual TB invalidation, copy and stack checks. B passed unicorn_pair_load, unicorn_budget, unicorn_shared_tlb, unicorn_store_exit and unicorn_indirect. No host protection changes were made.
+
+Reproduce with PowerShell 7 from the repository root. A is the load-only 5c0f721 baseline, B adds paired stores. Archive SHA-256 values were `988FA0A24840A270ADEB8A20B8C6302857051CF415466E7CF583EA29AED8BF56` and `F9784E5BC511CA2E0DBA51122B83F0489CBCE41C95F48FE99F36205EFD3E7791`.
+
+```powershell
+./iNT/tools/build-unicorn.ps1 -Architecture x64 -PairedLoads -Output ./build/a/unicorn.a
+./iNT/tools/build-unicorn.ps1 -Architecture x64 -PairedStores -Output ./build/b/unicorn.a
+./iNT/tests/unicorn_pair_load.ps1 -Stores -Baseline ./build/a/unicorn.a -Candidate ./build/b/unicorn.a
+```
+
+[Raw store measurements](docs/ios-unicorn-pair-store-5c0f721.csv) contain 12 alternating AB/BA runs under the shared timing mutex. Each process warms up once per case and measures five batches of 100,000 loops with eight operations per loop. Values are medians of the per-process medians in thread cycles per operation. Decreases use the median of 100 × (1 − B/A) over the paired runs. Copy counts one LDP plus one STP per 16 bytes, cycling over a 128-byte working set. Stack counts one pre-indexed STP plus one post-indexed LDP on the same stack slot. These are hot-loop results only.
+
+| Operation | A cycles | B cycles | Median within-pair decrease | B wins |
+|---|---:|---:|---:|---:|
+| STP | 3.399 | 2.018 | 40.05% | 12/12 |
+| STNP | 3.209 | 1.957 | 40.05% | 12/12 |
+| Copy | 5.185 | 4.078 | 24.03% | 12/12 |
+| Stack | 6.236 | 7.060 | −7.39% | 0/12 |
+
+The stack case regressed in every pair. Keep this version experimental and evaluate retaining the scalar path for stores with SP writeback.
+
+## 2026-12-31 22:28:52 +08:00 CPU6 keep scalar stores for SP writeback
+
+The first store trial (727de74) regressed in every stack pair. Retain the original scalar translation for STP with a pre- or post-indexed SP and preserve the load selection from 5c0f721. A store using SP as an ordinary base without writeback remains eligible. No changes to the MMIO helper or host memory protections were required.
+
+Added pre-indexed, post-indexed and offset SP tests. Each starts on a missing page, checks that SP and PC were preserved, maps the page, retries, and checks both words, SP and PC. They passed on 4 and 16 KiB pages for the load-only baseline and both store builds. The candidate also passed the original store checks, including MMIO register replacement and executable page invalidation, and the load, budget, shared TLB, store exit and indirect branch regressions.
+
+Rebuild A with `-PairedLoads` and B with `-PairedStores` and repeat the PowerShell recipe above. The same 5c0f721 A archive and the new B archive (`738FD3DBE5B0D29A0F489E35549285C9CAC3E71D8C110CE78617D1D5E46F0D6B`) ran 12 alternating pairs under the shared timing mutex. [Raw measurements](docs/ios-unicorn-pair-store-sp-5c0f721.csv) use the same five-batch median and operation definitions as the first trial.
+
+| Operation | A cycles | B cycles | Median within-pair decrease | B wins |
+|---|---:|---:|---:|---:|
+| STP | 4.026 | 2.341 | 39.95% | 12/12 |
+| STNP | 3.955 | 2.473 | 39.44% | 12/12 |
+| Copy | 6.188 | 4.820 | 24.97% | 12/12 |
+| Stack | 7.367 | 7.409 | −2.03% | 5/12 |
+
+The stack case now exercises the same scalar STP and paired LDP paths on both sides. The stack control still measured a 2.03% median paired slowdown with five wins in 12 runs. Its cause remains undetermined. The benchmark does not establish a whole-application improvement.
+
+## 2026-12-31 22:53:53 +08:00 — Integrate the opt-in x64 pair implementation through 0d1f7e6
+
+Preserved the main branch anonymous-memory changes and appended the three CPU 6 experiment records. The retained switches are -PairedLoads and -PairedStores. Stores require the shared load infrastructure. Both are off by default, including normal host builds. SP writeback stores stay scalar. The later profiling and displacement experiments remain on their original branch.
