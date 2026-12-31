@@ -26,6 +26,14 @@ class Engine final : public Memory {
     uc_engine* uc;
     Process process{*this};
     std::exception_ptr failure;
+    struct AccessFault { uint64_t address, code; };
+    std::optional<AccessFault> accessFault;
+    static bool invalidAccess(uc_engine*, uc_mem_type kind, uint64_t address, int, int64_t, void* data) {
+        auto self = static_cast<Engine*>(data);
+        bool protection = kind == UC_MEM_WRITE_PROT || kind == UC_MEM_READ_PROT || kind == UC_MEM_FETCH_PROT;
+        if (!self->accessFault) self->accessFault = AccessFault{address, protection ? 2u : 1u};
+        return false;
+    }
     bool trace = false;
     struct CpuTiming {
         uint64_t translation[3]{};
@@ -327,7 +335,7 @@ class Engine final : public Memory {
             requeue = reason != Switch::wait;
         }
         auto collect = [&] {
-            return process.pollWaits([&](size_t thread, Result result) {
+            auto due = process.pollWaits([&](size_t thread, Result result) {
                 // Record the thread whose IPC wait completed before another
                 // ready thread can run and emit an interleaved trace line.
                 if (trace) std::fprintf(stderr, "resumed thread=%zu -> %s%llx\n", thread + 1,
@@ -335,6 +343,11 @@ class Engine final : public Memory {
                 contexts[thread].resumed = result;
                 ready.push_back(thread);
             });
+            // Polling may discard an undeliverable exception. Check afterwards
+            // so the original fault takes precedence. A successful reply
+            // retries the stopped instruction with its own register bank.
+            process.resumeExceptions([&](size_t thread) { ready.push_back(thread); });
+            return due;
         };
         bool service = process.awaitingService();
         auto next = collect();
@@ -752,6 +765,8 @@ class Engine final : public Memory {
             }
             if (!permissions && self->process.pageIn(page, 0))
                 permissions = self->process.pageProtection(page);
+            if (!permissions || !(*permissions & prot))
+                self->accessFault = AccessFault{address, permissions ? 2u : 1u};
             if (!permissions)
                 check(type == UC_MEM_WRITE ? UC_ERR_WRITE_UNMAPPED :
                       type == UC_MEM_FETCH ? UC_ERR_FETCH_UNMAPPED : UC_ERR_READ_UNMAPPED);
@@ -980,6 +995,8 @@ public:
         }
         uc_hook hook;
         auto interrupt = timed ? onInterrupt<true> : onInterrupt<false>;
+        uc_hook invalid;
+        check(uc_hook_add(uc, &invalid, UC_HOOK_MEM_INVALID, reinterpret_cast<void*>(invalidAccess), this, 1, 0));
         check(uc_hook_add(uc, &hook, UC_HOOK_INTR, reinterpret_cast<void*>(interrupt), this, 1, 0));
         using namespace std::chrono;
         bool system = image.viaDyld && cache;
@@ -1032,6 +1049,7 @@ public:
                 if (closing()) return 0;
                 if (steady_clock::now() >= deadline) throw std::runtime_error("guest reached execution deadline");
                 if (timed) cpuTiming.emuStart = ns();
+                accessFault.reset();
                 auto result = uc_emu_start(uc, pc, returnPC, 0, 0);
                 if (timed) {
                     cpuTiming.emu += ns() - cpuTiming.emuStart;
@@ -1040,6 +1058,14 @@ public:
                 finishBatch();
                 if (closing()) return 0;
                 if (trace && (failure || result != UC_ERR_OK)) traceStop();
+                if (accessFault && (failure || result != UC_ERR_OK) && action == Switch::none && !process.exited) {
+                    auto original = failure ? failure : std::make_exception_ptr(std::runtime_error(uc_strerror(result)));
+                    if (process.badAccess(accessFault->code, accessFault->address, original)) {
+                        failure = {};
+                        result = UC_ERR_OK;
+                        action = Switch::wait;
+                    }
+                }
                 if (failure) std::rethrow_exception(failure);
                 if (auto fatal = process.criticalChildExit()) throw fatal->failure();
                 check(result);
