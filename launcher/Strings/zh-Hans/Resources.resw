@@ -44,4 +44,32 @@
   <data name="Rollback" xml:space="preserve"><value>更新失败，已恢复原文件。详情请查看</value></data>
   <data name="EndSessions" xml:space="preserve"><value>请先退出正在运行的应用和系统会话，再进行更新。</value></data>
   <data name="Cancelled" xml:space="preserve"><value>已取消更新。</value></data>
+  <data name="DeviceTitle.Text" xml:space="preserve"><value>本机能力</value></data>
+  <data name="Rescan.Content" xml:space="preserve"><value>重新检测</value></data>
+  <data name="DeviceScan" xml:space="preserve"><value>正在检测 GPU 和 NPU 支持情况…</value></data>
+  <data name="DeviceStatus" xml:space="preserve"><value>GPU (Vulkan) · {0}     NPU (Core ML) · {1}</value></data>
+  <data name="DeviceReady" xml:space="preserve"><value>可用</value></data>
+  <data name="DeviceMissing" xml:space="preserve"><value>缺少组件</value></data>
+  <data name="DeviceDisabled" xml:space="preserve"><value>已禁用</value></data>
+  <data name="DeviceUnavailable" xml:space="preserve"><value>不可用</value></data>
+  <data name="DeviceCustom" xml:space="preserve"><value>自定义图形桥</value></data>
+  <data name="DeviceFailed" xml:space="preserve"><value>检测失败</value></data>
+  <data name="DevicePlatform" xml:space="preserve"><value>需要 Windows x64</value></data>
+  <data name="DeviceUnknown" xml:space="preserve"><value>未识别到设备</value></data>
+  <data name="DeviceModes" xml:space="preserve"><value>已配置应用模式和系统模式。</value></data>
+  <data name="DeviceApps" xml:space="preserve"><value>已配置应用模式。系统模式还需要补充固件资源。</value></data>
+  <data name="DeviceSetup" xml:space="preserve"><value>请选择或安装 iOS 系统，再使用应用模式和系统模式。</value></data>
+  <data name="DeviceRuntime" xml:space="preserve"><value>宿主或应用运行组件不完整，请恢复完整安装包。</value></data>
+  <data name="GpuReady" xml:space="preserve"><value>系统模式 · Vulkan 图形桥已通过像素读回测试。</value></data>
+  <data name="GpuMissing" xml:space="preserve"><value>系统模式 · 缺少宿主、图形桥或 Metal 组件，可能使用 CPU 渲染。</value></data>
+  <data name="GpuCustom" xml:space="preserve"><value>系统模式 · 已通过 WSM_REIMS_DLL 指定外部图形桥，未测试该库。</value></data>
+  <data name="GpuUnavailable" xml:space="preserve"><value>系统模式 · Vulkan 初始化或读回失败，请检查显卡驱动。</value></data>
+  <data name="GpuFailed" xml:space="preserve"><value>无法检测 Vulkan 图形桥，请检查其依赖项和显卡驱动。</value></data>
+  <data name="NpuReady" xml:space="preserve"><value>应用模式 · OpenVINO 已识别此 NPU。符合条件的 Core ML 模型可使用它，实际执行取决于应用和模型。</value></data>
+  <data name="NpuMissing" xml:space="preserve"><value>应用模式 · 缺少宿主、Core ML 或 OpenVINO 组件，请使用包含 NPU 支持的版本。</value></data>
+  <data name="NpuDisabled" xml:space="preserve"><value>IUWP_COREML_NPU=0 已禁用 Core ML 自动加速。</value></data>
+  <data name="NpuUnavailable" xml:space="preserve"><value>OpenVINO 未发现支持的 NPU，请检查 Intel NPU 驱动。</value></data>
+  <data name="NpuFailed" xml:space="preserve"><value>无法查询 OpenVINO，请检查 Intel NPU 驱动及运行组件。</value></data>
+  <data name="NpuPlatform" xml:space="preserve"><value>Core ML 自动加速需要原生 Windows x64。</value></data>
+  <data name="ProbeMissing" xml:space="preserve"><value>缺少随附的 Python 运行环境或设备检测工具。</value></data>
 </root>

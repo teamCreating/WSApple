@@ -207,6 +207,7 @@ public sealed partial class MainWindow : Window
         Root.Loaded -= Ready;
         Record("Launcher started");
         _ = CheckUpdates(false);
+        _ = ScanCapabilities();
         DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, LoadProfile);
     }
 
@@ -247,8 +248,9 @@ public sealed partial class MainWindow : Window
         File.Move(tmp, Runtime.Settings, true);
         system = path;
         SystemPath.Text = path;
-        bool canBoot = new[] { "StaticTrustCache", "sbin/launchd", "System/Library/xpc/launchd.plist",
+        canBoot = new[] { "StaticTrustCache", "sbin/launchd", "System/Library/xpc/launchd.plist",
             "System/Library/CoreServices/SpringBoard.app/SpringBoard" }.All(p => File.Exists(Path.Combine(system, p)));
+        UpdateModeDetails();
         Boot.IsEnabled = canBoot && !booting;
         BootState.Visibility = canBoot ? Visibility.Collapsed : Visibility.Visible;
         BootState.Text = "此目录缺少启动资源。请从系统设置安装完整固件，或使用应用模式。";

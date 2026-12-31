@@ -44,7 +44,8 @@ internal static class Runtime
     }
 
     internal static async Task<string> Run(string file, string[] args, Action<string>? status = null,
-        bool existingAllowed = false, bool capture = false, bool logSession = false)
+        bool existingAllowed = false, bool capture = false, bool logSession = false,
+        CancellationToken token = default)
     {
         var start = new ProcessStartInfo(file) {
             WorkingDirectory = Root, UseShellExecute = false, CreateNoWindow = true,
@@ -57,6 +58,7 @@ internal static class Runtime
             ? new FileStream(Path.Combine(State, $"system-{DateTime.UtcNow:yyyyMMdd-HHmmssfff}Z.log"),
                 FileMode.CreateNew, FileAccess.Write, FileShare.Read, 4096, useAsync: true)
             : null;
+        token.ThrowIfCancellationRequested();
         using var process = Process.Start(start)!;
         async Task<string> Read(StreamReader reader, bool output)
         {
@@ -86,7 +88,13 @@ internal static class Runtime
         }
         var stdout = Read(process.StandardOutput, true);
         var stderr = Read(process.StandardError, false);
-        await process.WaitForExitAsync();
+        try { await process.WaitForExitAsync(token); }
+        catch (OperationCanceledException)
+        {
+            if (!process.HasExited) process.Kill();
+            await Task.WhenAll(stdout, stderr);
+            throw;
+        }
         var result = await stdout;
         var error = await stderr;
         if (existingAllowed && process.ExitCode == 80) return result;

@@ -21,6 +21,7 @@
     <ImplicitUsings>enable</ImplicitUsings>
   </PropertyGroup>
   <ItemGroup>
+    <Content Include="capabilities.py" CopyToOutputDirectory="PreserveNewest" />
     <EmbeddedResource Include="update.ps1" LogicalName="update.ps1" />
     <PRIResource Include="Strings/**/*.resw" />
     <Content Include="../build/LauncherIcons/*.ico" Link="Assets/%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />

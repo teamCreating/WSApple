@@ -61,6 +61,29 @@
       </StackPanel>
      </InfoBar.Content>
     </InfoBar>
+    <Expander x:Name="Capabilities" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch">
+     <Expander.Header>
+      <StackPanel Orientation="Vertical" Spacing="3" Margin="0,6">
+       <TextBlock x:Uid="DeviceTitle" Style="{ThemeResource BodyStrongTextBlockStyle}"/>
+       <TextBlock x:Name="DeviceSummary" Style="{StaticResource Detail}"/>
+      </StackPanel>
+     </Expander.Header>
+     <StackPanel Spacing="14">
+      <StackPanel Spacing="3">
+       <TextBlock x:Name="CpuName" Style="{ThemeResource BodyStrongTextBlockStyle}" TextWrapping="Wrap"/>
+       <TextBlock x:Name="ModeDetails" Style="{StaticResource Detail}"/>
+      </StackPanel>
+      <StackPanel Spacing="3">
+       <TextBlock x:Name="GpuName" Style="{ThemeResource BodyStrongTextBlockStyle}" TextWrapping="Wrap"/>
+       <TextBlock x:Name="GpuDetails" Style="{StaticResource Detail}"/>
+      </StackPanel>
+      <StackPanel Spacing="3">
+       <TextBlock x:Name="NpuName" Style="{ThemeResource BodyStrongTextBlockStyle}" TextWrapping="Wrap"/>
+       <TextBlock x:Name="NpuDetails" Style="{StaticResource Detail}"/>
+      </StackPanel>
+      <Button x:Uid="Rescan" x:Name="Rescan" Click="RescanClick"/>
+     </StackPanel>
+    </Expander>
     <StackPanel x:Name="Setup" Spacing="16" Visibility="Collapsed">
      <Grid x:Name="Steps">
       <Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="0"/></Grid.ColumnDefinitions>

@@ -15,6 +15,14 @@
 
 界面参照 Microsoft 的[响应式布局断点](https://learn.microsoft.com/zh-cn/windows/apps/design/layout/screen-sizes-and-breakpoints-for-responsive-design)。窗口宽度达到 1008 有效像素时，安装步骤和启动模式并排显示。640 有效像素及以下时缩小页边距，应用库操作移到搜索框下方。
 
+## 本机能力
+
+启动时会在后台检测设备。展开标题下方的「本机能力」查看 CPU、已配置的启动模式、GPU 和 NPU。更换驱动或添加组件后可点击「重新检测」。检测在本机完成，无需先下载 IPSW，也不会阻止使用启动器。
+
+- **GPU (Vulkan)** 检查系统模式的 Metal 组件和内置图形桥，读取默认适配器名称并执行一次 1×1 像素清屏和读回。测试通过仅表示基础图形路径可用。指定了 `WSM_REIMS_DLL` 时，启动器不会在检测中加载自定义库。
+- **NPU (Core ML)** 检查 Windows x64、应用模式的 Core ML 桥、OpenVINO 插件及其实际枚举到的 NPU。Windows 能看到计算加速设备时仍可能缺少运行组件。源码构建可运行 `./build.ps1 -Npu`，详见 [NPU 支持范围和测试](../iNT/docs/NPU.md)。`IUWP_COREML_NPU=0` 会禁用自动加速。
+- 两个检测进程相互独立，各自限时 12 秒。设备可用不代表每个 IPA 都会调用该设备。检测不会加载应用或编译模型。
+
 ## 首次使用
 
 1. 选择下载和安装位置。默认目录是 `%LOCALAPPDATA%\iUWP\Launcher`，更改后在所选目录下使用 `WSUAP` 子目录。建议预留 25 GiB。下载前检查空间，原始镜像约 10.84 GiB，安装后仍保留。
