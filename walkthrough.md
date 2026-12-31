@@ -5213,3 +5213,19 @@ The first two post-launch rounds reached 5.01 and 4.93 FPS with background icon 
 In separate 25-second steady stopwatch windows both builds painted 250 frames (10 FPS). P95 changed from 113.3 to 115.1 ms and maximum from 131.2 to 120.2 ms. Backboardd page faults (soft and hard combined) fell from 13,037 to 135. Its working set previously fell from 95.3 to 14.1 MiB and remained near 115 MiB in the new sample.
 
 Passed trust_ports, native-memory, system_gpu, system_gpu_panel, 19 boot tests and 90 Phase5A tests. Added tests for multi-set move and destruction and the activity sample reset. Verified Clock tab changes and stopwatch start, stop and reset. Restored the inactive 12-minute timer selection and left the launcher session running. Safari and long-session stability were not retested.
+
+## 2026-12-31 09:51:54 +08:00 — Phase 5A P0-1, signed widget launches and long paths
+
+Extracted WidgetKit executable paths, bundle owners, signing identifiers and CodeDirectory hashes from the installed 24C69 app set. Added the 32 missing pins to the existing three. Untrusted volume metadata cannot authorize an executable. Each real image still has to match the firmware trust cache, launch constraint, plugin profile, credentials, parent and independent MCM records. Carry the file identity from the verified SETEXEC handle into dyld to avoid reopening deep paths and accidentally identifying a different file. Added registry, malformed-path and handle-to-inode checks. Verified 35 real widgets and 33 real apps with codesign --registered-apps. All 19 selected boot tests and 90 Phase 5A tests passed.
+
+Compared 82ac04a and this change using separate offline copies of the same stopped launcher data volume. Rebound the live owner records to the new NTFS file IDs and creation times in the test copies. Kept the profile path length fixed after a short-path pilot did not reproduce the Notes failure. Used x64 Release, 24C69, direct iDroid preparation, identical policy TSV, idle exit, 192 slots, GPU, 390×844@3, clock divisor 3 and boot metrics. No other emulator during the timed intervals. Local evidence in .local/p0/a1.log and b1.log. Times below start at the host panel timer, end at the first desktop submission and exclude launcher preparation. Both produced completed D3D12 paints and closed normally.
+
+| Before first submission | Base | P0-1 |
+| --- | ---: | ---: |
+| Submission time in seconds | 180.926 | 182.100 |
+| Recorded spawns | 264 | 223 |
+| xpcproxy + 4864 initialization failures | 50 | 5 |
+| Loader metadata open failures | 7 | 0 |
+| Distinct extension check-ins with a session UUID | 12 | 22 |
+
+Maps, News, Calendar, Tips, Stocks, Weather and Notes all checked in. A check-in does not prove a rendered timeline. Five other proxy failures remain. Actual extension execution adds work. The first comparison was 1.174 s slower and does not establish a whole-boot speedup.

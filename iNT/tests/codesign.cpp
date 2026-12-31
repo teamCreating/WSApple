@@ -224,6 +224,16 @@ static bool checkSystemApplications() {
     constexpr std::string_view validContainer =
         "/private/var/mobile/Containers/Data/Application/A0123456-1234-ABCD-9876-123456789ABC";
     constexpr std::string_view phonePath = "/Applications/MobilePhone.app/MobilePhone";
+    for (const auto& widget : widgets) {
+        auto prefix = std::string(bundleRoot) + "A0123456-1234-ABCD-9876-123456789ABC/";
+        auto path = prefix + std::string(widget.executable);
+        auto owner = std::ranges::find(removableApplications, widget.owner, &SystemApplication::identifier);
+        if (owner == std::end(removableApplications) ||
+            !widget.executable.starts_with(owner->executable.substr(0, owner->executable.find('/') + 1)) ||
+            widgetExtension(path) != &widget || systemApplication(path) || widgetExtension(path + ".copy") ||
+            widgetExtension(prefix + "../" + std::string(widget.executable)) ||
+            widgetExtension(std::string(bundleRoot) + "invalid/" + std::string(widget.executable))) return false;
+    }
     for (auto& app : removableApplications) {
         auto prefix = std::string(bundleRoot) + "A0123456-1234-ABCD-9876-123456789ABC/";
         auto suffix = std::string(app.executable);
@@ -2509,6 +2519,11 @@ static int verifyStagedApps(std::filesystem::path root, std::filesystem::path da
                         system_process::systemExecutable(root, data, id, false, target, true).error) return 57;
                     inbox::Entry extension;
                     if (!openMountedImage(target, extension)) return 57;
+                    FILE_ID_INFO info{};
+                    if (!GetFileInformationByHandleEx(extension.handle, FileIdInfo, &info, sizeof info)) return 57;
+                    Files loader;
+                    auto [device, inode] = loader.remember(info, id);
+                    if (!inode || !loader.pathFor(device, inode) || *loader.pathFor(device, inode) != id) return 57;
                     auto file = readMountedImage(extension);
                     auto signedWidget = codesign::bootSigning(parse(file, LoadMode::dynamic), file, cache.get());
                     auto plugin = request;

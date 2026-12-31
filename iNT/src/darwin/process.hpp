@@ -5435,7 +5435,10 @@ public:
             add("stack_guard", {entropy[1] & ~uint64_t(255)});
             add("malloc_entropy", {entropy[2], entropy[3]});
             add("th_port", {ports.threadSelf()});
-            addFile("executable_file", paths.executable, args.front());
+            if (paths.executableIdentity) {
+                auto [dev, ino] = files.remember(*paths.executableIdentity, args.front());
+                add("executable_file", {dev, ino});
+            } else addFile("executable_file", paths.executable, args.front());
             addFile("dyld_file", paths.interpreter, image.interpreter);
             if (auto hash = executableBootHash(file, paths.systemMode() ? children.get() : nullptr); !hash.empty())
                 pointers.push_back(push(hash.c_str(), hash.size() + 1));
