@@ -3,6 +3,9 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
 #include <unicorn/unicorn.h>
 
 extern uint32_t *iuwp_attach_budget(uc_engine *, uint32_t, uint64_t, uint64_t, bool);
@@ -36,7 +39,73 @@ static void observe(uc_engine *uc, uint64_t pc, uint32_t size, void *data) {
     ++*(unsigned *)data;
 }
 
-int main(void) {
+enum { BATCH = 8192 };
+struct ring {
+    unsigned blocks, remaining;
+    uint32_t *counter;
+};
+
+static void refill(uc_engine *uc, uint64_t pc, uint32_t size, void *data) {
+    struct ring *r = data;
+    if (!r->remaining || pc != CODE + 8 * (r->blocks - 1) ||
+        size != 8 || *r->counter != 0x80004000u) exit(5);
+    if (--r->remaining == 0) check(uc_emu_stop(uc));
+    else *r->counter = 0x60000000u;
+}
+
+static ULONG64 cycles(void) {
+    ULONG64 t;
+    if (!QueryThreadCycleTime(GetCurrentThread(), &t)) exit(6);
+    return t;
+}
+
+/* Run to a precise block budget, with several returning polls before
+ * the last callback stops the engine just before the final ADD. */
+static void direct_ring(unsigned blocks, bool bench) {
+    uint32_t code[2 * 1024];
+    for (unsigned i = 0; i < blocks; ++i) {
+        code[2*i] = 0x91000400; /* add x0,x0,#1 */
+        int delta = i + 1 == blocks ? -(int)(2*i + 1) : 1;
+        code[2*i+1] = 0x14000000u | ((uint32_t)delta & 0x03ffffff);
+    }
+    uc_engine *uc;
+    check(uc_open(UC_ARCH_ARM64, UC_MODE_ARM, &uc));
+    check(uc_mem_map(uc, CODE, sizeof code, UC_PROT_ALL));
+    check(uc_mem_write(uc, CODE, code, blocks * 8));
+    struct ring r = {blocks, 0, iuwp_attach_budget(uc, 0, 0, 0, true)};
+    iuwp_bind_poll(uc, refill, &r);
+    for (unsigned i = 0; i <= (bench ? 7u : 0u); ++i) {
+        uint64_t x0 = 0, pc = 0;
+        unsigned batches = i ? 256 : 4;
+        check(uc_reg_write(uc, UC_ARM64_REG_X0, &x0));
+        *r.counter = 0x60000000u;
+        r.remaining = batches;
+        ULONG64 start = cycles();
+        check(uc_emu_start(uc, CODE, CODE + sizeof code, 0, 0));
+        ULONG64 elapsed = cycles() - start;
+        check(uc_reg_read(uc, UC_ARM64_REG_PC, &pc));
+        check(uc_reg_read(uc, UC_ARM64_REG_X0, &x0));
+        if (r.remaining || pc != CODE + 8 * (blocks - 1) ||
+            x0 != BATCH * batches - 1 || *r.counter != 0x80004000u) exit(7);
+        if (i) printf("%u,%u,%u,%llu\n", blocks, i, batches * BATCH,
+                      (unsigned long long)elapsed);
+    }
+    if (blocks == 1 && !bench) {
+        /* Keep refilling on counter overflow. The timer must break
+         * the directly linked loop independently of the allowances. */
+        size_t timeout = 0;
+        r.remaining = UINT32_MAX;
+        *r.counter = 0x60000000u;
+        check(uc_emu_start(uc, CODE, CODE + sizeof code, 20000, 0));
+        check(uc_query(uc, UC_QUERY_TIMEOUT, &timeout));
+        if (!timeout || !r.remaining) exit(9);
+    }
+    check(uc_close(uc));
+}
+
+int main(int argc, char **argv) {
+    bool bench = argc == 2 && strcmp(argv[1], "--bench") == 0;
+    if (argc != 1 && !bench) return 8;
     const uint32_t code[] = {
         0x91000400, /* add x0, x0, #1 */
         0x14000001, /* b second */
@@ -73,6 +142,9 @@ int main(void) {
         }
     }
     check(uc_close(uc));
-    puts("block and instruction budgets, PC, hook removal and resume passed");
+    direct_ring(1, bench);
+    direct_ring(64, bench);
+    direct_ring(1024, bench);
+    if (!bench) puts("block and instruction budgets, PC, hook removal and resume passed");
     return 0;
 }

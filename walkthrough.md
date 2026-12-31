@@ -5420,3 +5420,19 @@ Verified WinUI first run and logo persistence for unpackaged builds, temporarily
 
 MSIX SHA-256 2353698c4f178969a6c47a5ec95c28f97f6e1c9048c6671e3f244041351d5695
 Public certificate SHA-256 0b058bf750a28989a81f538f4d96d3ffa706c9ab6fe27e215e01d822bb247499
+
+## 2026-12-31 22:00:07 +08:00 — CPU 3 x64 block budget experiment
+
+On the isolated 94d840c branch, fold the exit-halfword load and register OR into an OR from memory to AX. The store of the full budget still precedes that operation. Bit 15 observes an asynchronous exit or the instruction limit, and the high half of EAX keeps the block limit. Preserve the callback's original PC, size, register state and charged counter value. This experiment does not keep a counter live across callbacks.
+
+Applied the updated x64 entry patch to the prepared x64 Unicorn 2.1.4 inputs and rebuilt tcg.c with the same Zig -O3 options. B replaces only qemu_tcg_tcg.c.o in A (archive SHA-256 522CD3005F6D933CC56B18AEAA37861693C08C046B80DFAB425276BAD1A3EE2D). The same tests/unicorn_budget.c built with Zig -O2 -Wall -Wextra -Werror passed with both libraries. Checks include both overflow bits separately and together, hook removal, returning polls, the precise pre-ADD stop, PC and X0, and a timer interrupt during a self-linked loop.
+
+For each library run the budget test with --bench. Its CSV rows report ring size, sample, charged blocks and QueryThreadCycleTime delta. Each process warmed the same direct branches and measured seven samples of 2,097,152 block charges per size. A process median is one observation. Six pairs ran in ABBA BAAB ABBA order under a shared benchmark mutex. The table gives the median of the within-pair percentage changes. Positive means the candidate cost more cycles. A second series restricted its parent process to logical processor 0 during the runs.
+
+| Two-instruction blocks in ring | Default scheduling | Processor 0 | Pairs faster on processor 0 |
+|---|---|---|---|
+| 1 | +0.76% | +0.35% | 1/6 |
+| 64 | +25.36% | +1.01% | 2/6 |
+| 1024 | −0.84% | −0.16% | 4/6 |
+
+The 64-block default series varied between 3.01 and 4.76 cycles per block across processes. The fixed-processor series showed little change. An exploratory run before adding the timer test also gave mixed results. Keep this candidate isolated. A smaller instruction sequence alone does not justify promotion. No firmware boot or application performance claim. Raw final captures are local build/ab/stats.csv (SHA-256 A29341EFD3983E6A33B229726C82C4E3F28761A672590C5ED1383BFEDD316ECC) and build/ab/pinned.csv (39B01C01300887A6DCE64F0C4836E26CA5C157CB22522214F0BE077BFFFE242A).

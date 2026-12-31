@@ -8,7 +8,7 @@
      /* goto_tb support */
 --- a/qemu/tcg/tcg.c
 +++ b/qemu/tcg/tcg.c
-@@ -3763,4 +3763,48 @@
+@@ -3763,4 +3763,51 @@
 
 
 +/* Only the fixed iUWP block hook reaches this path. At TB entry all
@@ -23,7 +23,7 @@
 +    const intptr_t exit_hi = (intptr_t)offsetof(ArchCPU, neg.icount_decr.u16.high) -
 +                             (intptr_t)offsetof(ArchCPU, env);
 +    const uint32_t insns = tb->size / 4;
-+    const TCGReg count = TCG_REG_EAX, flag = TCG_REG_EDX;
++    const TCGReg count = TCG_REG_EAX;
 +    tcg_insn_unit *skip;
 +
 +    /* Charge both 15-bit counters before testing either overflow.
@@ -34,8 +34,11 @@
 +    tcg_out8(s, 0x05); /* add eax, imm32 */
 +    tcg_out32(s, (1u << 16) | (insns ? insns : 1));
 +    tcg_out_st(s, TCG_TYPE_I32, count, TCG_AREG0, budget);
-+    tcg_out_modrm_offset(s, OPC_MOVZWL, flag, TCG_AREG0, exit_hi);
-+    tgen_arithr(s, ARITH_OR, count, flag);
++    /* OR AX, [exit_hi] leaves EAX's block counter untouched. The
++     * asynchronous exit sign joins bit 15 after the full charge is
++     * stored, so the callback still sees the original counters. */
++    tcg_out_modrm_offset(s, P_DATA16 | OPC_ARITH_GvEv | (ARITH_OR << 3),
++                         count, TCG_AREG0, exit_hi);
 +    tcg_debug_assert(count == TCG_REG_EAX);
 +    tcg_out8(s, 0xa9); /* test eax, imm32 */
 +    tcg_out32(s, 0x80008000u);
@@ -57,7 +60,7 @@
 +
  int tcg_gen_code(TCGContext *s, TranslationBlock *tb)
  {
-@@ -3822,4 +3866,7 @@
+@@ -3822,4 +3869,7 @@
      }
  #endif
 +    if (s->iuwp_entry_poll) {
