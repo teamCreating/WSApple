@@ -72,6 +72,14 @@ if ($Platform -eq 'ios' -and $args[1] -ceq '--boot') {
     } elseif ($dataIndex -ge 0 -and $args[$dataIndex + 1] -and
               (Test-Path -LiteralPath (Join-Path $args[$dataIndex + 1] 'iUWP/ios-service-profile'))) {
         throw 'This data volume requires the default iDroid profile.'
+    } elseif ($serviceProfile -eq 'full' -and $args -ccontains '--display' -and
+              $rootIndex -ge 0 -and $dataIndex -ge 0 -and $args[$rootIndex + 1] -and $args[$dataIndex + 1] -and
+              ($args -ceq '--sysroot').Count -eq 1 -and ($args -ceq '--system-data').Count -eq 1 -and
+              (Test-Path -LiteralPath (Join-Path $args[$rootIndex + 1] 'System/Library/xpc/launchd.plist') -PathType Leaf)) {
+        $python = "$PSScriptRoot/iNT/.venv/Scripts/python.exe"
+        if (!(Test-Path -LiteralPath $python -PathType Leaf)) { $python = 'python' }
+        & $python -B "$PSScriptRoot/iNT/tests/idroid_services.py" $args[$rootIndex + 1] --prepare-full-display $args[$dataIndex + 1]
+        if ($LASTEXITCODE -ne 0) { throw 'Could not prepare the full-service display volume.' }
     }
 }
 try {

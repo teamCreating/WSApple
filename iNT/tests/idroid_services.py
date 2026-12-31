@@ -300,11 +300,29 @@ def stage_widget_intents(root, data):
             folder.rename(installed / definition.parent)
 
 
+def seed_framebuffer(data, *, additional_defaults=None):
+    """The shared scanout supports BGRA8. Keep any explicit guest choice."""
+    return merge_preferences(data, "Managed Preferences/mobile/.GlobalPreferences.plist", {},
+                             defaults={"CAEnableDeepFramebuffer": False, **(additional_defaults or {})})
+
+
+def prepare_full_display(root, data):
+    """Provision a fresh display volume without installing an iDroid job plan."""
+    from phase5a import lock_system_data, prepare_initial_directories
+    root, data = root.resolve(), data.resolve()
+    if data.is_relative_to(root) or root.is_relative_to(data):
+        raise ValueError("system data must be separate from the firmware")
+    with lock_system_data(data):
+        data.mkdir(parents=True, exist_ok=True)
+        if any(data.iterdir()):
+            return
+        prepare_initial_directories(root, data, logs=True, users=True)
+        seed_framebuffer(data)
+
+
 def seed_display_preferences(data):
     """Keep explicit global choices. This virtual device has no Medina display pipe."""
-    changed = merge_preferences(data, "Managed Preferences/mobile/.GlobalPreferences.plist", {},
-                                defaults={"CAEnableDeepFramebuffer": False,
-                                          "com.apple.arkit.planeEstimation.mlOnANEDevices": False})
+    changed = seed_framebuffer(data, additional_defaults={"com.apple.arkit.planeEstimation.mlOnANEDevices": False})
     animation = merge_preferences(data, "Managed Preferences/mobile/com.apple.coreanimation.plist",
                                   {"CAEnableMedina": False})
     # The host can store RGhA but cannot attach those surfaces to Metal.
@@ -451,6 +469,8 @@ if __name__ == "__main__":
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--output", type=Path, help="new directory outside the firmware")
     mode.add_argument("--prepare-session", type=Path, metavar="DATA", help="prepare an isolated iDroid data volume")
+    mode.add_argument("--prepare-full-display", type=Path, metavar="DATA",
+                      help="prepare an empty full-service volume for the BGRA8 panel")
     parser.add_argument("--policy-file", type=Path, help="new host policy file for --prepare-session")
     options = parser.parse_args()
     root = options.root.resolve()
@@ -458,9 +478,12 @@ if __name__ == "__main__":
         parser.error("missing System/Library/xpc/launchd.plist")
     if bool(options.prepare_session) != bool(options.policy_file):
         parser.error("--prepare-session and --policy-file must be used together")
-    if options.prepare_session:
+    if options.prepare_session or options.prepare_full_display:
         try:
-            prepare_session(root, options.prepare_session, options.policy_file)
+            if options.prepare_full_display:
+                prepare_full_display(root, options.prepare_full_display)
+            else:
+                prepare_session(root, options.prepare_session, options.policy_file)
         except (OSError, ValueError, RuntimeError, plistlib.InvalidFileException) as exc:
             parser.error(str(exc))
         raise SystemExit(0)

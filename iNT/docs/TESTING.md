@@ -130,6 +130,8 @@ iDroid 在托管全局偏好中补齐 `CAEnableDeepFramebuffer=false` 和 `com.a
 
 #### 完整服务采集
 
+使用 `--service-profile full` 和 `--display` 时，Phase 5A 和 `wsapple.ps1` 会在新卷上设置 `CAEnableDeepFramebuffer=false`，让系统合成器使用显示桥支持的 BGRA8。直接启动器还会准备日志和用户目录。此设置不跳过设置向导，也不安装精简服务策略。已有卷保持原样。如果旧卷反复申请 `b3a8`（像素格式 1647534392）失败，请用独立新卷复测。F9 可在首帧前正常熄屏后请求唤醒，空白清层和按键事件都不计作首帧。
+
 ```powershell
 ./iNT/.venv/Scripts/python.exe -B iNT/tests/phase5a.py $bootRoot --host iNT/build/iuwp.exe `
     --host-model $hostModel --guest-model $guestModel `

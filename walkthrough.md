@@ -5755,3 +5755,9 @@ In .local/first-wake-boot a targeted F9 down/up on the test window logged sequen
 Of the 29.208447 s before dequeue in the earlier 192-slot run, 22.385 s elapsed before the first installer outbound RPC. The transition from the last proxy clock observation to the new image's first clock included 4.33 s. Extend the existing normal-to-above-normal thread scheduling scope across image preparation and engine replacement only after the target service passes launch policy. Use the incoming credentials and the existing signed role checks for the two indexers on the expanded phone profile. On failure, RAII restores the prior scheduling state. Emit separate monotonic prepare, retire and publication intervals for successful execs in metrics and trace runs.
 
 The x64 host built. Windows native-memory passed with new checks for slot count, service status, credentials, proxy identity and profile. The three guest system-data, identity and real-panel-submission checks passed. A change to live queue latency still requires measurement.
+
+## 2027-01-01 03:56:57 UTC+08:00 · Match fresh full-service display volumes to the panel format
+
+The real GPU run repeatedly rejected 1647534392 (b3a8) at the size of the panel. The existing scanout bridge implements BGRA8. Use the same standard-depth default as the daily profile for new full-service display volumes. The direct launcher creates a separate volume with initial directory parents and the Phase 5A collector records the display default. No job filtering or Setup and lock preferences are introduced by this change. Preserve existing volumes, explicit choices and headless defaults.
+
+All 94 Phase 5A tests passed. The PowerShell wrapper parsed successfully and the direct preparation CLI created only the intended full-service settings against 24C69. Added coverage for the collector, the launcher, explicit choices, existing volumes and overlapping firmware paths.
