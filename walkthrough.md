@@ -5716,3 +5716,11 @@ The combined x64 build passed the ARM64 sharedfile case (offset, partial unmap, 
 ## 2027-01-01 02:53:40 UTC+08:00 — Reconcile the service fixes with the main JIT changes
 
 Merged 1d814d2, keeping the idle code-region lifecycle separate from the boot worker working-set sampler. Both x64 patch inputs are included in the build signature. The already-running second cold boot uses 203ead1, before this integration, and therefore cannot measure the additional JIT change.
+
+## 2027-01-01 02:53:47 +08:00 — Local cleanup
+
+Removed 25 isolated launcher test profiles, two Phase 3 export check directories and the release incremental cache (51,171,892 bytes total). Checked for tracked files, links and nested repositories before removal. Preserved local worktrees, release packages and built executables. Verified the selected directories were gone and the tracked tree was unchanged before logging this entry.
+
+## 2027-01-01 02:56:32 UTC+08:00 — Compare the cold installd request with the prior runs
+
+Reconciled the concurrent local cleanup log. In the fresh 203ead1 run, route 62271 (lsd 115 to installd 272) took 13.356346 s queued, 1.905855 s in the receiver and 0.316 ms on return. All 63 requests through the application scan completed with a 3.814 ms median. Earlier cold runs queued for 10.579 and 11.620 s. Receive time improved in this sample but the queue did not. Three notifyd sends blocked during an approximately 2.56 s clock interval and launchd RPCs spanned multiple service launches under severe host memory pressure. No working-set trim occurred in installd before its first dequeue. Host load differed between samples.
