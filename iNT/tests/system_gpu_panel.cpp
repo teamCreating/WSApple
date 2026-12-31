@@ -498,13 +498,40 @@ bool runTest() {
         IuwpSurfaceAttachment, secondId, 0, {}, width, height, {});
     CHECK(firstObject != 0);
     CHECK(secondObject != 0);
+    // A shared target must never be published as an unfinished pass.
+    const auto green = gpu_test::clearData(greenColor);
+    CHECK(!firstStore.gpuCommand(IuwpDrawResident, firstObject, IUWP_GPU_CONTINUE_PASS | 2,
+                                 green, 0, 0, {}));
     std::vector<uint8_t> gpuPixels;
     CHECK(readResident(secondStore, secondObject, gpuPixels));
     CHECK(bytesMatch(gpuPixels, initial));
 
+    // Use the same capability probe and private pass sequence as Metal.
+    auto drain = [&] {
+        return firstStore.gpuCommand(IuwpDrawResident, 0, IUWP_GPU_CONTINUE_PASS, {}, 0, 0, {});
+    };
+    CHECK(drain() == 1);
+    const uint32_t dims[] = {width, height};
+    const auto scratch = firstStore.gpuCommand(IuwpAttachment, 80, 0,
+        {reinterpret_cast<const uint8_t*>(dims), sizeof dims}, 0, 0, {});
+    CHECK(scratch);
+    auto append = [&](Color color) {
+        return firstStore.gpuCommand(IuwpDrawResident, scratch, IUWP_GPU_CONTINUE_PASS | 2,
+                                     gpu_test::clearData(color), 0, 0, {});
+    };
+    CHECK(append(redColor) && append(greenColor));
+    CHECK(drain() == 1);
+    CHECK(readResident(firstStore, scratch, gpuPixels) && pixelsMatch(gpuPixels, greenColor));
+    CHECK(append(magentaColor));
+    CHECK(readResident(firstStore, scratch, gpuPixels) && pixelsMatch(gpuPixels, magentaColor));
+
     // A resident clear dirties the shared backing without immediately changing
     // the CPU mapping. Explicit Lock downloads through the real store trap.
+    CHECK(append(greenColor));
     CHECK(clearResident(firstStore, firstObject, redColor));
+    CHECK(readResident(secondStore, secondObject, gpuPixels) && pixelsMatch(gpuPixels, redColor));
+    CHECK(readResident(firstStore, scratch, gpuPixels) && pixelsMatch(gpuPixels, greenColor));
+    CHECK(firstStore.gpuCommand(IuwpRelease, scratch, 0, {}, 0, 0, {}));
     CHECK(bytesMatch({firstStore.view(firstId)->backing.get(), pixelBytes}, initial));
     CHECK(firstStore.trap(firstGuest, 2, firstId, 0, seedOutA) == 0);
     CHECK(firstGuest.seed(seedOutA) == 1);

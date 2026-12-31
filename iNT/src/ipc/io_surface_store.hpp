@@ -344,6 +344,9 @@ public:
         }
         auto it = attachments.find(a);
         if (it != attachments.end() && (op == IuwpDrawResident || op == IuwpWriteAspect || op == IuwpReadAspect)) {
+            // As with local targets, releasing the surface lock publishes the
+            // write. A continuation can still be pending in the client's group.
+            if (op == IuwpDrawResident && (b & IUWP_GPU_CONTINUE_PASS)) return 0;
             SurfaceLock lock(*it->second);
             if (!lock.h) return 0;
             auto result = graphics->command(q, data, pixels).result;
