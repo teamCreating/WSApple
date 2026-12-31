@@ -28,9 +28,13 @@ extern void os_unfair_lock_lock(uint32_t *), os_unfair_lock_unlock(uint32_t *);
 extern char *getenv(const char *);
 extern int snprintf(char *, size_t, const char *, ...);
 extern long write(int, const void *, size_t);
-static _Bool tracing, compressedTextures, batchPasses;
-#ifndef IUWP_SYSTEM_GPU
-static _Bool pipelineDrawables, probePassGroups;
+typedef enum { passesSeparate, passesProbe, passesGrouped } PassGrouping;
+static PassGrouping defaultGrouping;
+static _Bool tracing, compressedTextures;
+#ifdef IUWP_SYSTEM_GPU
+static _Bool pipelinePrivate;
+#else
+static _Bool pipelineDrawables;
 #endif
 // Bound each event independently so texture traffic cannot hide presentation.
 #define GPU_TRACE(limit, ...) do { \
@@ -961,12 +965,14 @@ extern int usleep(unsigned);
 @interface IUWPGPUQueue : NSObject {
 @public
     uint32_t lock;
-    _Bool groupPasses;
+    PassGrouping grouping;
+#ifdef IUWP_SYSTEM_GPU
+    _Bool checkedQueueing, supportsQueueing;
+#endif
 }
 @property(nonatomic, retain) id device, label;
 #ifdef IUWP_SYSTEM_GPU
-// QuartzCore configures these before the first commit. Submission itself
-// stays synchronous because the transport waits for GPU readback.
+// QuartzCore configures these before the first commit.
 @property(nonatomic, retain) id submissionQueue;
 // Retain QuartzCore's scheduling hints. The worker has one serial GPU queue.
 @property(nonatomic, getter=getGPUPriority) UInt GPUPriority;
@@ -974,12 +980,30 @@ extern int usleep(unsigned);
 #endif
 @property(nonatomic, retain) id completionQueue;
 @end
+
+static uint32_t drainResidentPasses(void) {
+    return iuwp_gpu_command((IuwpGpuRequest){.op=IuwpDrawResident, .b=IUWP_GPU_CONTINUE_PASS});
+}
+
+// Called before publishing the queue or under its commit lock. Older bridges
+// reject an empty drain, so they never see a continuation on a real draw.
+static _Bool canGroupPasses(IUWPGPUQueue *queue) {
+    if (!queue) return 0;
+    if (queue->grouping == passesProbe) {
+        queue->grouping = drainResidentPasses() == 1 ? passesGrouped : passesSeparate;
+        GPU_TRACE(4, "pass groups=%d\n", queue->grouping == passesGrouped);
+    }
+    return queue->grouping == passesGrouped;
+}
+
 // Encoders record operations in command order. The command buffer owns the
 // encoders, including the resources needed through synchronous submission.
 @interface IUWPGPUEncoder : NSObject {
 @public
     _Bool ended, invalid, keep;
-    _Bool queueLast, intermediate, groupPasses, appended;
+    _Bool queueLast, intermediate;
+    IUWPGPUQueue *executingQueue; // Borrowed under the commit lock.
+    enum { noResidentDraw, residentAppended, residentSubmitted } lastResidentDraw;
     uint32_t drawToken;
     IUWPGPUTexture *presentTarget; // Borrowed during synchronous execution only.
     id device;
@@ -1413,7 +1437,7 @@ _Static_assert(offsetof(DrawItem, arguments) - offsetof(DrawItem, state) == size
     IUWPGPUTexture *target, *depth, *stencil;
     UInt sampleCount;
     _Bool clearColor, clearDepth, clearStencil;
-    _Bool storeColor;
+    _Bool storeColor, samplesSurface, temporaryStages;
     uint32_t loadAction;
     IUWPGPUPipeline *pipeline;
     IUWPGPUTexture *textures[16];
@@ -1762,6 +1786,7 @@ static UInt bindingSize(StageBinding slot) {
             buf->stageEpoch = u->handle ? epoch : 0;
         } else {
             UInt size = bufLen - u->offset;
+            temporaryStages = 1;
             u->persistent = 0;
             u->uploadOffset = u->offset;
             u->handle = iuwp_gpu_command((IuwpGpuRequest){.op=IuwpStageBuffer,
@@ -1904,17 +1929,36 @@ static void writeDrawItems(uint8_t *out, DrawItem *first, DrawItem *stop, const 
     if (!payload) goto done;
     if (load == loadClear && !zeroLoad) memcpy(payload, &color, sizeof color);
     writeDrawItems(payload + sizeof color, first, stop, ds ? r : 0);
+#ifdef IUWP_SYSTEM_GPU
+    _Bool queued = queueLast && !stop && !target->surface && !samplesSurface &&
+                   !temporaryStages && !(ds && sampleCount > 1);
+    if (queued) {
+        // Query the host once under the queue lock. A legacy host rejects
+        // status without a ticket, before any real draw is submitted.
+        if (!executingQueue->checkedQueueing) {
+            executingQueue->supportsQueueing =
+                iuwp_gpu_command((IuwpGpuRequest){.op=IuwpDrawStatus}) == 1;
+            executingQueue->checkedQueueing = 1;
+        }
+        queued = executingQueue->supportsQueueing;
+    }
+#else
     _Bool queued = queueLast && !stop && target->layerDrawable;
-    // An intermediate write to the drawable need not produce a snapshot.
-    // Keep IOSurface publication synchronous across the shared GPU service.
-    _Bool append = groupPasses && (intermediate || stop) && !target->surface;
+#endif
+    // Other tasks can change a live IOSurface between commands. Finish its
+    // reads as well as its writes before returning from the GPU service.
+    // Releasing transient uploads or multisample depth also forces a flush.
+    // Submit on the last chunk so an error reaches the draw, not cleanup.
+    _Bool canContinue = stop || (intermediate && !temporaryStages && !(ds && sampleCount > 1));
+    _Bool append = canContinue && !target->surface && !samplesSurface &&
+                   canGroupPasses(executingQueue);
     uint32_t result = iuwp_gpu_command((IuwpGpuRequest){.op=queued ? IuwpDrawQueued : IuwpDrawResident,
         .a=target->attachment, .b=(count << 8) | load | (append ? IUWP_GPU_CONTINUE_PASS : 0),
         .data=(uintptr_t)payload, .length=bytes});
     if (queued && result > 1) drawToken = result;
-    if (append && result) appended = 1;
     status = !result;
     if (!status) {
+        lastResidentDraw = append ? residentAppended : residentSubmitted;
         target->resident |= colorAspect;
         target->dirty |= colorAspect;
         if (ds) {
@@ -1980,6 +2024,7 @@ done:
                 uint32_t handle = 0;
                 os_unfair_lock_lock(&src->lock);
                 if (src->surface) {
+                    samplesSurface = 1;
                     if (src->attachment && isResidentColor(src)) handle = src->attachment;
                 } else if (resident && src->attachment &&
                     (src->resident & colorAspect) && isResidentColor(src)) {
@@ -2557,14 +2602,23 @@ TRACE_MISSING_SELECTOR
     uint64_t epoch = __atomic_add_fetch(&stageEpochCounter, 1, __ATOMIC_RELAXED);
     for (UInt i = 0; state != failed && i < count; ++i) {
         IUWPGPUEncoder *encoder = [encoders objectAtIndex:i];
-#ifndef IUWP_SYSTEM_GPU
+#ifdef IUWP_SYSTEM_GPU
+        // Preserve synchronous handler delivery and resource ownership for
+        // unretained commands. Only the final private pass may run ahead.
+        encoder->queueLast = pipelinePrivate && i + 1 == count && !handlers && !scheduledHandlers &&
+                             _retainedReferences;
+#else
         encoder->queueLast = pipelineDrawables && i + 1 == count && (!handlers || _commandQueue.completionQueue);
         if (drawable && i + 1 == count) encoder->presentTarget = drawable.texture;
 #endif
-        encoder->groupPasses = _commandQueue->groupPasses;
+        encoder->executingQueue = _commandQueue;
         encoder->intermediate = i + 1 < count;
         int result = [encoder executeWithEpoch:epoch];
-        grouped |= encoder->appended;
+        encoder->executingQueue = 0;
+        // A successful terminal draw submits the entire preceding group,
+        // including earlier chunks of this encoder. A failed draw may not.
+        if (encoder->lastResidentDraw != noResidentDraw)
+            grouped = encoder->lastResidentDraw == residentAppended;
         encoder->presentTarget = 0;
         completionToken = encoder->drawToken;
         if (result) {
@@ -2574,10 +2628,9 @@ TRACE_MISSING_SELECTOR
     }
     // Empty, failed and blit-only tails may not issue a terminal render.
     // A queued final pass already owns the group until its ticket resolves.
-    if (grouped && !completionToken && !iuwp_gpu_command((IuwpGpuRequest){
-            .op=IuwpDrawResident, .b=IUWP_GPU_CONTINUE_PASS})) state = failed;
+    if (grouped && !completionToken && !drainResidentPasses()) state = failed;
 #ifdef IUWP_SYSTEM_GPU
-    if (state != failed) state = completed;
+    if (state != failed) state = completionToken ? scheduledState : completed;
     GPU_TRACE(12, "commit encoders=%lu drawable=0 status=%lu\n", count, state);
 #else
     if (state != failed) state = [drawable submit] ? failed : (completionToken ? scheduledState : completed);
@@ -2618,7 +2671,14 @@ TRACE_MISSING_SELECTOR
 - (UInt)status { return [self drawStatusWaiting:0]; }
 - (void)waitUntilCompleted { (void)[self drawStatusWaiting:1]; }
 - (void)waitUntilScheduled { (void)[self status]; }
-- (void)commitAndWaitUntilSubmitted { [self commit]; }
+- (void)commitAndWaitUntilSubmitted {
+    [self commit];
+#ifdef IUWP_SYSTEM_GPU
+    // A local worker ticket precedes broker submission. The synchronous
+    // bridge reports completion as the first confirmed submission boundary.
+    if (completionToken) [self waitUntilCompleted];
+#endif
+}
 - (void)dealloc {
     if (completionToken) iuwp_gpu_command((IuwpGpuRequest){.op=IuwpDrawRetire, .a=completionToken});
     [encoders release];
@@ -2695,17 +2755,22 @@ TRACE_MISSING_SELECTOR
     return sampler;
 }
 + (void)load {
+    const char *mode = getenv("IUWP_PIPELINED");
 #ifdef IUWP_SYSTEM_GPU
+    pipelinePrivate = !mode || (mode[0] == '1' && !mode[1]);
     const char *value = getenv("IUWP_GPU_TRACE");
 #else
-    const char *mode = getenv("IUWP_PIPELINED");
     pipelineDrawables = mode && mode[0] == '1' && !mode[1];
     const char *value = getenv("IUWP_TRACE");
 #endif
     const char *batch = getenv("IUWP_BATCH_PASSES");
-    batchPasses = batch && batch[0] == '1' && !batch[1];
-#ifndef IUWP_SYSTEM_GPU
-    probePassGroups = pipelineDrawables && !batch;
+    _Bool batchPasses = batch && batch[0] == '1' && !batch[1];
+#ifdef IUWP_SYSTEM_GPU
+    // Keep first-command connection lazy until a private pass can benefit.
+    defaultGrouping = (!batch || batchPasses) ? passesProbe : passesSeparate;
+#else
+    defaultGrouping = batchPasses ? passesGrouped :
+                      (pipelineDrawables && !batch ? passesProbe : passesSeparate);
 #endif
     const char *textures = getenv("IUWP_COMPRESSED_TEXTURES");
     compressedTextures = textures && textures[0] == '1' && !textures[1];
@@ -3046,14 +3111,10 @@ TRACE_MISSING_SELECTOR
     IUWPGPUQueue *queue = [IUWPGPUQueue new];
     if (!queue) return 0;
     queue.device = self;
-    queue->groupPasses = batchPasses;
+    queue->grouping = defaultGrouping;
 #ifndef IUWP_SYSTEM_GPU
-    // An empty drain is a no-op on an idle bridge. Older bridges reject
-    // this command, so never send them a continuation bit on a real draw.
-    if (probePassGroups)
-        queue->groupPasses = iuwp_gpu_command((IuwpGpuRequest){
-            .op=IuwpDrawResident, .b=IUWP_GPU_CONTINUE_PASS}) == 1;
-    GPU_TRACE(4, "pass groups=%d\n", queue->groupPasses);
+    if (queue->grouping == passesProbe) canGroupPasses(queue);
+    else GPU_TRACE(4, "pass groups=%d\n", queue->grouping == passesGrouped);
     if (pipelineDrawables)
         queue.completionQueue = [dispatch_queue_create("org.iuwp.metal.completion", 0) autorelease];
 #endif

@@ -77,6 +77,11 @@ try {
             if ($LASTEXITCODE) { throw 'IPA update failed.' }
         }
         $app = Start-LauncherCheck
+        $clock = (Wait-LauncherElement '使用兼容时钟').GetCurrentPattern([Windows.Automation.TogglePattern]::Pattern)
+        if ($clock.Current.ToggleState -ne 'Off') { throw 'Unexpected default system clock' }
+        $clock.Toggle()
+        if ($clock.Current.ToggleState -ne 'On') { throw 'Cannot enable the compatibility clock' }
+        $clock.Toggle()
         Invoke-LauncherButton '打开应用库'
         if ($Ipa) {
             [void](Wait-LauncherElement '卸载')
@@ -95,6 +100,9 @@ try {
         } else {
             [void](Wait-LauncherElement '还没有应用。选择可信的 IPA 开始安装。')
         }
+        # The list can render before the library refresh finishes. Wait
+        # for Work to re-enable settings before requesting window close.
+        [void](Wait-LauncherElement '系统设置')
         Write-Output 'Application library OK'
     }
 } finally {

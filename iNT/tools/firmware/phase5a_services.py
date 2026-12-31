@@ -11,6 +11,19 @@ DATABASE = "System/Library/xpc/launchd.plist"
 VERSION = "System/Library/CoreServices/SystemVersion.plist"
 ZONEINFO = "/usr/share/zoneinfo.default"
 DRIVERS = "System/Library/DriverExtensions"
+# Health and Reminders also ship wildcard web credentials that cannot be
+# represented on Windows. Extract their top-level files via phase5a.paths
+# and enumerate only their portable subtrees here.
+STOCK_TREES = tuple(f"private/var/staged_system_apps/{name}.app" for name in (
+    "AppleTV", "Books", "Calculator", "Camera", "Compass", "Contacts",
+    "FaceTime", "Fitness", "Games", "Home", "Journal", "Magnifier",
+    "Maps", "MobileCal", "MobileMail", "MobileSMS", "MobileStore", "MobileTimer",
+    "Music", "News", "Passbook", "Passwords", "Podcasts", "Preview",
+    "Stocks", "Tips", "VoiceMemos", "Weather",
+)) + tuple(f"private/var/staged_system_apps/{name}.app/{folder}"
+           for name in ("Health", "Reminders")
+           for folder in ("_CodeSignature", "PlugIns", "Metadata.appintents"))
+
 SERVICE_TREES = tuple(f"System/Library/{name}" for name in (
     "Accounts", "AppRemovalServices", "Audio/Plug-Ins", "BackBoard", "BulletinDistributor", "CacheDelete", "CoreDuet", "CoreServices",
     "DefaultsConfigurations", "DeviceConfiguration", "DuetActivityScheduler", "DuetExpertCenter",
@@ -52,6 +65,18 @@ SERVICE_TREES = tuple(f"System/Library/{name}" for name in (
 )
 
 
+def stock_files(listing):
+    files = set(service_tree_files(listing, STOCK_TREES))
+    # A partially populated bundle would make first-boot staging fail after
+    # the launcher has already published the system root.
+    for tree in STOCK_TREES:
+        if tree.endswith(".app"):
+            for name in (PurePosixPath(tree).stem, "Info.plist", "Assets.car", "_CodeSignature/CodeResources"):
+                if f"/{tree}/{name}" not in files:
+                    raise ValueError(f"Incomplete system application: {tree}/{name}")
+    return files
+
+
 def driver_plists(names):
     seen = set()
     for name in names:
@@ -63,10 +88,10 @@ def driver_plists(names):
         yield path
 
 
-def os_listing(args, directory, *options):
+def os_listing(args, directory, *options, volume='OS'):
     directories = [directory] if isinstance(directory, str) else directory
     listing = subprocess.run([str(args.extractor.resolve()), "-device", args.device, "-volume",
-                              "OS", *options, str(args.ipsw), *directories], capture_output=True, text=True,
+                              volume, *options, str(args.ipsw), *directories], capture_output=True, text=True,
                              encoding="utf-8", check=True)
     return listing.stdout.splitlines()
 
@@ -244,20 +269,23 @@ def resources(program):
                 yield str(parent / name)
 
 
-def safari_resources():
-    # AutoFillUI reads the mappings synchronously when UIKit prepares
-    # input. This bundle lives on OS, the Safari frameworks on SystemOS.
+SAFARI_TREES = (
+    "System/Library/Frameworks/SafariServices.framework",
+    "System/Library/Frameworks/WebKit.framework",
+    *(f"System/Library/PrivateFrameworks/{name}.framework" for name in (
+        "MobileSafari", "MobileSafariUI", "SafariSharedUI", "SafariCore",
+        "SafariShared", "WebBookmarks", "SafariFoundation")),
+)
+
+
+def safari_resources(args):
+    # UIKit reads AutoFill mappings from OS even before Safari starts.
     for filename in ("ABAutoCompleteMappings.plist", "Localizable.loctable", "Assets.car"):
         yield f"/System/Library/PrivateFrameworks/AutoFillUI.framework/{filename}"
-    for name in ("MobileSafari", "MobileSafariUI", "SafariSharedUI", "SafariCore",
-                 "SafariShared", "WebBookmarks", "SafariFoundation", "SafariServices"):
-        collection = "Frameworks" if name == "SafariServices" else "PrivateFrameworks"
-        base = f"/System/Library/{collection}/{name}.framework"
-        if name in ("MobileSafari", "SafariSharedUI", "SafariCore", "SafariServices"):
-            yield f"{base}/Assets.car"
-        for language in ("en", "zh_CN"):
-            for filename in ("Localizable.strings", "Localizable.stringsdict"):
-                yield f"{base}/{language}.lproj/{filename}"
+    # Discover localized tables, toolbar presets and WebKit scripts on the
+    # overlay. Keep guest paths unprefixed so OS files retain precedence.
+    listing = os_listing(args, SAFARI_TREES, "-list-files", volume="Cryptex1,SystemOS")
+    yield from service_tree_files(listing, SAFARI_TREES)
 
 
 def supporting_files(paths):
@@ -381,7 +409,11 @@ def populate(args):
             print(f"{group} model resources: {len(models)}")
             metadata.update(models)
         metadata.update(driver_resources(args))
-        metadata.update(safari_resources())
+        metadata.update(safari_resources(args))
+        stock = stock_files(os_listing(args, STOCK_TREES, "-list-files"))
+        for (_, mount), pending in missing_files(root, stock).items():
+            extract(args, "OS", root / mount, sorted(pending), required=True)
+        print(f"System application files: {len(stock)}")
         # The framework also contains volume tables for other device families.
         # Include its shared policies and only the D27 subtree on d27ap.
         media = "System/Library/PrivateFrameworks/MediaExperience.framework"

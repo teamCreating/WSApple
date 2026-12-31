@@ -163,6 +163,7 @@ bool readSharedD3D11(const iuwp::Frame& frame, std::vector<uint8_t>& pixels) {
         std::fprintf(stderr, "system_gpu: staging texture creation failed: 0x%08lx\n", hr);
         return false;
     }
+    CHECK(iuwp::waitSharedProducer(device.Get(), context.Get(), frame.sharedFenceHandle.get(), frame.producerValue));
     context->CopyResource(copy.Get(), shared.Get());
 
     D3D11_MAPPED_SUBRESOURCE mapped{};
@@ -171,13 +172,13 @@ bool readSharedD3D11(const iuwp::Frame& frame, std::vector<uint8_t>& pixels) {
         std::fprintf(stderr, "system_gpu: staging map failed: 0x%08lx\n", hr);
         return false;
     }
-    const bool pitchOk = mapped.RowPitch >= rowBytes && mapped.pData != nullptr;
+    const auto row = size_t(frame.width) * 4;
+    const bool pitchOk = mapped.RowPitch >= row && mapped.pData != nullptr;
     if (pitchOk) {
-        pixels.resize(pixelBytes);
-        for (uint32_t y = 0; y < height; ++y)
-            std::memcpy(pixels.data() + size_t(y) * rowBytes,
-                        static_cast<const uint8_t*>(mapped.pData) + size_t(y) * mapped.RowPitch,
-                        rowBytes);
+        pixels.resize(row * frame.height);
+        for (uint32_t y = 0; y < frame.height; ++y)
+            std::memcpy(pixels.data() + y * row,
+                        static_cast<const uint8_t*>(mapped.pData) + size_t(y) * mapped.RowPitch, row);
     }
     context->Unmap(copy.Get(), 0);
     CHECK(pitchOk);
@@ -198,6 +199,13 @@ bool takeAndCheck(gpu::Worker& worker, uint64_t ticket, Color color) {
 }
 
 bool testMalformed(gpu::Worker& worker, gpu::Client& firstClient, uint32_t object, uint64_t key) {
+    gpu::Request capture{gpu::acquire, 0, 0, width, height};
+    capture.key = key;
+    capture.queueWait = true;
+    CHECK(!capture.valid());
+    gpu::Request newSurface{gpu::createSurface, 0, 0, width, height};
+    newSurface.key = key;
+    CHECK(!newSurface.valid());
     // Requests rejected by local validation never enter the worker mailbox.
     CHECK(worker.channel->call(gpu::Request{}).result == 0);
 
@@ -312,6 +320,23 @@ bool runTest() {
         auto id = demand.id;
         demand.command({IuwpRelease, object});
         CHECK(id == demand.id && !unused.id);
+    }
+    {
+        gpu::Client demand(worker.channel, gpu::Client::Start::firstCommand);
+        CHECK(!demand.command({IuwpRelease, 123}).result && demand.id);
+        auto id = demand.id;
+        const uint32_t dims[] = {width, height};
+        std::array<uint32_t, gpu::PrivateResources::limit + 1> targets{};
+        for (auto& target : targets) {
+            target = demand.command({IuwpAttachment, 80},
+                {reinterpret_cast<const uint8_t*>(dims), sizeof dims}).result;
+            CHECK(target && demand.id == id);
+        }
+        // Filling the retirement batch must make progress on the next release.
+        for (auto target : targets) CHECK(demand.command({IuwpRelease, target}).result);
+        CHECK(worker.channel->box().releaseCount == gpu::PrivateResources::limit);
+        CHECK(!demand.command({IuwpRelease, targets.front()}).result);
+        CHECK(!demand.command({IuwpRelease, targets.back()}).result);
     }
     // A view changes shader colour conversion, never the backing bytes.
     for (bool srgbFirst : {false, true}) {
@@ -429,6 +454,62 @@ bool runTest() {
     redeemed.height = height;
     redeemed.gpuTicket = secondTicket;
     CHECK(!worker.take(redeemed));
+
+    // Keep all display leases alive, as if the flip chain had not yet
+    // retired. Exhaustion must produce an independent one-shot frame.
+    worker.channel->box().scanout = true;
+    CHECK(takeAndCheck(worker, snapshot(firstClient, key), firstColor));
+    auto take = [&](iuwp::Frame& frame) {
+        frame.width = width;
+        frame.height = height;
+        frame.gpuTicket = snapshot(firstClient, key);
+        return worker.take(frame);
+    };
+    std::array<iuwp::Frame, gpu::scanoutSlots> held{};
+    for (auto& frame : held) {
+        CHECK(take(frame));
+        CHECK(frame.allowSharedReuse && frame.allowSharedReuse->load());
+    }
+    CHECK(clear(firstClient, firstObject, thirdColor));
+    iuwp::Frame overflow{};
+    CHECK(take(overflow) && !overflow.allowSharedReuse);
+    std::vector<uint8_t> pixels;
+    CHECK(readSharedD3D11(overflow, pixels) && pixelsMatch(pixels, thirdColor));
+    auto retired = held.front().sharedTexture.get();
+    held.front() = {};
+    // The next successful acquire advertises newly available slots.
+    CHECK(takeAndCheck(worker, snapshot(firstClient, key), thirdColor));
+    iuwp::Frame recycled{};
+    CHECK(take(recycled) && recycled.sharedTexture.get() == retired);
+    CHECK(readSharedD3D11(recycled, pixels) && pixelsMatch(pixels, thirdColor));
+    for (size_t i = 1; i < held.size(); ++i)
+        CHECK(readSharedD3D11(held[i], pixels) && pixelsMatch(pixels, firstColor));
+    // Rotate with only one available slot. Its old import must be replaced
+    // while every other lease remains usable at the original dimensions.
+    recycled.sharedTexture.reset();
+    CHECK(takeAndCheck(worker, snapshot(firstClient, key), thirdColor));
+    const auto rotated = firstClient.command({IuwpSurfaceAttachment, 0, 0, height, width});
+    CHECK(rotated.result && rotated.value && clear(firstClient, rotated.result, secondColor));
+    gpu::Request rotatedCopy{gpu::snapshot, 0, 0, height, width};
+    rotatedCopy.key = rotated.value;
+    iuwp::Frame portrait{};
+    portrait.width = height;
+    portrait.height = width;
+    portrait.gpuTicket = firstClient.command(rotatedCopy).value;
+    const auto timelineValue = portrait.gpuTicket;
+    CHECK(worker.take(portrait, nullptr, gpu::Worker::Consumer::presentation));
+    CHECK(portrait.allowSharedReuse);
+    CHECK(portrait.producerValue == (portrait.sharedFenceHandle ? timelineValue : 0));
+    CHECK(readSharedD3D11(portrait, pixels) && pixelsMatch(pixels, secondColor));
+    CHECK(readSharedD3D11(held.back(), pixels) && pixelsMatch(pixels, firstColor));
+    CHECK(firstClient.command({IuwpRelease, rotated.result}).result);
+    // A compositor without a retirement fence permanently vetoes reuse.
+    CHECK(recycled.allowSharedReuse);
+    recycled.allowSharedReuse->store(false);
+    held = {};
+    CHECK(takeAndCheck(worker, snapshot(firstClient, key), thirdColor));
+    iuwp::Frame fallback{};
+    CHECK(take(fallback) && !fallback.allowSharedReuse);
     return true;
 }
 

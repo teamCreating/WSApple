@@ -15,12 +15,14 @@ inline int runWorker(int argc, wchar_t** argv) {
         Channel channel(handles);
         auto& box = channel.box();
         Broker broker(systemBridgePath(), box);
-        if (!SetEvent(channel.replyEvent())) return 125;
-        while (WaitForSingleObject(channel.requestEvent(), INFINITE) == WAIT_OBJECT_0) {
-            bool quit = box.request.op == stop;
-            box.reply = quit ? Reply{1} : broker.dispatch(box);
-            if (!SetEvent(channel.replyEvent())) return 125;
-            if (quit) return 0;
+        // The first signal completes startup. Subsequent signals publish
+        // the reply before waiting for the next serialized request.
+        while (SignalObjectAndWait(channel.replyEvent(), channel.requestEvent(), INFINITE, FALSE) == WAIT_OBJECT_0) {
+            if (box.request.op == stop) {
+                box.reply = {1};
+                return SetEvent(channel.replyEvent()) ? 0 : 125;
+            }
+            box.reply = broker.dispatch(box);
         }
     } catch (const std::exception& e) { std::fprintf(stderr, "gpu-host: %s\n", e.what()); }
     return 125;
@@ -28,7 +30,17 @@ inline int runWorker(int argc, wchar_t** argv) {
 
 class Worker {
     Handle job{CreateJobObjectW(nullptr, nullptr)}, process;
+    std::array<std::shared_ptr<void>, scanoutSlots> imports;
+    std::array<uint64_t, scanoutSlots> generations{};
+    std::shared_ptr<void> timeline;
+    std::shared_ptr<std::atomic_bool> reusable = std::make_shared<std::atomic_bool>(true);
     static void check(bool ok) { if (!ok) throw std::runtime_error("cannot start GPU worker"); }
+    std::shared_ptr<void> duplicate(uintptr_t remote) const {
+        HANDLE local = nullptr;
+        if (!DuplicateHandle(process.get(), reinterpret_cast<HANDLE>(remote), GetCurrentProcess(),
+                             &local, 0, FALSE, DUPLICATE_SAME_ACCESS)) return {};
+        return {local, Close{}};
+    }
 public:
     std::shared_ptr<Channel> channel = std::make_shared<Channel>();
     Worker() {
@@ -63,6 +75,7 @@ public:
         process.reset(pi.hProcess);
         HANDLE wait[] = {channel->replyEvent(), pi.hProcess};
         check(WaitForMultipleObjects(2, wait, FALSE, 30000) == WAIT_OBJECT_0 && channel->box().luid);
+        if (channel->box().sharedFence) timeline = duplicate(channel->box().sharedFence);
     }
     // Exercise the real clear/readback path before the burst of daemon
     // launches. The probe owns no presentation ticket or guest resources.
@@ -74,7 +87,8 @@ public:
                                     {reinterpret_cast<const uint8_t*>(&color), sizeof color}, pixel);
         return result.result && pixel == std::array<uint8_t, 4>{0, 0, 255, 255};
     }
-    bool take(Frame& frame, Frame* capture = nullptr) {
+    enum class Consumer { synchronous, presentation };
+    bool take(Frame& frame, Frame* capture = nullptr, Consumer consumer = Consumer::synchronous) {
         Request request{acquire};
         request.key = frame.gpuTicket;
         if (capture) {
@@ -86,11 +100,27 @@ public:
             capture->boot = frame.boot;
             capture->bgra.resize(request.bytes());
         }
-        auto h = channel->call(request, {}, capture ? std::span(capture->bgra) : std::span<uint8_t>{}).value;
-        HANDLE local = nullptr;
-        if (!h || !DuplicateHandle(process.get(), reinterpret_cast<HANDLE>(h), GetCurrentProcess(),
-                                    &local, 0, FALSE, DUPLICATE_SAME_ACCESS)) return false;
-        frame.sharedTexture.reset(local, Close{});
+        // Only the panel reader issues acquire requests. A displayed frame
+        // and each D3D12 flight hold a lease through fence retirement.
+        for (unsigned i = 0; i < imports.size(); ++i)
+            if (imports[i].use_count() <= 1) request.freeSlots |= 1u << i;
+        if (!channel->box().scanout || !reusable->load()) request.freeSlots = 0;
+        else request.queueWait = consumer == Consumer::presentation && !capture && timeline;
+        auto reply = channel->call(request, {}, capture ? std::span(capture->bgra) : std::span<uint8_t>{});
+        if (!reply.value || reply.slot > imports.size()) return false;
+        std::shared_ptr<void> transient;
+        auto& owner = reply.slot ? imports[reply.slot - 1] : transient;
+        if (owner.use_count() > 1) return false;
+        if (!owner || (reply.slot && generations[reply.slot - 1] != reply.generation)) {
+            auto imported = duplicate(reply.value);
+            if (!imported) return false;
+            owner = std::move(imported);
+            if (reply.slot) generations[reply.slot - 1] = reply.generation;
+        }
+        frame.sharedFenceHandle = request.queueWait ? timeline : nullptr;
+        frame.producerValue = request.queueWait ? request.key : 0;
+        frame.sharedTexture = owner;
+        frame.allowSharedReuse = reply.slot ? reusable : nullptr;
         frame.adapterLuid = channel->box().luid;
         frame.gpuTicket = 0;
         return true;

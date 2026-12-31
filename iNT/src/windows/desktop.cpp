@@ -579,6 +579,7 @@ struct Desktop {
         if (!ids.empty()) {
             endPreview();
             for (auto id : ids) pointers.push(IUWP_POINTER_CANCEL, id);
+            if (boot && boot->inputReady) boot->inputReady();
         }
         if (GetCapture() == window) ReleaseCapture();
     }
@@ -654,6 +655,7 @@ struct Desktop {
         if (!ClientToScreen(window, &origin)) return cancelContact();
         OffsetRect(&r, origin.x, origin.y);
         if (auto change = windowPointer(pointers, r, message, flags, location, GetPointerInfoHistory)) {
+            if (boot && boot->inputReady) boot->inputReady();
             highSurrogate = 0;
             if (change->phase == IUWP_POINTER_CANCEL || pointers.activeContacts().size() > 1) endPreview();
             else if (!boot) preview(change->phase, change->point);
@@ -678,6 +680,7 @@ struct Desktop {
         }
         auto phase = press ? IUWP_POINTER_DOWN : message == WM_LBUTTONUP ? IUWP_POINTER_UP : IUWP_POINTER_MOVE;
         bool accepted = pointers.push(phase, 1, *p);
+        if (accepted && boot && boot->inputReady) boot->inputReady();
         if (accepted && !boot) preview(phase, *p);
         if (!accepted || phase == IUWP_POINTER_UP) ReleaseCapture();
     }

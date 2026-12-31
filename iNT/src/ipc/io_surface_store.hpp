@@ -119,6 +119,11 @@ private:
         }
         ~SurfaceLock() { if (h) InterlockedExchange(&h->lock, 0); }
     };
+    static gpu::Reply transferPixels(gpu::Client& client, gpu::Request q, Header& h) {
+        const auto& p = h.layout;
+        auto pixels = reinterpret_cast<uint8_t*>(&h) + 2 * page + p.offset;
+        return client.command(q, {}, {pixels, p.allocSize - p.offset}, p.stride);
+    }
     // Called with the host-only section lock. Only explicit CPU accesses and
     // the initial CPU contents need a transfer; resident draws stay on the GPU.
     bool transfer(Header& h, bool upload) const {
@@ -128,8 +133,7 @@ private:
         const auto& p = h.layout;
         gpu::Request q{upload ? gpu::upload : gpu::download, 0, 0, p.width, p.height};
         q.key = h.gpuKey;
-        auto pixels = reinterpret_cast<uint8_t*>(&h) + 2 * page + p.offset;
-        if (!client->command(q, {}, {pixels, p.allocSize - p.offset}, p.stride).result) return false;
+        if (!transferPixels(*client, q, h).result) return false;
         h.gpuDirty = false;
         return true;
     }
@@ -317,7 +321,7 @@ public:
     }
     uint32_t gpuCommand(uint32_t op, uint32_t a, uint32_t b, std::span<const uint8_t> data,
                         uint32_t w, uint32_t h, std::span<uint8_t> pixels) {
-        if (!graphics || !op || (op > IuwpSurfaceAttachment && op != IuwpDispatch)) return 0;
+        if (!graphics || !op || op > IuwpDispatch) return 0;
         gpu::Request q{op, a, b, w, h};
         if (op == IuwpSurfaceAttachment) {
             if ((b && b != IUWP_GPU_SURFACE_SRGB) || !data.empty() || !pixels.empty() ||
@@ -329,21 +333,24 @@ public:
             // Never forward a task-local ID as a broker key or NT handle.
             q.a = 0;
             q.key = lock.h->gpuKey;
-            auto r = graphics->command(q);
+            // Publish a new key only after the broker has uploaded the initial
+            // pixels. Another task binding that key must never re-upload them.
+            if (!q.key) q.op = gpu::createSurface;
+            auto r = q.key ? graphics->command(q) : transferPixels(*graphics, q, *lock.h);
             if (!r.result || !r.value) return 0;
             if (!q.key) {
                 lock.h->gpuKey = r.value;
-                if (!transfer(*lock.h, true)) {
-                    lock.h->gpuKey = 0;
-                    graphics->command({IuwpRelease, r.result});
-                    return 0;
-                }
+                lock.h->gpuDirty = false;
             }
             attachments.emplace(r.result, std::move(backing));
             return r.result;
         }
         auto it = attachments.find(a);
+        if (it != attachments.end() && op == IuwpDrawQueued) return 0;
         if (it != attachments.end() && (op == IuwpDrawResident || op == IuwpWriteAspect || op == IuwpReadAspect)) {
+            // As with local targets, releasing the surface lock publishes the
+            // write. A continuation can still be pending in the client's group.
+            if (op == IuwpDrawResident && (b & IUWP_GPU_CONTINUE_PASS)) return 0;
             SurfaceLock lock(*it->second);
             if (!lock.h) return 0;
             auto result = graphics->command(q, data, pixels).result;

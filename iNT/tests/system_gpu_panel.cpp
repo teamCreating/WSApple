@@ -264,6 +264,7 @@ bool readSharedD3D11(const iuwp::Frame& frame, std::vector<uint8_t>& pixels) {
     gpu::ComPtr<ID3D11Texture2D> copy;
     hr = device->CreateTexture2D(&staging, nullptr, copy.GetAddressOf());
     if (FAILED(hr)) return false;
+    CHECK(iuwp::waitSharedProducer(device.Get(), context.Get(), frame.sharedFenceHandle.get(), frame.producerValue));
     context->CopyResource(copy.Get(), shared.Get());
     D3D11_MAPPED_SUBRESOURCE mapped{};
     hr = context->Map(copy.Get(), 0, D3D11_MAP_READ, 0, &mapped);
@@ -498,13 +499,63 @@ bool runTest() {
         IuwpSurfaceAttachment, secondId, 0, {}, width, height, {});
     CHECK(firstObject != 0);
     CHECK(secondObject != 0);
+    // A shared target must never be published as an unfinished pass.
+    const auto green = gpu_test::clearData(greenColor);
+    CHECK(!firstStore.gpuCommand(IuwpDrawResident, firstObject, IUWP_GPU_CONTINUE_PASS | 2,
+                                 green, 0, 0, {}));
+    CHECK(!firstStore.gpuCommand(IuwpDrawQueued, firstObject, 2, green, 0, 0, {}));
     std::vector<uint8_t> gpuPixels;
     CHECK(readResident(secondStore, secondObject, gpuPixels));
     CHECK(bytesMatch(gpuPixels, initial));
 
+    // Use the same capability probe and private pass sequence as Metal.
+    auto drain = [&] {
+        return firstStore.gpuCommand(IuwpDrawResident, 0, IUWP_GPU_CONTINUE_PASS, {}, 0, 0, {});
+    };
+    CHECK(drain() == 1);
+    const uint32_t dims[] = {width, height};
+    const auto scratch = firstStore.gpuCommand(IuwpAttachment, 80, 0,
+        {reinterpret_cast<const uint8_t*>(dims), sizeof dims}, 0, 0, {});
+    CHECK(scratch);
+    CHECK(firstStore.gpuCommand(IuwpDrawStatus, 0, 0, {}, 0, 0, {}) == 1);
+    const auto token = firstStore.gpuCommand(IuwpDrawQueued, scratch, 2, green, 0, 0, {});
+    CHECK(token > 1);
+    CHECK(!secondStore.gpuCommand(IuwpDrawStatus, token, 0, {}, 0, 0, {}));
+    auto status = firstStore.gpuCommand(IuwpDrawStatus, token, 0, {}, 0, 0, {});
+    CHECK(status == 1 || status == 2);
+    // Readback is a client barrier even without an explicit ticket wait.
+    CHECK(readResident(firstStore, scratch, gpuPixels) && pixelsMatch(gpuPixels, greenColor));
+    CHECK(firstStore.gpuCommand(IuwpDrawStatus, token, 1, {}, 0, 0, {}) == 1);
+    CHECK(firstStore.gpuCommand(IuwpDrawRetire, token, 0, {}, 0, 0, {}));
+    CHECK(!firstStore.gpuCommand(IuwpDrawStatus, token, 0, {}, 0, 0, {}));
+    const auto rejected = firstStore.gpuCommand(IuwpDrawQueued, scratch, 2,
+                                                std::span(green).first(1), 0, 0, {});
+    CHECK(rejected > 1);
+    CHECK(!firstStore.gpuCommand(IuwpDrawStatus, rejected, 1, {}, 0, 0, {}));
+    CHECK(firstStore.gpuCommand(IuwpDrawRetire, rejected, 0, {}, 0, 0, {}));
+    auto append = [&](Color color) {
+        return firstStore.gpuCommand(IuwpDrawResident, scratch, IUWP_GPU_CONTINUE_PASS | 2,
+                                     gpu_test::clearData(color), 0, 0, {});
+    };
+    CHECK(append(redColor) && append(greenColor));
+    CHECK(drain() == 1);
+    CHECK(readResident(firstStore, scratch, gpuPixels) && pixelsMatch(gpuPixels, greenColor));
+    CHECK(append(magentaColor));
+    CHECK(readResident(firstStore, scratch, gpuPixels) && pixelsMatch(gpuPixels, magentaColor));
+
     // A resident clear dirties the shared backing without immediately changing
     // the CPU mapping. Explicit Lock downloads through the real store trap.
+    CHECK(append(greenColor));
     CHECK(clearResident(firstStore, firstObject, redColor));
+    CHECK(readResident(secondStore, secondObject, gpuPixels) && pixelsMatch(gpuPixels, redColor));
+    CHECK(readResident(firstStore, scratch, gpuPixels) && pixelsMatch(gpuPixels, greenColor));
+    const auto finalDraw = firstStore.gpuCommand(IuwpDrawQueued, scratch, 2, green, 0, 0, {});
+    CHECK(finalDraw > 1);
+    CHECK(firstStore.gpuCommand(IuwpRelease, scratch, 0, {}, 0, 0, {}));
+    CHECK(!firstStore.gpuCommand(IuwpDrawQueued, scratch, 2, green, 0, 0, {}));
+    CHECK(firstStore.gpuCommand(IuwpDrawStatus, finalDraw, 1, {}, 0, 0, {}) == 1);
+    CHECK(firstStore.gpuCommand(IuwpDrawRetire, finalDraw, 0, {}, 0, 0, {}));
+    CHECK(!firstStore.gpuCommand(IuwpRelease, scratch, 0, {}, 0, 0, {}));
     CHECK(bytesMatch({firstStore.view(firstId)->backing.get(), pixelBytes}, initial));
     CHECK(firstStore.trap(firstGuest, 2, firstId, 0, seedOutA) == 0);
     CHECK(firstGuest.seed(seedOutA) == 1);
@@ -572,7 +623,8 @@ bool runTest() {
     CHECK(!panel.take(taken, shown));
 
     iuwp::Frame evidence{};
-    CHECK(worker.take(taken, &evidence));
+    CHECK(worker.take(taken, &evidence, gpu::Worker::Consumer::presentation));
+    CHECK(!taken.sharedFenceHandle && !taken.producerValue);
     CHECK(taken.bgra.empty() && evidence.boot.sequence == shown.sequence);
     CHECK(pixelsMatch(evidence.bgra, greenColor));
     CHECK(!evidence.variedBootRGB());
@@ -618,7 +670,8 @@ bool runTest() {
     returned.width = width;
     returned.height = height;
     returned.gpuTicket = returnTicket;
-    CHECK(worker.take(returned));
+    CHECK(worker.take(returned, nullptr, gpu::Worker::Consumer::presentation));
+    CHECK(returned.producerValue == (returned.sharedFenceHandle ? returnTicket : 0));
     CHECK(returned.gpuTicket == 0);
     CHECK(returned.adapterLuid == worker.channel->box().luid);
     iuwp::Frame returnedFrame = returned;
