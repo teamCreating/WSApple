@@ -1289,7 +1289,10 @@ void pollShared(uint32_t requested = 0) {
         if (session.bootSession() && sender) {
             audit = session.lastBootAudit();
             if (!audit.pid || !audit.version) throw std::runtime_error("missing audit identity on private boot message");
-            if (id == 0x40000000) ++bootRequestCount;
+            if (id == 0x40000000) {
+                ++bootRequestCount;
+                if (onBootRequest) onBootRequest();
+            }
         }
         if (trace)
             std::fprintf(stderr, " ipc=recv port=%x id=%x size=%u kr=0 sender=%u ", name, id, size, sender);

@@ -5420,3 +5420,13 @@ Verified WinUI first run and logo persistence for unpackaged builds, temporarily
 
 MSIX SHA-256 2353698c4f178969a6c47a5ec95c28f97f6e1c9048c6671e3f244041351d5695
 Public certificate SHA-256 0b058bf750a28989a81f538f4d96d3ffa706c9ab6fe27e215e01d822bb247499
+
+## 2026-12-31 22:30:41 +08:00 | Phase 5A Perf 3
+
+Hooked the existing audited synchronous boot request counter. Eligible platform services with ordinary roles on normal host threads receive a 16 ms priority burst, followed by a cooldown of the same length. More requests cannot extend the burst. The existing clock check expires it, and idle, suspension and destruction restore normal priority. The clock poll is cooperative, so long host calls can delay expiry. Service admission, guest scheduling policy and existing critical roles are unchanged.
+
+Compared this branch with 94d840c in separate x64 release builds on Windows. Each 24C69 run used a fresh copy of the same stopped data volume with 9,357 live owner records rebound, 192 slots, idle exit, clock divisor 3, network off and a 390x844@3 GPU window. Used the first launchd clock and the 64th metric-spawn timestamp, converted from guest ticks. Took the first host sample at or beyond that launch and closed the window about three seconds later. Both runs exited cleanly. This single pair measures early startup only. All 39 ARM64 runtime tests passed on both builds.
+
+Ran B then A. The baseline reached the marker in 20.339 seconds and the candidate in 23.020 seconds. Both samples had 64 spawns and 47 live hosts. Private commit was 4,344.85 and 4,567.07 MiB respectively. This pair regressed on both measures.
+
+Ran tests/request_priority.cpp five times, alternating priority modes on one logical CPU with three competing threads. The test checks expiry, cooldown and restoration. With 250 samples per arm the median synthetic work duration was 1.745 ms on A and 1.710 ms on B. P95 was 11.549 and 4.424 ms respectively. A smaller 50-sample trial showed a reversal, with P95 of 8.536 and 10.786 ms. This workload isolates the Windows scheduling primitive and does not measure end-to-end IPC latency. Keep this experimental until repeated boots and direct client-response measurements support adoption.

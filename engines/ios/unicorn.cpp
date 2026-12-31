@@ -501,6 +501,7 @@ class Engine final : public Memory {
                     return;
                 }
                 engine.nextChildCheck = now + std::chrono::milliseconds(1);
+                engine.process.pollRequestPriority(now);
                 if (now >= engine.nextBootSample) {
                     engine.nextBootSample = now + std::chrono::seconds(5);
                     engine.recordBootSample();

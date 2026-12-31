@@ -13,6 +13,7 @@
 #include "../security/codesign.hpp"
 #include "../security/lwcr.hpp"
 #include "system_process.hpp"
+#include "request_priority.hpp"
 #include "launchd_registration.hpp"
 #include "proc_info.hpp"
 #include "../security/detached_signing.hpp"
@@ -172,6 +173,7 @@ class Process {
     bool foregroundApplication = false;
     bool cpuHeadroom = false;
     system_process::IdleWorkingSet idleWorkingSet;
+    system_process::RequestPriority requestPriority;
     uint64_t nextCoalition = 2; // COALITION_ID_KERNEL is reserved.
     std::filesystem::path processRoot;
     const Mounts* application = nullptr;
@@ -4629,6 +4631,7 @@ public:
     }
     void profileRenames(bool enabled) { measureRename = enabled; }
     const mutations::RenameTiming& renameTiming() const { return lastRename; }
+    void pollRequestPriority(std::chrono::steady_clock::time_point now) { requestPriority.poll(now); }
     bool bootCpuHeadroomEnabled() const { return cpuHeadroom; }
     system_process::BootRole bootRole() const {
         using Role = system_process::BootRole;
@@ -4685,6 +4688,7 @@ public:
     void waitWhileSuspended(std::chrono::steady_clock::time_point deadline, bool cancellable) {
         using namespace std::chrono;
         if (!isSuspended()) return;
+        requestPriority.release();
         // Register first, then recheck both persistent predicates. A resume
         // or grant before CreateEvent is visible even if no handle existed.
         auto event = children->suspensionEvent(ports.selfPid);
@@ -4716,6 +4720,7 @@ public:
                       std::chrono::steady_clock::time_point beforeWorkTimers = std::chrono::steady_clock::time_point::min()) {
         using namespace std::chrono;
         auto now = steady_clock::now();
+        requestPriority.release();
         const bool awaitingCritical = children && children->awaitingCriticalExit();
         if (auto fatal = criticalChildExit()) throw fatal->failure();
         if (idleExit && lastIdleRequests != ports.bootRequests() && children->idroidJetsamEnabled()) {
@@ -5284,6 +5289,12 @@ public:
                 if (children && children->limit() > 64 && paths.systemParent == 1 && !foregroundApplication &&
                     idleWorkingSet.role != system_process::BootRole::display)
                     ports.enableIdleBootPolling();
+                if (children && children->limit() > 64 && paths.systemParent == 1 &&
+                    paths.systemService && !paths.signing.serviceProxy && !paths.systemApplication &&
+                    !foregroundApplication && idleWorkingSet.role == system_process::BootRole::ordinary &&
+                    (paths.signing.flags & codesign::bootStatusPlatform)) {
+                    ports.onBootRequest = [this] { requestPriority.request(std::chrono::steady_clock::now()); };
+                }
                 if (system_process::bootMetrics() && idleWorkingSet.role == system_process::BootRole::launchServices)
                     manifestSamples.emplace();
                 if ((ports.trace || system_process::bootMetrics()) && paths.systemPid)

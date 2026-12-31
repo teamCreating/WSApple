@@ -2499,6 +2499,7 @@ public:
     HANDLE messageEvent() const {
         return sessionPoll == Clock::time_point::max() ? nullptr : session.wakeEvent();
     }
+    std::function<void()> onBootRequest;
     uint64_t bootRequests() const { return bootRequestCount; }
     void enableIdleBootPolling() { idleBootPolling = true; }
     bool idleBootWorker() const { return idleBootPolling && !activeCadence.enabled; }
