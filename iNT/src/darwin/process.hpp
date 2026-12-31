@@ -656,10 +656,10 @@ class Process {
         if (q.capacity != sizeof result || !q.length || q.length > 0x4000) return {EINVAL_, true};
         std::vector<uint8_t> input(q.length);
         if (!copyIn(q.constraint, input.data(), input.size())) return {EFAULT_, true};
-        auto key = codesign::lwcrEntitlementExistsKey(input);
+        auto requirement = codesign::entitlementRequirement(input);
         const auto& k = ports.kernel;
         const auto self = BootAudit{ports.selfPid, k.uid, k.gid, k.auditVersion};
-        if (key && k.auditVersion && processSigning && (processSigning->flags & codesign::bootStatusPlatform)) {
+        if (requirement && k.auditVersion && processSigning && (processSigning->flags & codesign::bootStatusPlatform)) {
             system_process::QueryIdentity identity;
             bool verified = false;
             if (q.token == self.token()) {
@@ -672,12 +672,12 @@ class Process {
                                                              SigningQuery::derEntitlements, identity);
             }
             if (verified && !identity.derEntitlementsError)
-                result.code = codesign::matchEntitlementExists(identity.derEntitlements, *key);
+                result.code = codesign::matchEntitlements(identity.derEntitlements, *requirement);
         }
         if (result.code == ConstraintResult::invalid)
             std::strcpy(result.reason, "Unverified identity or unsupported requirement");
         if (ports.trace) std::fprintf(stderr, " constraint-pid=%u version=%u supported=%d result=%u",
-            q.token[5], q.token[7], int(key.has_value()), uint32_t(result.code));
+            q.token[5], q.token[7], int(requirement.has_value()), uint32_t(result.code));
         return copyOut(q.output, &result, sizeof result) ? Result{0} : Result{EFAULT_, true};
     }
 

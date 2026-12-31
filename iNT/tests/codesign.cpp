@@ -1691,32 +1691,87 @@ static bool checkPeerRequirement() {
         0x30,20, 12,6,'$','q','u','e','r','y', 0x30,10, 0x30,8, 2,1,1, 12,3,'a','b','c',
         0x30,9, 12,4,'v','e','r','s', 2,1,1
     };
-    auto key = lwcrEntitlementExistsKey(query);
-    if (!key || !derKeyIs(*key, "abc")) return false;
+    auto key = entitlementRequirement(query);
+    if (!key || key->compareTrue || key->keys.size() != 1 || !derKeyIs(key->keys[0], "abc")) return false;
+    // The Swift XPC overlay emits a single boolean check or a flat OR
+    // of checks. Build both shapes independently of the production reader.
+    using Buffer = std::vector<uint8_t>;
+    auto field = [](uint8_t tag, Buffer contents) {
+        Buffer result{tag};
+        if (contents.size() >= 128) result.push_back(0x81);
+        result.push_back(uint8_t(contents.size()));
+        result.insert(result.end(), contents.begin(), contents.end());
+        return result;
+    };
+    auto concat = [](Buffer a, const Buffer& b) {
+        a.insert(a.end(), b.begin(), b.end());
+        return a;
+    };
+    auto pair = [&](std::string_view name, Buffer value) {
+        return field(0x30, concat(field(12, Buffer(name.begin(), name.end())), value));
+    };
+    auto branch = [&](std::string_view name, uint8_t opcode = 5, uint8_t expected = 0xff) {
+        auto lookup = field(0x30, concat({2,1,1}, field(12, Buffer(name.begin(), name.end()))));
+        auto compare = field(0x30, {2,1,opcode,1,1,expected});
+        auto predicate = pair("$query", field(0x30, concat(lookup, compare)));
+        return pair("$or", field(0xb0, pair("entitlements", field(0xb0, predicate))));
+    };
+    auto wrap = [&](Buffer clauses) {
+        auto values = concat(pair("ccat", {2,1,0}), pair("comp", {2,1,1}));
+        values = concat(values, pair("reqs", field(0xb0, clauses)));
+        return field(0x70, concat({2,1,1}, field(0xb0, concat(values, pair("vers", {2,1,1})))));
+    };
+    auto one = wrap(branch("abc"));
+    auto both = wrap(pair("$or-array", field(0x30, concat(branch("abc"), branch("def")))));
+    for (const auto& data : {one, both}) {
+        auto parsed = entitlementRequirement(data);
+        if (!parsed || !parsed->compareTrue ||
+            matchEntitlements(makeDerBooleanBlob("abc", true), *parsed) != match ||
+            matchEntitlements(makeDerBooleanBlob("abc", false), *parsed) != noMatch ||
+            matchEntitlements(makeDerBooleanBlob("xyz", true), *parsed) != noMatch ||
+            matchEntitlements(makeDerBooleanBlob("def", true), *parsed) != (data == both ? match : noMatch))
+            return false;
+        for (size_t i = 0; i < data.size(); ++i)
+            if (entitlementRequirement(iuwp::Bytes(data).first(i))) return false;
+    }
+    auto either = entitlementRequirement(both);
+    auto twoGrants = makeDerBooleanBlob("abc", false);
+    auto other = makeDerBooleanBlob("def", true);
+    twoGrants.insert(twoGrants.end(), other.begin() + 15, other.end());
+    for (auto i : {7, 9, 14}) twoGrants[i] += 10;
+    if (!either || matchEntitlements(twoGrants, *either) != match) return false;
+    twoGrants.back() = 1;
+    if (matchEntitlements(twoGrants, *either) != invalid) return false;
+    if (entitlementRequirement(wrap(branch("abc", 5, 0))) ||
+        entitlementRequirement(wrap(concat(branch("abc"), branch("def")))) ||
+        entitlementRequirement(wrap(pair("$or-array", field(0x30, {})))) ||
+        entitlementRequirement(wrap(pair("$or-array", field(0x30, concat(branch("abc"), branch("abc")))))) ||
+        entitlementRequirement(wrap(pair("$or-array", field(0x30, concat(branch("abc"), branch("def", 9)))))))
+        return false;
     for (size_t i = 0; i < query.size(); ++i)
-        if (lwcrEntitlementExistsKey(iuwp::Bytes(query).first(i))) return false;
+        if (entitlementRequirement(iuwp::Bytes(query).first(i))) return false;
     for (auto i : {17, 28, 73, 76, 89}) {
         auto bad = query;
         bad[i] = 0xff;
-        if (lwcrEntitlementExistsKey(bad)) return false;
+        if (entitlementRequirement(bad)) return false;
     }
     std::vector<uint8_t> blob{
         0xfa,0xde,0x71,0x72, 0,0,0,25, 0x70,15, 2,1,1, 0xb0,10,
         0x30,8, 12,3,'a','b','c', 1,1,0xff
     };
-    if (matchEntitlementExists(blob, *key) != match || matchEntitlementExists({}, *key) != noMatch) return false;
+    if (matchEntitlements(blob, *key) != match || matchEntitlements({}, *key) != noMatch) return false;
     blob[19] = 'x';
-    if (matchEntitlementExists(blob, *key) != noMatch) return false;
+    if (matchEntitlements(blob, *key) != noMatch) return false;
     blob[19] = 'a';
     blob.back() = 0;
-    if (matchEntitlementExists(blob, *key) != invalid) return false;
+    if (matchEntitlements(blob, *key) != invalid) return false;
     blob.back() = 0xff;
     auto duplicate = blob;
     duplicate.insert(duplicate.end(), blob.begin() + 15, blob.end());
     for (auto i : {7, 9, 14}) duplicate[i] += 10;
-    if (matchEntitlementExists(duplicate, *key) != invalid) return false;
+    if (matchEntitlements(duplicate, *key) != invalid) return false;
     blob.pop_back();
-    return matchEntitlementExists(blob, *key) == invalid;
+    return matchEntitlements(blob, *key) == invalid;
 }
 
 static bool checkPlaintextLibrary() {
