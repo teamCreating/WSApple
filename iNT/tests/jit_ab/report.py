@@ -1,0 +1,131 @@
+"""Summarize all host counters, including workers killed before destructors."""
+import argparse
+import collections
+import csv
+import json
+from pathlib import Path
+import re
+import struct
+import sys
+
+TOTAL = struct.Struct("<26Q")
+SITE = struct.Struct("<QIIHHIQ")
+FIELDS = ("pid guest start tick generated blocks translation_ns unwind rotations "
+          "flushes published reused samples closed").split()
+DETAILS = {0: [], 1: ["heat_samples", "spared"], 2: ["early", "proxy"],
+           4: ("fresh_data partial_same skipped_splits host_write_tb invalidated_tb "
+               "arena_flush region_count unmap_tb revoke_tb retained_jump_cache "
+               "physical_unmaps empty_unmaps").split()}
+FREQUENCY = 24_000_000
+
+
+def pct(n, d):
+    return round(n * 100 / d, 3) if d else None
+
+
+def host_cost(series):
+    idle = busy = guest = cycles = 0
+    for a, b in zip(series, series[1:]):
+        available = b["total"] - a["total"]
+        if available <= 0:
+            continue
+        idle += b["idle"] - a["idle"]
+        busy += available - (b["idle"] - a["idle"])
+        for pid, values in b["workers"].items():
+            old = a["workers"].get(pid)
+            if old and old[0] == values[0]:
+                guest += values[1] - old[1]
+                cycles += values[2] - old[2]
+    return dict(host_cpu_s=round(guest/1e7, 3), host_gcycles=round(cycles/1e9, 3),
+                busy_pct=pct(busy, busy+idle), other_pct=pct(busy-guest, busy+idle),
+                peak_hosts=max(len(x["workers"]) for x in series),
+                peak_other_hosts=max(x["other"] for x in series),
+                peak_private_mib=round(max(sum(v[3] for v in x["workers"].values()) for x in series)/1024),
+                min_available_mib=min(x["available"] for x in series),
+                min_headroom_mib=min(x["headroom"] for x in series),
+                min_disk_mib=min(x["diskMiB"] for x in series))
+
+
+def log_stats(folder):
+    text = (folder / "startup.stderr.log").read_text(encoding="utf-8", errors="replace")
+    first = re.search(r"metric-first-clock tick=(\d+)", text)
+    ticks = list(map(int, re.findall(r"metric-spawn pid=\d+ suspended=\d+ tick=(\d+)", text)))
+    result = {"spawns": len(ticks)}
+    for n in (64, 128, 192, 256, 320, 384):
+        result[f"spawn{n}_s"] = (round((ticks[n-1] - int(first[1])) / FREQUENCY, 3)
+                                  if first and len(ticks) >= n else None)
+    result["panel"] = (folder / "panel.bmp").is_file() and "system-panel pid=" in text
+    paths = {}
+    for f in (folder / "workers").glob("*.stderr.log"):
+        content = f.read_text(encoding="utf-8", errors="replace")
+        for pid, path in re.findall(r"system-image pid=(\d+).*? path=([^\r\n]+)", content):
+            paths.setdefault(int(pid), []).append(path)
+    result["logged_images"] = sum(map(len, paths.values()))
+    result["springboard"] = any(p.endswith("/SpringBoard") for group in paths.values() for p in group)
+    return result
+
+
+def read_arm(path):
+    meta = json.loads((path/"run.json").read_text())
+    series = [json.loads(line) for line in (path/"host.jsonl").read_text().splitlines()]
+    info = json.loads((path/"boot/phase5a.json").read_text(encoding="utf-8-sig"))
+    item = {k:meta.get(k) for k in ("tag", "variant", "started", "profile", "limit", "slots",
+                                     "sha", "bridge", "preload", "code", "images")}
+    item.update(exit=info.get("exitClassification", {}).get("category"),
+                guest_s=round(meta["timing"]["guestRunMs"]/1000, 3))
+    item.update(host_cost(series))
+    item.update(log_stats(path/"boot"))
+    cpus = meta["efficiency"]
+    totals = collections.Counter()
+    sites, overflow, engines = [], 0, 0
+    keys = FIELDS + DETAILS[meta["variant"]]
+    if not keys[len(FIELDS):]:
+        keys = FIELDS + ["heat_samples", "spared"]
+    for f in sorted((path/"counters").glob("*.bin")):
+        with f.open("rb") as stream:
+            rec = dict(zip(keys, TOTAL.unpack(stream.read(TOTAL.size))))
+            n = rec["samples"]
+            overflow += max(n-4096, 0)
+            for pc, flags, cflags, size, length, cpu, tick in SITE.iter_unpack(
+                    stream.read(min(n, 4096) * SITE.size)):
+                if tick:
+                    sites.append((tick, engines, rec["guest"], (pc, flags, cflags, size),
+                                  length, cpus[str(cpu)]))
+            totals.update({k:rec[k] for k in keys[4:]})
+            engines += 1
+    if not engines or not sites:
+        raise ValueError(f"Missing probes in {path}")
+    seen = set()
+    owners = {}
+    same = cross = any_repeat = on_big = 0
+    for tick, index, guest, key, length, rank in sorted(sites):
+        own = (index, key) in seen
+        shared = key in owners and owners[key] != guest
+        same += own
+        cross += shared
+        any_repeat += own or shared
+        on_big += rank == max(cpus.values())
+        seen.add((index, key))
+        if key in owners and owners[key] != guest:
+            owners[key] = None
+        else:
+            owners[key] = guest
+    item.update(engines=engines, **totals)
+    item.update(generated_mib=round(totals["generated"]/2**20, 2),
+                translation_s=round(totals["translation_ns"]/1e9, 3),
+                ns_per_block=round(totals["translation_ns"]/totals["blocks"], 2),
+                reused_pct=pct(totals["reused"], totals["blocks"]), sampled=len(sites),
+                dropped=overflow, same_pct=pct(same, len(sites)), cross_pct=pct(cross, len(sites)),
+                any_repeat_pct=pct(any_repeat, len(sites)), p_core_pct=pct(on_big, len(sites)))
+    return item
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("arms", nargs="+", type=Path)
+    args = parser.parse_args()
+    rows = [read_arm(folder) for folder in args.arms]
+    output = csv.DictWriter(sys.stdout, fieldnames=list(dict.fromkeys(k for row in rows for k in row)),
+                            lineterminator="\n")
+    output.writeheader()
+    output.writerows(rows)
