@@ -669,6 +669,43 @@ struct ProcessImage {
     }
 };
 
+// launchd often starts the same small executable with different arguments.
+// Only memoize immutable image facts. Reopen and compare the entire selected
+// slice on every spawn. Credential, persona and launch policy checks stay live.
+class ServiceImageCache {
+public:
+    struct Inspection {
+        ProcessImage image;
+        bool signedImage;
+        codesign::BootSigning signing;
+    };
+private:
+    struct Entry {
+        std::shared_ptr<const codesign::BootTrust> trust;
+        std::string path;
+        std::vector<uint8_t> bytes;
+        Inspection result;
+    };
+    std::unique_ptr<Entry> last;
+public:
+    Inspection inspect(const std::vector<uint8_t>& file, LoadMode mode,
+                       const std::shared_ptr<const codesign::BootTrust>& trust,
+                       std::string_view guest, const std::filesystem::path& root, bool service) {
+        // Extension verification can also depend on an external bundle.
+        const bool eligible = service && mode == LoadMode::dynamic && trust &&
+                              file.size() <= (1u << 20) && !codesign::systemExtension(guest);
+        if (eligible && last && last->trust == trust && last->path == guest && last->bytes == file)
+            return last->result;
+        auto image = parse(file, mode);
+        Inspection result{ProcessImage::from(image.uuid, guest), image.hasCodeSignature,
+                          codesign::bootSigning(image, file, trust.get(), guest, root)};
+        if (eligible && result.signing.allowsSystemService(1)) {
+            last = std::make_unique<Entry>(Entry{trust, std::string(guest), file, result});
+        }
+        return result;
+    }
+};
+
 struct QueryIdentity {
     uint32_t flags = 0, identifierBytes = 0;
     std::string identifier;
@@ -1786,6 +1823,7 @@ class Table {
     Handle pidMapping;
     std::shared_ptr<BootState> boot;
     std::vector<Child> children;
+    ServiceImageCache serviceImages;
     ChildWatches watches;
     uint32_t processLimit;
     struct IdleManager {
@@ -2361,9 +2399,11 @@ public:
                 return {EACCES_, true};
             }
             auto mode = application && root.empty() ? LoadMode::embedded : LoadMode::dynamic;
-            auto image = parse(file, mode);
-            initialImage = ProcessImage::from(image.uuid, guest);
-            auto checked = codesign::bootSigning(image, file, trust.get(), guest, root);
+            auto inspected = serviceImages.inspect(file, mode, trust, guest, root,
+                !application && state.parent == 1 && policy.systemService() &&
+                !policy.systemApplication() && !policy.systemExtension);
+            initialImage = inspected.image;
+            auto& checked = inspected.signing;
             if (policy.systemApplication() &&
                 (application || !trust || !trust->matchesSystemLaunchProfile() || !wantsBootstrap ||
                  !validSystemLaunchRole(guest, false, state.foregroundApplication, state.membership.role) ||
@@ -2386,7 +2426,7 @@ public:
                 return {EACCES_, true};
             }
             signing = std::move(checked.identity);
-            if (image.hasCodeSignature && !(signing.flags & codesign::bootStatusSigned)) {
+            if (inspected.signedImage && !(signing.flags & codesign::bootStatusSigned)) {
                 if (trace) std::fprintf(stderr, " invalid-system-image-signature");
                 return {8, true}; // Darwin ENOEXEC.
             }

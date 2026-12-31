@@ -5420,3 +5420,13 @@ Verified WinUI first run and logo persistence for unpackaged builds, temporarily
 
 MSIX SHA-256 2353698c4f178969a6c47a5ec95c28f97f6e1c9048c6671e3f244041351d5695
 Public certificate SHA-256 0b058bf750a28989a81f538f4d96d3ffa706c9ab6fe27e215e01d822bb247499
+
+## 2026-12-31 22:30:15 +08:00 | Phase 5A Perf 2
+
+Added a single-entry cache owned by the boot child table for repeated small signed service launches. Each launch still opens the mounted file, compares every byte of the selected slice, requires the same immutable trust object and guest path, and checks caller and launch policy afresh. Extensions with external verification inputs, apps, large images and non-service launches bypass reuse. This reduces repeated initialization work without suppressing launches or changing guest crash policy.
+
+Compared this branch with 94d840c in separate x64 release builds on Windows. Each 24C69 run used a fresh copy of the same stopped data volume with 9,357 live owner records rebound, 192 slots, idle exit, clock divisor 3, network off and a 390x844@3 GPU window. Used the first launchd clock and the 64th metric-spawn timestamp, converted from guest ticks. Took the first host sample at or beyond that launch and closed the window about three seconds later. Both runs exited cleanly. This single pair measures early startup only. All 39 ARM64 runtime tests passed on both builds.
+
+A then B reached spawn 64 in 22.946 and 21.041 seconds. The first samples contained 48 and 47 hosts with 4,340.19 and 4,360.06 MiB private commit. Both runs had 45 observed proxy launches among the first 64. Their median check_us fell from 188 to 154 microseconds and the total fell from 8.83 to 7.77 ms. That difference accounts for only about one millisecond. Scheduling variability dominates the overall time comparison.
+
+Ran tests/service_image_cache.cpp with the prepared root and /usr/libexec/xpcproxy. The fixture rejects stale trust and changed content. Five repetitions yielded 25 batches of 128 opens per arm. Median batch time was 128.785 ms for original parse and verification and 126.109 ms with reuse. Smaller trial batches changed direction under different loads. This is a small local saving. The underlying guest service exits still need separate diagnosis.
