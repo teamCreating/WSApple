@@ -5402,3 +5402,12 @@ Built with zero warnings or errors. Verified the startup dialog on three launche
 Added a click-through, nonactivating owned window above the game. F7 toggles it without key-repeat flicker. Count successful paints of newly accepted frames once, excluding ordinary window repaints. Sample the composition adapter's process-local DXGI memory usage once per second while enabled. Show unavailable readings as dashes alongside the presentation backend and frame size. The overlay requires no guest texture readback or extra packaged tools.
 
 Built the x64 host and exercised Phigros on an isolated desktop. Verified default-off, key repeat, live readings (303–319 MiB, D3D12, 1902×879), repositioning on maximize and dismissal. Desktop input tests passed including hit testing, missing memory stats and counter reset. The downloaded release was unchanged.
+
+## 2026-12-31 15:47:47 UTC+08:00 · Build WSUAP v0.1.3 for Windows x64
+
+Built the 0.1.3 WinUI launcher and x64 host from 8672fd0. Packaged the updated Vulkan bridge and current runtime scripts with unchanged dependencies from the SHA-256 verified v0.1.2 archive. Produced a full portable ZIP and a launcher-only update in build/release-013. The GPU fixes and F7 overlay require the full package.
+
+Verified archive integrity and 536 extracted files, ARM64 hello (exit 42), first run, logo persistence, update recovery and restart checks. The extracted package ran Phigros offline with D3D12 at 1902×879 and live F7 readings before and after maximize. No release tag was pushed and no installed copy was replaced.
+
+Full SHA-256 e18f223c970ef769953ff43680329ba6254561e2ab56ff13b318e1396ccb32af
+Launcher SHA-256 57385612e6009b286ce2f97eba38d2b3dc36fbf00806faecaa324f0fd8106988
