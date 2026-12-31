@@ -1,0 +1,17 @@
+<root>
+  <data name="Support.[using:Microsoft.UI.Xaml.Automation]AutomationProperties.Name" xml:space="preserve"><value>Updates and support</value></data>
+  <data name="Support.[using:Microsoft.UI.Xaml.Controls]ToolTipService.ToolTip" xml:space="preserve"><value>Updates and support</value></data>
+  <data name="Check.Text" xml:space="preserve"><value>Check for updates</value></data>
+  <data name="Releases.Text" xml:space="preserve"><value>GitHub Releases</value></data>
+  <data name="Export.Text" xml:space="preserve"><value>Export logs…</value></data>
+  <data name="Issue.Text" xml:space="preserve"><value>Create GitHub issue</value></data>
+  <data name="ReleaseLink.Content" xml:space="preserve"><value>View releases</value></data>
+  <data name="Available" xml:space="preserve"><value>Version {0} is available. Current version: {1}.</value></data>
+  <data name="Current" xml:space="preserve"><value>No newer stable release. Current version: {0}.</value></data>
+  <data name="Unknown" xml:space="preserve"><value>Latest stable release: {0}. Local version unknown.</value></data>
+  <data name="Failed" xml:space="preserve"><value>Could not check for updates. Try again later.</value></data>
+  <data name="Privacy" xml:space="preserve"><value>Export this launch and the latest system log (if available)? Logs may contain local paths and app data. Review before sharing.</value></data>
+  <data name="Save" xml:space="preserve"><value>Save ZIP</value></data>
+  <data name="Saved" xml:space="preserve"><value>Logs saved to {0}</value></data>
+  <data name="CancelExport" xml:space="preserve"><value>Cancel</value></data>
+</root>

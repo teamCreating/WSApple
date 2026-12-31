@@ -39,8 +39,25 @@
       <Button x:Name="Settings" AutomationProperties.Name="系统设置" ToolTipService.ToolTip="系统设置" Click="Configure" Visibility="Collapsed">
        <FontIcon Glyph="&#xE713;" FontSize="16"/>
       </Button>
+      <Button x:Uid="Support" AutomationProperties.AutomationId="Support">
+       <FontIcon Glyph="&#xE712;" FontSize="16"/>
+       <Button.Flyout>
+        <MenuFlyout>
+         <MenuFlyoutItem x:Name="CheckItem" x:Uid="Check" Click="CheckNow"/>
+         <MenuFlyoutItem x:Uid="Releases" Click="OpenReleases"/>
+         <MenuFlyoutSeparator/>
+         <MenuFlyoutItem x:Uid="Export" Click="ExportLogs"/>
+         <MenuFlyoutItem x:Uid="Issue" Click="OpenIssue"/>
+        </MenuFlyout>
+       </Button.Flyout>
+      </Button>
      </StackPanel>
     </Grid>
+    <InfoBar x:Name="UpdateNotice" IsClosable="True">
+     <InfoBar.ActionButton>
+      <HyperlinkButton x:Uid="ReleaseLink" Click="OpenReleases"/>
+     </InfoBar.ActionButton>
+    </InfoBar>
     <StackPanel x:Name="Setup" Spacing="16" Visibility="Collapsed">
      <Grid x:Name="Steps">
       <Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="0"/></Grid.ColumnDefinitions>

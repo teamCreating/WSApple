@@ -1,0 +1,17 @@
+<root>
+  <data name="Support.[using:Microsoft.UI.Xaml.Automation]AutomationProperties.Name" xml:space="preserve"><value>更新与反馈</value></data>
+  <data name="Support.[using:Microsoft.UI.Xaml.Controls]ToolTipService.ToolTip" xml:space="preserve"><value>更新与反馈</value></data>
+  <data name="Check.Text" xml:space="preserve"><value>检查更新</value></data>
+  <data name="Releases.Text" xml:space="preserve"><value>GitHub 发布页</value></data>
+  <data name="Export.Text" xml:space="preserve"><value>导出日志…</value></data>
+  <data name="Issue.Text" xml:space="preserve"><value>新建 GitHub Issue</value></data>
+  <data name="ReleaseLink.Content" xml:space="preserve"><value>查看发布页</value></data>
+  <data name="Available" xml:space="preserve"><value>发现新版本 {0}，当前版本为 {1}。</value></data>
+  <data name="Current" xml:space="preserve"><value>没有更新的稳定版。当前版本为 {0}。</value></data>
+  <data name="Unknown" xml:space="preserve"><value>最新稳定版为 {0}。本地版本未知。</value></data>
+  <data name="Failed" xml:space="preserve"><value>暂时无法检查更新，请稍后重试。</value></data>
+  <data name="Privacy" xml:space="preserve"><value>导出本次启动器日志和最近一份系统日志（如有）？日志可能包含本机路径和应用数据，请在分享前检查。</value></data>
+  <data name="Save" xml:space="preserve"><value>保存 ZIP</value></data>
+  <data name="Saved" xml:space="preserve"><value>日志已保存至 {0}</value></data>
+  <data name="CancelExport" xml:space="preserve"><value>取消</value></data>
+</root>

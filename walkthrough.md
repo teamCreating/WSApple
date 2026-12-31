@@ -5267,3 +5267,11 @@ Extended system_gpu and system_gpu_panel coverage for failed first use, release 
 ## 2026-12-31 11:37:18 UTC+08:00 · Integrate translated iOS optimizations with upstream main
 
 Merged d43405e with 3bfe7e1. Kept both appended walkthrough histories in timestamp order. The paired jump cache, identity-page branch linking and TLB changes merged without source conflicts. Built the Windows x64 host and passed the shared TLB, budget, indirect branch, memory exit, comparison and two SVC checks.
+
+## 2026-12-31 13:24:17 UTC+08:00 · Launcher updates and support
+
+Created the launcher branch in a separate worktree from 3fceedb to preserve the ongoing main merge. Added an English and Simplified Chinese support menu. Resolve the build version from Git tags or an explicit build parameter and check the canonical teamCreating/WSUAP latest stable release asynchronously. Keep update notices separate from installation progress and leave downloads to the user.
+
+Keep a bounded in-memory event history. Export it with the latest optional system session log after a privacy warning, completing the ZIP before replacing the destination. Open an editable GitHub issue with build and runtime details only.
+
+Passed the Release build, first-run and logo persistence checks, offline release parsing, ZIP and issue tests, and live menu checks for a newer release and an ahead-of-release build. Verified export cancellation after the dialog closed. Did not submit an issue, exercise the native save picker end to end or run a firmware session.

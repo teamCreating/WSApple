@@ -19,6 +19,7 @@ public sealed partial class MainWindow : Window
     public MainWindow()
     {
         InitializeComponent();
+        Closed += (_, _) => lifetime.Cancel();
         InitializeLogos();
         SystemBackdrop = new Microsoft.UI.Xaml.Media.MicaBackdrop();
         AppWindow.Closing += (_, e) => {
@@ -95,16 +96,19 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    void Message(string text, InfoBarSeverity severity = InfoBarSeverity.Informational)
+    void Message(string text, InfoBarSeverity severity = InfoBarSeverity.Informational, bool record = true)
     {
+        if (record && text.Length > 0) Record($"{severity}: {text}");
         Notice.Message = text;
         Notice.Severity = severity;
         Notice.IsOpen = text.Length > 0;
     }
 
-    async Task Work(Func<Task> action, bool showProgress = true)
+    async Task Work(Func<Task> action, bool showProgress = true,
+        [System.Runtime.CompilerServices.CallerMemberName] string operation = "")
     {
         if (busy) return;
+        Record($"Starting {operation}");
         busy = true;
         Setup.IsHitTestVisible = Modes.IsHitTestVisible = Apps.IsHitTestVisible = Settings.IsEnabled = false;
         if (showProgress)
@@ -130,6 +134,7 @@ public sealed partial class MainWindow : Window
 
     void ShowPage(StackPanel page)
     {
+        Record($"Page: {page.Name}");
         Scroller.ChangeView(null, 0, null, true);
         foreach (var panel in new[] { Setup, Modes, Apps })
             panel.Visibility = panel == page ? Visibility.Visible : Visibility.Collapsed;
@@ -146,6 +151,8 @@ public sealed partial class MainWindow : Window
     void Ready(object sender, RoutedEventArgs e)
     {
         Root.Loaded -= Ready;
+        Record("Launcher started");
+        _ = CheckUpdates(false);
         DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, LoadProfile);
     }
 
@@ -241,7 +248,7 @@ public sealed partial class MainWindow : Window
         Message("正在连接 Apple CDN…");
         var report = new Progress<double>(percent => {
             Progress.Value = percent;
-            Message(percent == 100 ? "正在校验 SHA-256…" : $"已下载 {percent:F1}%");
+            Message(percent == 100 ? "正在校验 SHA-256…" : $"已下载 {percent:F1}%", record: percent == 100);
         });
         SelectImage(await Firmware.Download(storage, report, download.Token));
         Message("校验通过，可以开始安装。", InfoBarSeverity.Success);
@@ -266,6 +273,7 @@ public sealed partial class MainWindow : Window
     async void StartSystem(object sender, RoutedEventArgs e)
     {
         if (booting || busy) return;
+        Record("Starting system");
         booting = true;
         Boot.IsEnabled = CompatibilityClock.IsEnabled = Settings.IsEnabled = false;
         Boot.Content = "系统运行中";
