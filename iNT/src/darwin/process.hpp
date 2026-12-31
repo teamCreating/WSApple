@@ -167,6 +167,7 @@ class Process {
     uint32_t* dirtyStatus = nullptr;
     system_process::IdleExitSlot* jetsamSlot = nullptr;
     system_process::IdleExitSlot* idleExit = nullptr;
+    uint64_t lastIdleRequests = 0;
     LONG* suspendCounter = nullptr;
     bool foregroundApplication = false;
     bool cpuHeadroom = false;
@@ -661,10 +662,10 @@ class Process {
         if (q.capacity != sizeof result || !q.length || q.length > 0x4000) return {EINVAL_, true};
         std::vector<uint8_t> input(q.length);
         if (!copyIn(q.constraint, input.data(), input.size())) return {EFAULT_, true};
-        auto key = codesign::lwcrEntitlementExistsKey(input);
+        auto requirement = codesign::entitlementRequirement(input);
         const auto& k = ports.kernel;
         const auto self = BootAudit{ports.selfPid, k.uid, k.gid, k.auditVersion};
-        if (key && k.auditVersion && processSigning && (processSigning->flags & codesign::bootStatusPlatform)) {
+        if (requirement && k.auditVersion && processSigning && (processSigning->flags & codesign::bootStatusPlatform)) {
             system_process::QueryIdentity identity;
             bool verified = false;
             if (q.token == self.token()) {
@@ -677,12 +678,12 @@ class Process {
                                                              SigningQuery::derEntitlements, identity);
             }
             if (verified && !identity.derEntitlementsError)
-                result.code = codesign::matchEntitlementExists(identity.derEntitlements, *key);
+                result.code = codesign::matchEntitlements(identity.derEntitlements, *requirement);
         }
         if (result.code == ConstraintResult::invalid)
             std::strcpy(result.reason, "Unverified identity or unsupported requirement");
         if (ports.trace) std::fprintf(stderr, " constraint-pid=%u version=%u supported=%d result=%u",
-            q.token[5], q.token[7], int(key.has_value()), uint32_t(result.code));
+            q.token[5], q.token[7], int(requirement.has_value()), uint32_t(result.code));
         return copyOut(q.output, &result, sizeof result) ? Result{0} : Result{EFAULT_, true};
     }
 
@@ -4717,6 +4718,10 @@ public:
         auto now = steady_clock::now();
         const bool awaitingCritical = children && children->awaitingCriticalExit();
         if (auto fatal = criticalChildExit()) throw fatal->failure();
+        if (idleExit && lastIdleRequests != ports.bootRequests() && children->idroidJetsamEnabled()) {
+            lastIdleRequests = ports.bootRequests();
+            if (!idleExit->isExtension()) idleExit->noteDemand(GetTickCount64());
+        }
         if (children && children->limit() > 64 && systemIdentity && ports.selfPid > 1 &&
             !foregroundApplication && now >= idleWorkingSet.nextSample) {
             idleWorkingSet.onWait(now, ports.trace, children->limit() > 176, ports.bootRequests());
@@ -5452,7 +5457,10 @@ public:
             add("stack_guard", {entropy[1] & ~uint64_t(255)});
             add("malloc_entropy", {entropy[2], entropy[3]});
             add("th_port", {ports.threadSelf()});
-            addFile("executable_file", paths.executable, args.front());
+            if (paths.executableIdentity) {
+                auto [dev, ino] = files.remember(*paths.executableIdentity, args.front());
+                add("executable_file", {dev, ino});
+            } else addFile("executable_file", paths.executable, args.front());
             addFile("dyld_file", paths.interpreter, image.interpreter);
             if (auto hash = executableBootHash(file, paths.systemMode() ? children.get() : nullptr); !hash.empty())
                 pointers.push_back(push(hash.c_str(), hash.size() + 1));

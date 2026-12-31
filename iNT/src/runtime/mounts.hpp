@@ -10,6 +10,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -170,6 +171,9 @@ struct Mounts {
     bool localInfo = false;
     bool localPasteboard = false, isolatedPasteboard = false;
     std::filesystem::path executable, interpreter;
+    // SETEXEC reads and verifies a mounted file by handle. Keep its identity
+    // for dyld even when the bundle path exceeds the Win32 path limit.
+    std::optional<FILE_ID_INFO> executableIdentity;
     std::filesystem::path cache;
     std::string cacheName, executableName, bundleIdentifier;
     std::map<std::string, std::string> spawnHelpers;

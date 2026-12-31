@@ -349,6 +349,15 @@ Applications/WidgetRenderer_Snapshots.app/_CodeSignature
 System/Library/PrivateFrameworks/WidgetRenderer.framework
 System/Library/PrivateFrameworks/WidgetRenderer.framework/_CodeSignature
 System/Library/PrivateFrameworks/AppIntentSchemas.framework/AppIntentSchemas.sqlite
+System/Library/PrivateFrameworks/CalendarLink.framework/Metadata.appintents
+System/Library/PrivateFrameworks/CalendarUIKit.framework/Assets.car
+System/Library/PrivateFrameworks/CalendarUIKit.framework/Localizable.loctable
+System/Library/PrivateFrameworks/CalendarWidget.framework/Base.lproj
+System/Library/PrivateFrameworks/CalendarWidget.framework/CalendarWidgetIntents.loctable
+System/Library/PrivateFrameworks/CalendarWidget.framework/Localizable.loctable
+System/Library/PrivateFrameworks/CalendarWidget.framework/PlugIns/IntentsExtension.appex/Base.lproj
+System/Library/PrivateFrameworks/CalendarWidget.framework/PlugIns/IntentsExtension.appex/CalendarWidgetIntents.loctable
+System/Library/PrivateFrameworks/CalendarWidget.framework/PlugIns/IntentsExtension.appex/Localizable.loctable
 System/Library/PrivateFrameworks/ChronoKit.framework
 System/Library/PrivateFrameworks/ChronoKit.framework/_CodeSignature
 System/Library/PrivateFrameworks/ChronoUIServices.framework

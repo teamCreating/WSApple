@@ -500,6 +500,16 @@ class BootEvidence(unittest.TestCase):
         # AppIntent of the Photos widget, even with extension metadata present.
         self.assertIn("System/Library/PrivateFrameworks/AppIntentSchemas.framework/"
                       "AppIntentSchemas.sqlite", extra)
+        # WidgetKit needs the intent definition in each bundle, even though
+        # both already contain a registered executable and Info.plist.
+        private = "System/Library/PrivateFrameworks/"
+        calendar = private + "CalendarWidget.framework"
+        for bundle in (calendar, calendar + "/PlugIns/IntentsExtension.appex"):
+            for resource in ("Base.lproj", "CalendarWidgetIntents.loctable", "Localizable.loctable"):
+                self.assertIn(f"{bundle}/{resource}", extra)
+        self.assertIn(private + "CalendarLink.framework/Metadata.appintents", extra)
+        for resource in ("Assets.car", "Localizable.loctable"):
+            self.assertIn(private + "CalendarUIKit.framework/" + resource, extra)
         for directory in ("LifecyclePolicy", "LifecyclePolicy/DomainAttributes"):
             self.assertIn("System/Library/" + directory, extra)
         for directory in ("TextInput_en.bundle", "TextInput_mul.bundle", "TextInput_zh.bundle"):
@@ -2051,6 +2061,54 @@ class BootEvidence(unittest.TestCase):
             manual = self.folder / "manual"
             (manual / "iUWP").mkdir(parents=True)
             self.assertEqual(phase5a.prepare_idroid_data(self.root, manual, "manual")[2], [])
+
+    def test_external_widget_schema_is_registered_once(self):
+        data = self.folder / "widget-data"
+        provider = self.root / "System/Library/PrivateFrameworks/CalendarWidget.framework/PlugIns/IntentsExtension.appex"
+        widget = Path("MobileCal.app/PlugIns/CalendarWidgetExtension.appex")
+        source = self.root / "private/var/staged_system_apps" / widget
+        relative = Path("Base.lproj/CalendarWidgetIntents.intentdefinition")
+        (provider / relative.parent).mkdir(parents=True)
+        source.mkdir(parents=True)
+        schema = plistlib.dumps({"INIntents": [{"INIntentName": "Example"}]})
+        (provider / relative).write_bytes(schema)
+        (provider / "Info.plist").write_bytes(plistlib.dumps({
+            "CFBundleIdentifier": "test.provider",
+            "NSExtension": {"NSExtensionPointIdentifier": "com.apple.intents-service"}}))
+        info = plistlib.dumps({"INIntentsExtensionBundleIdentifier": "test.provider",
+                               "NSExtension": {"NSExtensionPointIdentifier": "com.apple.widgetkit-extension",
+                                               "NSExtensionAttributes": {"IntentsSupported": ["ExampleIntent"]}}})
+        (source / "Info.plist").write_bytes(info)
+        uid = "11111111-1111-1111-1111-111111111111"
+        app = data / "containers/Bundle/Application" / uid
+        daemon = data / "mobile/Containers/Data/InternalDaemon" / uid
+        cache = daemon / "Library/Caches"
+        cache.mkdir(parents=True)
+        (app / widget).mkdir(parents=True)
+        for container, owner, kind in ((app, "com.apple.mobilecal", 1), (daemon, "com.apple.lsd", 10)):
+            (container / ".com.apple.mobile_container_manager.metadata.plist").write_bytes(
+                plistlib.dumps({"MCMMetadataIdentifier": owner, "MCMMetadataContentClass": kind}))
+        index = cache / "com.apple.LaunchServices-123-v2.csstore"
+        system = cache / ("SystemDataOnly-" + index.name)
+        index.write_bytes(b"old")
+        system.write_bytes(b"system")
+        installed = app / widget
+        (installed / "Info.plist").write_bytes(b"other version")
+        idroid_services.stage_widget_intents(self.root, data)
+        self.assertTrue(index.exists())
+        self.assertFalse((installed / relative).exists())
+        (installed / "Info.plist").write_bytes(info)
+        idroid_services.stage_widget_intents(self.root, data)
+        self.assertEqual((installed / relative).read_bytes(), schema)
+        self.assertFalse((source / relative).exists())
+        self.assertFalse(index.exists())
+        self.assertEqual(next(cache.glob("*.bak")).read_bytes(), b"old")
+        self.assertEqual(system.read_bytes(), b"system")
+        index.write_bytes(b"rebuilt")
+        (installed / relative).write_bytes(b"existing")
+        idroid_services.stage_widget_intents(self.root, data)
+        self.assertEqual((installed / relative).read_bytes(), b"existing")
+        self.assertEqual(index.read_bytes(), b"rebuilt")
 
     def test_idroid_direct_preparation_isolated_and_repeatable(self):
         version = self.root / "System/Library/CoreServices/SystemVersion.plist"
