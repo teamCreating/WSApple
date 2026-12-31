@@ -1780,6 +1780,16 @@ public:
         if (!file.handle || (file.flags & O_DIRECTORY_)) return {ENXIO_, true};
         if (writable && (!file.writable || file.readOnlyMount || (file.guardFlags & 16)))
             return {EACCES_, true};
+        // Keep the validated object write-denied for the entire view lifetime,
+        // including after close, rename or a partial unmap. Never reopen by path.
+        std::shared_ptr<void> pin;
+        if (file.readOnlyMount) {
+            if (!file.readable || file.description->metadataOnly || !file.contents.empty())
+                return {EBADF_, true};
+            HANDLE reader = ReOpenFile(file.handle, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, 0);
+            if (reader == INVALID_HANDLE_VALUE) return failure();
+            pin = {reader, CloseHandle};
+        }
         LARGE_INTEGER length{};
         if (!GetFileSizeEx(file.handle, &length)) return failure();
         // Only rounding a read-only request may run past EOF. Never grow
@@ -1800,6 +1810,10 @@ public:
         auto status = view ? Result{0} : failure();
         CloseHandle(section);
         if (!view) return status;
+        if (pin) {
+            std::shared_ptr<void> owner(view, [pin = std::move(pin)](void* p) { UnmapViewOfFile(p); });
+            out = {owner, static_cast<uint8_t*>(view) + skip};
+        }
         // Only complete host-backed guest pages qualify for file transport.
         if (prefix && !offset && !writable && file.readable && !file.readOnlyMount &&
             hasSystemData() && within(file.name, Mounts::systemDataRoot)) {
@@ -1812,12 +1826,14 @@ public:
                                              static_cast<uint8_t*>(view) + skip);
         if (mapped != prefix) {
             auto page = std::make_shared<ReadTail>();
-            if (!GetFileInformationByHandleEx(file.handle, FileIdInfo, &page->id, sizeof page->id)) return failure();
+            if (!file.readOnlyMount) {
+                if (!GetFileInformationByHandleEx(file.handle, FileIdInfo, &page->id, sizeof page->id)) return failure();
+                std::erase_if(readTails, [](const auto& weak) { return weak.expired(); });
+                readTails.push_back(page);
+            }
             page->source = {out, static_cast<uint8_t*>(out.get()) + prefix};
             page->valid = size_t(mapped - prefix);
             page->refresh();
-            std::erase_if(readTails, [](const auto& weak) { return weak.expired(); });
-            readTails.push_back(page);
             tail = {page, page->bytes.data()};
             if (auto reader = std::get_deleter<FileReader>(out)) reader->tail = page;
         }

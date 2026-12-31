@@ -5264,6 +5264,32 @@ Combine deferred client creation with the first command and combine a new surfac
 
 Extended system_gpu and system_gpu_panel coverage for failed first use, release batching and duplicate names, asynchronous status and failure, early release, client isolation, readback barriers, synchronous captures, queue waits and pool resizing with outstanding display leases. Both arm64e system and arm64 standalone guest sources passed Clang syntax checks with warnings as errors. The x64 system_gpu, system_gpu_panel, desktop, main and trust_ports translation units passed syntax checks with existing initializer and Winsock include-order warnings. Checked whitespace with git diff --check. Static verification only. No executable tests, launch, display interaction or FPS measurements were performed. Hardware fence interoperability, runtime behavior and the 30 FPS target remain unverified.
 
+## 2026-12-31 11:02:24 +08:00 — System Mode shared read-only file mappings
+
+The translated host now maps complete pages of read-only MAP_SHARED requests from read-only mounts directly through the Windows file cache. Selection depends on the mapping, descriptor and backend capabilities. A handle reopened from the validated file object blocks writers while any view survives. The guest offset may be unaligned to Windows allocation granularity. The padded final guest page uses the existing tail buffer and needs no live write notifications. If the view cannot be created, ordinary reads still validate EOF before a fixed replacement. Private, executable, writable and unsupported mappings retain their previous paths. Service policy, guest limits and JIT cache sizes are unchanged.
+
+The full Windows native memory suite passed, including a new mapping probe for host backing type, offset, zero padding, protection, private mappings, failed fixed replacement, descriptor close, partial unmap and release of the write exclusion. All 39 ARM64 runtime tests passed against the optimized x64 host. Both builds retained the existing initializer warnings.
+
+Compared 1b0e572 (A) with the updated host (B) on perf/system-readonly-mmap. Both used Zig -O2 x64, the same Unicorn library, IPC and GPU bridges, 24C69 sysroot, separate offline copies of one stopped launcher volume with 9,357 live owner records rebound per copy, identical service policy bytes, idle exit, 192 slots, network off, clock divisor 3, 390×844@3 and D3D12. No other iUWP host appeared in the samples. A native test build and run overlapped part of A. Windows process counters were sampled approximately once per second. Peak values cover the whole sampled run. Post-paint means use the first 20 samples following the first completed paint in each run, excluding shutdown. Panel submission times exclude launcher preparation.
+
+| Metric | A | B |
+| --- | ---: | ---: |
+| First panel submission (s) | 186.451 | 200.132 |
+| Sampled peak private commit (MiB) | 21,144.2 | 20,023.6 |
+| Sampled peak private working set (MiB) | 8,135.3 | 7,501.6 |
+| Post-paint mean live hosts | 121.4 | 140.8 |
+| Post-paint mean private commit (MiB) | 20,975.0 | 19,789.0 |
+| Post-paint mean private working set (MiB) | 7,872.2 | 7,254.6 |
+| Post-paint mean private commit per host (MiB) | 172.78 | 140.55 |
+| Post-paint mean private working set per host (MiB) | 64.85 | 51.52 |
+| Logged idle exits | 35 | 0 |
+
+A post-paint scan found 91 private read/write regions of 35,264 KiB in A. A scan of 140 hosts in B found zero such private regions and 103 read-only file views of icudt78l.dat at that size. The aggregate private commit reduction averaged 1.16 GiB after paint with 19.4 more live hosts. Both runs painted and exited normally. Both logged five UC_ERR_WRITE_UNMAPPED child errors. B submitted 13.681 s later. One pair with different service populations and background load cannot establish a repeatable timing effect or steady-state memory use. Local evidence is in the original workspace under .local/ro-ab (a.csv, b.csv, a.log, b.log, a-regions.txt, b-paint.txt and runtime.txt).
+
 ## 2026-12-31 11:37:18 UTC+08:00 · Integrate translated iOS optimizations with upstream main
 
 Merged d43405e with 3bfe7e1. Kept both appended walkthrough histories in timestamp order. The paired jump cache, identity-page branch linking and TLB changes merged without source conflicts. Built the Windows x64 host and passed the shared TLB, budget, indirect branch, memory exit, comparison and two SVC checks.
+
+## 2026-12-31 13:07:05 +08:00 — Prepare the read-only mapping change for main
+
+Applied the mapping and regression test from 1fd12ba to 3fceedb without the separate widget and idle-exit changes on its original parent branch. Preserved both walkthrough histories in chronological order. The A/B observations above are from the original branch pair. They do not measure the newer translation and GPU changes on main.

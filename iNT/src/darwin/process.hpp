@@ -4389,13 +4389,25 @@ class Process {
         std::vector<uint8_t> bytes;
         std::shared_ptr<Files::Media> media;
         std::shared_ptr<void> view, tail;
-        if (live) {
+        // Share complete, read-only system file pages through the host file
+        // cache. Small files with no complete page still need a padded copy.
+        // A private or executable mapping keeps its original snapshot rules.
+        const bool immutable = sharedFile && !live && a[2] == 1 && a[1] >= kPage &&
+                               memory.supportsSharedFiles();
+        if (live || immutable) {
             auto mapped = files.sharedView(a[4], a[5], a[1], a[2] & 2, view, tail);
-            if (mapped.error) return mapped;
-        } else if (lazy) {
+            if (mapped.error) {
+                if (live) return mapped;
+                // Retain the ordinary read and EOF semantics if a host view
+                // is unavailable or the request extends into the padded tail.
+                view.reset();
+                tail.reset();
+            }
+        }
+        if (lazy) {
             auto opened = files.openMedia(a[4], base, a[5], size, media);
             if (opened.error) return opened;
-        } else if (file) {
+        } else if (file && !view) {
             bytes.resize(size);
             auto read = files.readAt(a[4], a[5], bytes.data(), DWORD(size));
             if (resilient && read.error && read.value == EIO_) {

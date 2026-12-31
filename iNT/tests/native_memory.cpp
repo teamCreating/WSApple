@@ -3407,6 +3407,74 @@ static void checkPosterDirectory(const Image& image, Bytes bytes, const std::fil
     }
 }
 
+static void checkReadOnlyFileViews(const Image& image, Bytes bytes, const std::filesystem::path& root) {
+    using namespace idroid::gen;
+    using namespace idroid::darwin;
+    struct Probe : WindowsMemory {
+        using WindowsMemory::WindowsMemory;
+        bool supportsSharedFiles() const override { return true; }
+        bool supportsChildWait() const override { return true; }
+        std::vector<const uint8_t*> views;
+        void mapShared(uint64_t base, uint64_t length, unsigned prot, void* view) override {
+            require(prot == 1);
+            views.push_back(static_cast<const uint8_t*>(view));
+            // Mirror into the native test address space, but inspect the
+            // actual host backing supplied to the translated backend below.
+            map(base, length, prot, {views.back(), size_t(length)});
+        }
+    } memory(image);
+    Mounts paths;
+    paths.sysroot = root;
+    paths.systemData = root / "var";
+    paths.systemParent = 1;
+    paths.systemPid = 42;
+    paths.systemChildren = std::make_shared<system_process::Table>();
+    Process process(memory);
+    process.load(image, bytes, {}, paths);
+    constexpr char path[] = "/usr/share/resource.bin";
+    auto file = root / (path + 1);
+    std::string contents(3 * kPage, 'a');
+    contents[kPage] = 'b';
+    contents[2 * kPage] = 'c';
+    contents += "tail";
+    require(bool(std::ofstream(file, std::ios::binary) << contents));
+    auto buffer = process.syscall(B_mmap, {0, kPage, 3, MAP_PRIVATE_ | MAP_ANON_, UINT64_MAX});
+    require(!buffer.error);
+    memory.write(buffer.value, path, sizeof path);
+    auto fd = process.syscall(B_open, {buffer.value, O_RDONLY_});
+    require(!fd.error);
+    // A guest page offset need not be a Windows allocation boundary.
+    auto range = process.syscall(B_mmap, {0, contents.size() - kPage, 1, MAP_SHARED_, fd.value, kPage});
+    require(!range.error && memory.views.size() == 2);
+    MEMORY_BASIC_INFORMATION region{};
+    auto prefix = memory.views[0], tail = memory.views[1];
+    require(VirtualQuery(prefix, &region, sizeof region) && region.Type == MEM_MAPPED &&
+            region.Protect == PAGE_READONLY);
+    require(*prefix == 'b' && !std::memcmp(tail, "tail", 4));
+    require(std::all_of(tail + 4, tail + kPage, [](auto b) { return !b; }));
+    auto denied = process.syscall(B_mprotect, {range.value, kPage, 3});
+    require(denied.error && denied.value == EACCES_);
+    auto priv = process.syscall(B_mmap, {0, kPage, 1, MAP_PRIVATE_, fd.value, 0});
+    require(!priv.error && !process.syscall(B_mprotect, {priv.value, kPage, 3}).error);
+    // The old read path accepts rounding into the final page but rejects
+    // a whole missing page, even when replacing an existing mapping.
+    auto padded = process.syscall(B_mmap, {0, 2 * kPage, 1, MAP_SHARED_, fd.value, 2 * kPage});
+    require(!padded.error && memory.views.size() == 2);
+    auto invalid = process.syscall(B_mmap, {range.value, 3 * kPage, 1, MAP_SHARED_ | MAP_FIXED_, fd.value, 2 * kPage});
+    require(invalid.error && invalid.value == EINVAL_);
+    require(!process.syscall(B_close, {fd.value}).error);
+    require(!process.syscall(B_munmap, {range.value, kPage}).error);
+    require(prefix[kPage] == 'c' && tail[0] == 't');
+    auto writer = [&] {
+        return CreateFileW(file.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           nullptr, OPEN_EXISTING, 0, nullptr);
+    };
+    require(writer() == INVALID_HANDLE_VALUE && GetLastError() == ERROR_SHARING_VIOLATION);
+    require(!process.syscall(B_munmap, {range.value + kPage, 2 * kPage}).error);
+    auto handle = writer();
+    require(handle != INVALID_HANDLE_VALUE && CloseHandle(handle));
+}
+
 // Observe copy-in at the syscall boundary, including unsuccessful lookups.
 // A second read of the same guest pointer could see different shared bytes.
 static void checkNoFollowStat(const Image& image, Bytes bytes) {
@@ -3424,6 +3492,7 @@ static void checkNoFollowStat(const Image& image, Bytes bytes) {
         require(bool(std::ofstream(root / name, std::ios::binary) << "fixture"));
     }
     checkInitProcessRecord(image, bytes, root);
+    checkReadOnlyFileViews(image, bytes, root);
     checkCloudDatabaseUUID(image, bytes, root);
     checkPosterDirectory(image, bytes, root);
     checkKeyboardContainer(image, bytes, root);
