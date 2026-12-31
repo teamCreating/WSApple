@@ -5420,3 +5420,19 @@ Verified WinUI first run and logo persistence for unpackaged builds, temporarily
 
 MSIX SHA-256 2353698c4f178969a6c47a5ec95c28f97f6e1c9048c6671e3f244041351d5695
 Public certificate SHA-256 0b058bf750a28989a81f538f4d96d3ffa706c9ab6fe27e215e01d822bb247499
+
+## 2026-12-31 22:13:49 +08:00 — CPU 6, share one x64 software TLB check across A64 load pairs
+
+Added an opt-in `-PairedLoads` patch to the Windows x64 Unicorn build. Ordinary little-endian 64-bit GPR LDP and LDNP with distinct nonzero destinations can use the pair operation in the locally stopped, cache-configured iOS runner. The generated code selects the TLB entry with the starting address and compares the page of the final byte against its read tag. A hit performs two ordered 8-byte loads. A miss uses the original helper twice with the original access widths and guest restore PC. Both calls test for a local exit before publishing either register. Writeback remains in the A64 front end. Vector, signed, zero-register, hooked and cache-free cases retain the regular path. Stores are unchanged. An earlier alignment-only check made +8 loads take about 156 thread cycles per pair. It was replaced with the full 16-byte page-span check before the formal comparison.
+
+On 94d840c, build A using `./iNT/tools/build-unicorn.ps1 -Output ./build/a/unicorn.a` and B using `./iNT/tools/build-unicorn.ps1 -PairedLoads -Output ./build/b/unicorn.a`. Run `./iNT/tests/unicorn_pair_load.ps1 -Baseline ./build/a/unicorn.a -Candidate ./build/b/unicorn.a` from PowerShell 7. The measured x64 archives had SHA-256 prefixes 522CD3005F6D933C and 988FA0A24840A270. Each process checks the sums of both destinations after eight pairs per loop for 100,000 loops. After a warmup, take the median of five batches, then the median across 12 alternating AB/BA pairs. Thread cycles include the accumulator and loop instructions. The raw samples are in [the comparison CSV](docs/ios-unicorn-pair-load-94d840c.csv).
+
+| Case | A cycles/pair | B cycles/pair | Median within-pair decrease | B wins |
+|---|---:|---:|---:|---:|
+| LDP | 5.520 | 3.671 | 30.05% | 12/12 |
+| LDNP | 5.525 | 3.766 | 29.99% | 12/12 |
+| LDP at offset 8 | 5.287 | 3.687 | 31.40% | 12/12 |
+
+Both archives passed 4 and 16 KiB page checks with a virtual TLB, disjoint code and data, regular and unaligned pairs, a missing or read-protected second page, register and PC preservation on failure, recovery after restoring permissions, base aliasing, ordered hooks and an MMIO stop during the first read. The candidate also passed unicorn_budget, unicorn_shared_tlb, unicorn_store_exit and unicorn_indirect. No whole-application timing was taken.
+
+The normal permission tests follow `Engine::protect` in `engines/ios/unicorn.cpp`, which flushes the TLB with a shared cache. Run `./iNT/build/cpu6/A.exe --unflushed` and `./iNT/build/cpu6/B.exe --unflushed` separately for the physical-mapping negative control without a cache. Both returned 3 on this machine. After warming a pair across a page boundary and changing the second page from all access to write-only, both could still read the previous second word on both page sizes until a TLB flush. Both then reported UC_ERR_READ_PROT. This existing issue in the cache-free path needs a separate permission-invalidation fix. The pair optimization is disabled on that path.
