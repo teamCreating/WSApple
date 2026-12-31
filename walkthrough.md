@@ -5420,3 +5420,13 @@ Verified WinUI first run and logo persistence for unpackaged builds, temporarily
 
 MSIX SHA-256 2353698c4f178969a6c47a5ec95c28f97f6e1c9048c6671e3f244041351d5695
 Public certificate SHA-256 0b058bf750a28989a81f538f4d96d3ffa706c9ab6fe27e215e01d822bb247499
+
+## 2026-12-31 22:25:41 +08:00 | Phase 5A Perf 4
+
+Reserved the guest range and full guest budget up front for eligible private zero-filled read/write mmap and Mach allocations of at least 256 KiB. The translated backend with a virtual TLB maps up to four neighbouring guest pages on CPU access, syscall copies or memory-entry capture. Boundaries, holes, protections and existing backing limit each run. Zero advice skips untouched pages. Fixed, shared, permanent, purgeable and initialized mappings retain their prior handling.
+
+Compared this branch with 94d840c in separate x64 release builds on Windows. Each 24C69 run used a fresh copy of the same stopped data volume with 9,357 live owner records rebound, 192 slots, idle exit, clock divisor 3, network off and a 390x844@3 GPU window. Used the first launchd clock and the 64th metric-spawn timestamp, converted from guest ticks. Took the first host sample at or beyond that launch and closed the window about three seconds later. Both runs exited cleanly. This single pair measures early startup only. All 39 ARM64 runtime tests passed on both builds.
+
+A then B reached the marker in 24.344 and 21.639 seconds. Both samples had 64 spawns and 47 live hosts. Aggregate private commit was 4,440.66 and 3,973.24 MiB respectively. This is a 467.42 MiB reduction in this pair. Scheduling and page-touch differences can influence the result.
+
+Built tests/system/anonymous_commit.c like arenas.c with the Darwin linker and libSystem.tbd. Ran tests/anonymous_commit.py with baseline, candidate, sysroot and guest arguments in ABBA order. A 32 MiB mmap and 32 MiB Mach allocation together raised private commit by 64.91 MiB versus 0.78 MiB at reservation, about 65 versus 1.63 to 1.70 MiB at 1% touched, and 65 versus 17.26 to 17.38 MiB at 25%. Fully touched memory cost 66.18 MiB versus about 65 MiB eager. After unmapping, about 2 MiB remained above the initial sample versus 1.12 to 1.74 MiB eager. The guest verified zero fill, protection changes, written bytes, partial unmapping and fixed replacement. Dense workloads pay extra mapping overhead.

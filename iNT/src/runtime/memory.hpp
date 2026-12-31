@@ -14,6 +14,8 @@ public:
     virtual bool hasThreadPointer() const { return false; }
     virtual bool canMapGuestCode() const { return false; }
     virtual bool canPageIn() const { return false; }
+    // Requires a data fault callback before every first CPU access.
+    virtual bool canFaultAnonymous() const { return false; }
     // Drop cached writable translations before returning a private page's
     // footprint credit. Backends without a translation cache need no work.
     virtual void rearmWrite(uint64_t) {}

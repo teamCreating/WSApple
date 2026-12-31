@@ -813,6 +813,7 @@ public:
         check(uc_mem_map_ptr(uc, base, length, prot, view));
     }
     bool canPageIn() const override { return cache != nullptr; }
+    bool canFaultAnonymous() const override { return cache != nullptr; }
     void rearmWrite(uint64_t page) override { iuwp_rearm_write(uc, page, kPage); }
     bool mapImmutableCachePage(uint64_t page) override {
         if (!sharedFloor) return false;

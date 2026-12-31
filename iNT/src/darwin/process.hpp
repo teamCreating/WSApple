@@ -498,6 +498,31 @@ class Process {
         }
     }
 
+    // Keep the regular per-page reservation and quota for small arenas.
+    // Group neighbouring pages to bound backend region fragmentation.
+    static constexpr uint64_t anonymousBatch = 4 * kPage;
+    bool deferAnonymous(uint64_t size) const {
+        return size >= 4 * anonymousBatch && memory.canFaultAnonymous();
+    }
+    void materializeAnonymous(uint64_t base, Page& page) {
+        if (!page.reservedOnly || !page.prot) return;
+        const auto low = base - base % anonymousBatch;
+        auto same = [&](const Page& other) {
+            return other.reservedOnly && other.prot == page.prot && other.regionBase == page.regionBase;
+        };
+        auto begin = pages.find(base);
+        auto end = std::next(begin);
+        while (begin != pages.begin() && begin->first > low &&
+               std::prev(begin)->first + kPage == begin->first && same(std::prev(begin)->second)) --begin;
+        auto stop = base + kPage;
+        while (stop < low + anonymousBatch && end != pages.end() && end->first == stop && same(end->second)) {
+            stop += kPage;
+            ++end;
+        }
+        memory.map(begin->first, stop - begin->first, page.prot, {});
+        for (; begin != end; ++begin) begin->second.reservedOnly = false;
+    }
+
     bool faultAnonymous(uint64_t base) {
         if (!covers(coldAnonymous, base, base + kPage) || privateAvailable() < kPage) return false;
         memory.map(base, kPage, 3, {});
@@ -575,6 +600,7 @@ class Process {
         auto validate = [&](uint64_t p, Page& page) {
             if ((page.prot & prot) != prot ||
                 (releasable && !page.releasable && !(allowPermanent && page.permanent))) return false;
+            if (prot && !releasable && page.reservedOnly) materializeAnonymous(p, page);
             if ((prot & 1) && page.source) loadMedia(p, page);
             if ((prot & 2) && !releasable) chargePrivate(p, page);
             return true;
@@ -3774,7 +3800,9 @@ class Process {
             return replaceCacheData(address, size, prot, maximum);
         }
         if (auto error = prepareMapping(address, size, mask, flags & ~(purgeable | permanent))) return error;
-        reserve(address, size, prot, initial, !(flags & permanent), maximum & 3);
+        const bool defer = initial.empty() && prot == 3 && (flags & 1) &&
+                           !(flags & (permanent | purgeable | overwrite)) && deferAnonymous(size);
+        reserve(address, size, prot, initial, !(flags & permanent), maximum & 3, {}, {}, false, defer);
         if (flags & permanent)
             for (auto p = address; p < address + size; p += kPage) pages.at(p).permanent = true;
         if (flags & purgeable) makePurgeable(address, size);
@@ -4001,7 +4029,8 @@ class Process {
         struct alignas(64) Storage { uint8_t bytes[kPage]; };
         backing.reserve(size / kPage);
         for (auto p = source; p < source + size; p += kPage) {
-            const auto& page = pages.at(p);
+            auto& page = pages.at(p);
+            if (page.reservedOnly) materializeAnonymous(p, page);
             if (transport) {
                 auto data = static_cast<uint8_t*>(transport.get()) + (p - source);
                 if (page.view) std::memcpy(data, page.view.get(), kPage);
@@ -4436,6 +4465,8 @@ class Process {
             // Both backings belong to the same guest mmap region.
             for (auto p = base; p < base + size; p += kPage) pages.at(p).setRegion(base, size);
         } else {
+            if (!file && !fixed && !shared && !(vmFlags & purgeable) && a[2] == 3 && deferAnonymous(size))
+                reservation = true;
             reserve(base, size, unsigned(a[2]), bytes, true, maximum, std::move(media), std::move(view), file, reservation);
         }
         if (shared && !file) {
@@ -4543,7 +4574,7 @@ class Process {
         } else if (behavior == zero) {
             static constexpr std::array<uint8_t, kPage> empty{};
             for (auto it = pages.lower_bound(start); it != pages.end() && it->first < end; ++it)
-                memory.write(it->first, empty.data(), empty.size());
+                if (!it->second.reservedOnly) memory.write(it->first, empty.data(), empty.size());
         }
         return {0};
     }
@@ -4978,6 +5009,7 @@ public:
             recent = &*found;
         }
         auto* it = recent;
+        if (it->second.reservedOnly && (reading || writing)) materializeAnonymous(base, it->second);
         if (reading && (it->second.prot & 1) && it->second.source) loadMedia(it->first, it->second);
         if (membership.memoryLimitMB && (it->second.prot & 2)) {
             if (writing) chargePrivate(it->first, it->second);
