@@ -314,8 +314,10 @@ class Engine final : public Memory {
         process.endWorkSlice();
         auto reason = std::exchange(action, Switch::none);
         bool requeue = false;
-        // Defer the save until we know whether another runnable thread won.
-        const bool live = reason == Switch::rotate;
+        // Polling and sleeping leave the stopped CPU in place. A wait can
+        // complete before another guest runs, just like a quantum rotation.
+        // Keep the synchronization stamp from before polling in both cases.
+        const bool live = reason == Switch::rotate || reason == Switch::wait;
         if (reason == Switch::park) {
             if (!current) throw std::runtime_error("cannot park main thread");
             idle.push_front(current);
@@ -343,10 +345,15 @@ class Engine final : public Memory {
             if (process.newPthread()) break;
             auto beforeWorkTimers = next;
             if (runnable(idle) != idle.end()) {
-                if ((service || reason != Switch::rotate || process.nextTimer() <= Clock::now()) && process.workPending())
-                    break;
-                // Sampling sockets and vnode watches advances their deadlines.
-                next = std::min(next, process.nextTimer());
+                // A rotation before the next deadline needs only one walk of
+                // the workqueue notes. Re-read after a scan that can rearm them.
+                const bool probe = service || reason != Switch::rotate;
+                auto timer = probe ? Clock::time_point::min() : process.nextTimer();
+                if (probe || timer <= Clock::now()) {
+                    if (process.workPending()) break;
+                    timer = process.nextTimer();
+                }
+                next = std::min(next, timer);
             }
             auto it = std::find_if(ready.begin(), ready.end(), [&](size_t id) {
                 return process.canResume(id, beforeWorkTimers);

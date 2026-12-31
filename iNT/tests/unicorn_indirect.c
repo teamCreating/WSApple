@@ -118,6 +118,9 @@ static void scenario(int profile, int collision, int bench) {
             if (get(uc, UC_ARM64_REG_X0) != 62 || get(uc, UC_ARM64_REG_X3)) exit(12);
             run(uc, b, 31, 1, j & 1, UC_ERR_OK);
         }
+        /* Three live targets compete for two slots. A previously translated
+         * victim must return through the full table, distinct from a cold exit. */
+        if (profile && !(stats[1] + stats[4] + stats[7] + stats[10])) exit(14);
     }
 
     /* Exercise the explicit translation API with both ways populated.

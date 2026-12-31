@@ -23,8 +23,6 @@ $dispatchCost = "$PSScriptRoot/unicorn/dispatch-cost.patch"
 $key += " $((Get-FileHash -LiteralPath $dispatchCost).Hash)"
 $btypeLookup = "$PSScriptRoot/unicorn/btype-lookup.patch"
 $key += " $((Get-FileHash -LiteralPath $btypeLookup).Hash)"
-$tbMatch = "$PSScriptRoot/unicorn/tb-match.patch"
-$key += " $((Get-FileHash -LiteralPath $tbMatch).Hash)"
 $pacVaLayout = "$PSScriptRoot/unicorn/pac-va-layout.patch"
 $key += " $((Get-FileHash -LiteralPath $pacVaLayout).Hash)"
 $authenticatedLoad = "$PSScriptRoot/unicorn/authenticated-load.patch"
@@ -50,6 +48,8 @@ if ($Architecture -eq 'x64') {
     $key += " $((Get-FileHash -LiteralPath $simd).Hash)"
 }
 if ($Architecture -eq 'arm64') {
+    $tbMatch = "$PSScriptRoot/unicorn/tb-match.patch"
+    $key += " $((Get-FileHash -LiteralPath $tbMatch).Hash)"
     $patch = "$PSScriptRoot/unicorn/veh-arm64.patch"
     $callback = "$PSScriptRoot/unicorn/veh-arm64.S"
     $key += " $((Get-FileHash $patch).Hash) $((Get-FileHash $callback).Hash)"
@@ -111,9 +111,13 @@ try {
     (Get-Content -LiteralPath $btypeLookup -Raw).Replace("`r`n", "`n") |
         git -C $repo apply --cached --whitespace=error -
     if ($LASTEXITCODE) { throw 'Cannot reuse Unicorn A64 branch-type flags' }
-    (Get-Content -LiteralPath $tbMatch -Raw).Replace("`r`n", "`n") |
-        git -C $repo apply --cached --whitespace=error -
-    if ($LASTEXITCODE) { throw 'Cannot adapt Unicorn jump cache comparison' }
+    # Keep short-circuit key checks on x64. Combining all the differences
+    # forces register spills when both jump-cache slots share a refill key.
+    if ($Architecture -eq 'arm64') {
+        (Get-Content -LiteralPath $tbMatch -Raw).Replace("`r`n", "`n") |
+            git -C $repo apply --cached --whitespace=error -
+        if ($LASTEXITCODE) { throw 'Cannot adapt Unicorn jump cache comparison' }
+    }
     (Get-Content -LiteralPath $pacVaLayout -Raw).Replace("`r`n", "`n") |
         git -C $repo apply --cached --whitespace=error -
     if ($LASTEXITCODE) { throw 'Cannot reuse Unicorn A64 layout for pointer authentication' }

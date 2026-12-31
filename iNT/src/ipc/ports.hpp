@@ -2535,15 +2535,23 @@ public:
         }
     }
     bool receiverReady() const {
-        if (!senders.empty() && (sessionDisconnected || sendPoll <= Clock::now())) return true;
-        for (auto& w : semaphoreWaiters)
-            if (w.signalled || !semaphores.contains(w.name) || w.deadline <= Clock::now()) return true;
+        // This is only a wake hint. Sample time once after scanning for
+        // ready messages, and skip the clock entirely for indefinite waits.
+        auto earliest = Clock::time_point::max();
+        if (!senders.empty()) {
+            if (sessionDisconnected) return true;
+            earliest = sendPoll;
+        }
+        for (auto& w : semaphoreWaiters) {
+            if (w.signalled || !semaphores.contains(w.name)) return true;
+            earliest = std::min(earliest, w.deadline);
+        }
         for (auto& w : receivers) {
             auto name = w.message.rcv_name;
-            if (receiveState(name) != ReceiveState::empty || (w.sharedReply && sessionDisconnected) ||
-                w.deadline <= Clock::now()) return true;
+            if (receiveState(name) != ReceiveState::empty || (w.sharedReply && sessionDisconnected)) return true;
+            earliest = std::min(earliest, w.deadline);
         }
-        return false;
+        return earliest != Clock::time_point::max() && earliest <= Clock::now();
     }
     template<class Guest, class Notify>
     Clock::time_point pollReceivers(Guest& guest, Notify notify) {
@@ -2554,7 +2562,7 @@ public:
             uint32_t result;
             if (it->signalled) result = success;
             else if (!semaphores.contains(it->name)) result = terminated;
-            else if (it->deadline <= Clock::now()) result = timedOut;
+            else if (it->deadline != Clock::time_point::max() && it->deadline <= Clock::now()) result = timedOut;
             else {
                 next = std::min(next, it->deadline);
                 ++it;
@@ -2576,7 +2584,7 @@ public:
                 if (trace) std::fprintf(stderr, " ipc=reply-abandoned port=%x ", name);
                 result = this->notify(name, notifySendOnce, 0)
                     ? receive(guest, it->message, it->auxBuffer, it->auxCapacity) : MACH_RCV_PORT_DIED;
-            } else if (it->deadline <= Clock::now()) result = MACH_RCV_TIMED_OUT;
+            } else if (it->deadline != Clock::time_point::max() && it->deadline <= Clock::now()) result = MACH_RCV_TIMED_OUT;
             else {
                 next = std::min(next, it->deadline);
                 ++it;

@@ -1,7 +1,7 @@
 --- a/qemu/include/exec/tb-lookup.h
 +++ b/qemu/include/exec/tb-lookup.h
-@@ -49,6 +49,30 @@
-     return (addr_diff | state_diff) == 0;
+@@ -41,6 +41,30 @@
+            (tb_cflags(tb) & (CF_HASH_MASK | CF_INVALID)) == cf_mask;
  }
 
 +/* A pair always lies in the same aligned page-invalidation range.
@@ -31,7 +31,7 @@
  /* Might cause an exception, so have a longjmp destination ready */
  static inline TranslationBlock *
  tb_lookup__cpu_state(CPUState *cpu, target_ulong *pc, target_ulong *cs_base,
-@@ -65,19 +89,19 @@
+@@ -57,19 +81,19 @@
          cpu_get_tb_cpu_state(env, pc, cs_base, flags);
      }
      hash = tb_jmp_cache_hash_func(env->uc, *pc);
@@ -67,7 +67,36 @@
              UC_TB_COPY(&cur_tb, tb);
 --- a/qemu/accel/tcg/tcg-runtime.c
 +++ b/qemu/accel/tcg/tcg-runtime.c
-@@ -169,10 +169,10 @@
+@@ -160,29 +160,54 @@
+     return tb->tc.ptr;
+ }
+
+-/* Keep the common hit a leaf function. On a miss let Unicorn handle
+- * dynamic flags, the full table, cache refill and the exit trampoline. */
+-static inline void *iuwp_lookup_cached(CPUArchState *env)
+-{
++/* A validated A64 miss already probed both ways. Keep the four
++ * arguments in x64 registers and tail-call the refill on that path.
++ * The full table still translates the PC and checks both code pages. */
++static __attribute__((noinline)) void *
++iuwp_lookup_refill(CPUArchState *env, unsigned hash, uint32_t flags, uint32_t cf)
++{
++    CPUState *cpu = env_cpu(env);
++    TranslationBlock *tb = tb_htable_lookup(cpu, env->pc, 0, flags, cf);
++    if (!tb) {
++        return env->uc->tcg_ctx->code_gen_epilogue;
++    }
++    iuwp_tb_install(cpu, hash, tb);
++    return tb->tc.ptr;
++}
++
++/* In production counts is constant NULL. Only diagnostic blocks need
++ * to distinguish a table hit from an exit to the translation loop. */
++static inline QEMU_ALWAYS_INLINE void *iuwp_lookup(CPUArchState *env, uint64_t *counts)
++{
++    void *code;
+     uint32_t flags;
+     if (likely(iuwp_a64_tb_flags(env, &flags))) {
          CPUState *cpu = env_cpu(env);
          target_ulong pc = env->pc;
          unsigned hash = tb_jmp_cache_hash_func(env->uc, pc);
@@ -77,9 +106,48 @@
 -        if (likely(iuwp_tb_match(cpu, tb, pc, 0, flags, cf))) {
 +        TranslationBlock *tb = iuwp_tb_probe(cpu, hash, pc, 0, flags, cf);
 +        if (likely(tb)) {
++            if (counts) {
++                counts[0]++;
++            }
              return tb->tc.ptr;
          }
-     }
+-    }
+-    return NULL;
++        code = iuwp_lookup_refill(env, hash, flags, cf);
++    } else {
++        /* Single stepping and dynamic state require a full CPU lookup. */
++        code = iuwp_lookup_slow(env);
++    }
++    if (counts) {
++        counts[code == env->uc->tcg_ctx->code_gen_epilogue ? 2 : 1]++;
++    }
++    return code;
+ }
+
+ void *HELPER(lookup_tb_ptr)(CPUArchState *env)
+ {
+-    void *code = iuwp_lookup_cached(env);
+-    return likely(code) ? code : iuwp_lookup_slow(env);
++    return iuwp_lookup(env, NULL);
+ }
+
+ /* Only diagnostic blocks call this helper. Keep the production lookup and
+@@ -190,14 +215,7 @@
+ void *HELPER(iuwp_profile_lookup)(CPUArchState *env, uint32_t kind)
+ {
+     uint64_t *counts = env->uc->iuwp_dispatch_stats + kind * 3;
+-    void *code = iuwp_lookup_cached(env);
+-    if (code) {
+-        counts[0]++;
+-        return code;
+-    }
+-    code = iuwp_lookup_slow(env);
+-    counts[code == env->uc->tcg_ctx->code_gen_epilogue ? 2 : 1]++;
+-    return code;
++    return iuwp_lookup(env, counts);
+ }
+
+ void iuwp_dispatch_stats(uc_engine *uc, uint64_t stats[15])
 --- a/qemu/accel/tcg/translate-all.c
 +++ b/qemu/accel/tcg/translate-all.c
 @@ -28,7 +28,7 @@

@@ -193,8 +193,10 @@ class Process {
         std::array<char, 64> name{}; // XNU MAXTHREADNAMESIZE, including the terminator
         uint32_t signalMask = 0;
         bool bsdSemaphore = false, signalWait = false;
-        std::optional<Args> childWait;
     };
+    // Only blocked wait4 callers need an argument bank. Keep the former
+    // ascending slot order when multiple threads can reap the same child.
+    std::map<size_t, Args> childWaits;
     // Workqueue slots retain their stack and TLS between upcalls. Ordinary
     // pthreads use a separate range and bring their own libpthread stack.
     static constexpr size_t firstPthread = 33;
@@ -322,6 +324,7 @@ class Process {
         if (a[0] && a[1]) machChange({idroid::ipc::kTaskName, a[0], a[1]}, true);
         if (a[3]) ports.trap(*this, idroid::gen::M_semaphore_signal_trap, {a[3]});
         ports.retireThreadPort();
+        childWaits.erase(current);
         threads[current] = {};
         retired = true;
         return {0};
@@ -4624,7 +4627,7 @@ public:
     }
     bool waiting() const {
         return locks.blocking || ports.blocking || network.blocking ||
-            threads[current].signalWait || threads[current].childWait.has_value() ||
+            threads[current].signalWait || (!childWaits.empty() && childWaits.contains(current)) ||
             (!overrideWaits.empty() && overrideWaits.contains(current));
     }
     static Result semaphoreResult(uint32_t kr) {
@@ -4733,8 +4736,7 @@ public:
                 throw system_process::SignaledExit(system_process::GuestSignal::kill, false,
                     "idle-exit pid=" + std::to_string(ports.selfPid) + " path=" + executablePath);
         }
-        if (children && (awaitingCritical ||
-            std::ranges::any_of(threads, [](const auto& t) { return t.childWait.has_value(); }))) {
+        if (children && (awaitingCritical || !childWaits.empty())) {
             if (children->idleUntil(wake, message, wakeTimer.get())) ports.messageSignalled();
             return;
         }
@@ -4814,14 +4816,14 @@ public:
             locks.completed.pop_front();
             notify(completion.thread, completion.result);
         }
-        for (size_t index = 0; index < threads.size(); ++index) {
-            auto& wait = threads[index].childWait;
-            if (!wait) continue;
-            if (auto result = waitChild(*wait)) {
-                wait.reset();
+        for (auto it = childWaits.begin(); it != childWaits.end();) {
+            if (auto result = waitChild(it->second)) {
+                auto index = it->first;
+                it = childWaits.erase(it);
                 notify(index, *result);
             } else {
                 next = std::min(next, std::chrono::steady_clock::now() + std::chrono::milliseconds(10));
+                ++it;
             }
         }
         return next;
@@ -4837,7 +4839,7 @@ public:
             1u + std::count_if(threads.begin() + 1, threads.end(),
                 [](const auto& t) { return t.tsd != 0; }) >= membership.threadLimit;
     }
-    bool workPending() { return (!atThreadLimit() || idleWorkers) && work.pending(*this); }
+    bool workPending() { return (idleWorkers || !atThreadLimit()) && work.pending(*this); }
     bool beginWorkSlice() { return work.beginSlice(current); }
     void endWorkSlice() { work.endSlice(current); }
     bool canResume(size_t index, std::chrono::steady_clock::time_point& wake) {
@@ -5713,7 +5715,7 @@ public:
         }
         case B_wait4: case B_wait4_nocancel:
             if (auto result = waitChild(a)) return *result;
-            threads[current].childWait = a;
+            childWaits.insert_or_assign(current, a);
             return {0};
         case B_exit:
             exited = true;
