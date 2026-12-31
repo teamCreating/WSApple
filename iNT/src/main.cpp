@@ -748,6 +748,7 @@ static int runBootPanel(iuwp::Mounts paths, bool trace, const wchar_t* capture, 
         std::thread reader([&] {
             try {
                 BootPanel::Stamp stamp{};
+                const bool measurePaint = window && bootMetrics();
                 bool firstFrame = window && evidence;
                 for (;;) {
                     bool last = stop.load();
@@ -798,6 +799,9 @@ static int runBootPanel(iuwp::Mounts paths, bool trace, const wchar_t* capture, 
                             extra.clear();
                         }
                         if (desktop.present) {
+                            // Correlate window paints with actual panel publications.
+                            // Repaints of a retained frame keep the same sequence.
+                            if (measurePaint) frame.profileSequence = stamp.sequence;
                             desktop.present(std::move(frame));
                             if (firstFrame) {
                                 firstFrame = false;
