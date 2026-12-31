@@ -299,9 +299,8 @@ pub(super) struct Signal {
 }
 
 impl Signal {
-    // Called only after the render has been scheduled on the runtime's one queue.
-    // The window can enqueue its GPU wait immediately. The worker retains the
-    // semaphore and keeps Metal completion callbacks behind actual completion.
+    // Called after successful render completion. Keep the imported semaphore
+    // alive until the GPU has signaled the consumer's fence.
     pub fn submit(&self, direct: bool) -> Option<()> {
         let fence = self.fence.as_ref()?;
         let gpu = PLATFORM.get()?.system_default_device()?;

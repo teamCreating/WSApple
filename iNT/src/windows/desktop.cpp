@@ -1007,7 +1007,8 @@ struct Desktop {
         if (SetWindowPos(window, nullptr, x, y, w, h, SWP_NOACTIVATE | SWP_NOZORDER)) landscape = wide;
     }
 
-    void create(std::wstring_view appTitle, Display& display, const std::filesystem::path& documentHome) {
+    void create(std::wstring_view appTitle, Display& display, const std::filesystem::path& documentHome,
+                bool pixelPanel) {
         title = appTitle;
         previousDpi = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         if (!previousDpi) winError("set desktop DPI awareness");
@@ -1029,10 +1030,20 @@ struct Desktop {
             !AdjustWindowRectExForDpi(&border, style, FALSE, 0, dpi)) winError("size desktop window");
         auto dx = border.right - border.left, dy = border.bottom - border.top;
         int width = work.right - work.left, height = work.bottom - work.top;
-        scale = std::min({scale, (width - dx) / double(display.width), (height - dy) / double(display.height)});
+        const double fit = std::min((width - dx) / double(display.width), (height - dy) / double(display.height));
+        scale = std::min(scale, fit);
         if (!(scale > 0)) throw std::runtime_error("desktop work area is too small");
         int w = int(std::lround(display.width * scale) + dx);
         int h = int(std::lround(display.height * scale) + dy);
+        // Some full-screen renderers choose their drawable from the panel
+        // bounds even when UIKit advertises a higher backing scale. Size the
+        // virtual panel in pixels independently of the initial window. Keep
+        // its aspect ratio and cap the backing size at the phone's 3x mode.
+        if (pixelPanel) {
+            const double backing = std::clamp(fit, 1., 3.);
+            display = {float(std::round(display.width * backing)),
+                       float(std::round(display.height * backing)), 1};
+        }
         if (!CreateWindowExW(0, className, title.c_str(), style,
                 work.left + (width - w) / 2, work.top + (height - h) / 2, w, h,
                 nullptr, nullptr, instance, this)) winError("create desktop window");
@@ -1313,7 +1324,9 @@ int runDesktop(std::wstring_view title, Mounts paths, std::function<int(const Mo
         "IUWP_DIRECT_COMPOSITION=1") != paths.environment.end();
     desktop.autoOrient = paths.autoOrient;
     desktop.landscape = paths.display.width > paths.display.height;
-    desktop.create(title, paths.display, paths.runtime.empty() ? std::filesystem::path{} : paths.home);
+    const bool pixelPanel = desktop.autoOrient && desktop.landscape && !paths.runtime.empty() &&
+        std::filesystem::is_regular_file(paths.runtime / "iUWPGPU.bundle" / "iUWPGPU");
+    desktop.create(title, paths.display, paths.runtime.empty() ? std::filesystem::path{} : paths.home, pixelPanel);
     // UIKit exposes the device's native portrait coordinate space even when
     // its scene starts landscape. The scene owns the drawable rotation.
     if (paths.autoOrient && desktop.landscape)

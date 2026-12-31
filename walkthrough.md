@@ -5380,3 +5380,13 @@ Built with zero warnings and errors. Verified the live update offer and cancel d
 ## 2026-12-31 13:34:16 UTC+08:00 · Merge launcher into main for v0.1.2
 
 Merged launcher fac9038 into the latest origin/main 9366165. Both branches appended walkthrough entries, retained here in chronological order. All code merged without conflict. The offline support checks and whitespace validation passed. Selected v0.1.2 because the local 0.1.1 tag identifies an earlier revision. Package the merged WinUI build and refreshed Windows x64 runtime with the verified redistributable dependencies from v0.1.0.
+
+## 2026-12-31 15:36:38 UTC+08:00 · Order shared GPU frames and size automatic landscape panels
+
+Metal scheduling can precede the Vulkan batch submission. A separate fence signal could then reach D3D12 before the texture contained the new frame. Publish the signal at the asynchronous worker's existing successful completion point for direct and copy paths. This trades some overlap for correct ordering without introducing CPU pixel readback. The panel test now checks pixels after the producer fence and before worker retirement.
+
+For automatic landscape sessions with the GPU runtime, derive panel pixels from the available desktop area at the original aspect ratio, bounded to 1x–3x. Keep the initial window DPI sizing, explicit displays and portrait startup unchanged. Higher resolution can increase GPU load.
+
+Reproduced stale title frames over the Phigros 4.2.0 build 5 privacy dialog with v0.1.2. The fence-only run at 844×390 and the combined run at 1902×879 showed no such reversions in sampled windows. Tested windowed and maximized with isolated app data and launcher-equivalent arguments. A separate saved profile reached chapters, song selection and gameplay. All 480 frames in an eight-second chart sample used D3D12. This was a short sample, not a full-song benchmark. The installed package was untouched.
+
+Passed the shared panel and desktop input checks, 24 catalog tests and 15 GPU tests. The initial offscreen timeout cleared after rebuilding the stale metalpass guest from current sources.

@@ -399,6 +399,18 @@ bool testDrawable() {
                     // GPU wait can be enqueued before the worker reports completion.
                     CHECK(paintComposition(layers, window.handle, frame));
                     CHECK(layers.usingD3D12());
+                    // A consumer relies only on the exported fence, not the
+                    // worker future. Verify the pixels before polling status,
+                    // releasing the target or otherwise draining the worker.
+                    auto* fence = static_cast<ID3D12Fence*>(frame.producerFence.get());
+                    HANDLE ready = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+                    CHECK(ready);
+                    const bool signaled = SUCCEEDED(fence->SetEventOnCompletion(token, ready)) &&
+                                          WaitForSingleObject(ready, 5000) == WAIT_OBJECT_0;
+                    CloseHandle(ready);
+                    CHECK(signaled);
+                    CHECK(readSharedD3D11(frame, pixels));
+                    CHECK(pixelsMatch(pixels, color));
                 }
                 if (i % 2) CHECK(command(IuwpDrawStatus, token, 1, {}, 0, 0, {}) == 1);
                 CHECK(command(IuwpDrawRetire, token, 0, {}, 0, 0, {}));

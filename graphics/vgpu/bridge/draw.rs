@@ -772,17 +772,18 @@ impl Client {
         let on = OnFault::Return;
         profile_gpu(&cb, kind);
         cb.commit(on).ok()?;
-        if let Some(signal) = signal {
-            if cb.rt().wait_until_scheduled().is_ok() && cb.status() != CommandBufferStatus::ERROR {
-                // If queue submission fails the window waits for worker completion.
-                let _ = signal.submit(kind == "direct");
-            }
-        }
         cb.wait_until_completed(on).ok()?;
         if cb.status() != CommandBufferStatus::COMPLETED {
             eprintln!("reims-vgpu resident command buffer error {:?}", cb.error());
             self.queue = None;
             return None;
+        }
+        // Scheduled means the buffer joined a batch, not that vkQueueSubmit
+        // has run. A separate signal on the same queue can overtake the batch.
+        // Publish only successful draws from the worker's existing completion
+        // point. A failed signal still falls back to the worker result.
+        if let Some(signal) = signal {
+            let _ = signal.submit(kind == "direct");
         }
         Some(())
     }
