@@ -2517,6 +2517,8 @@ def prepare_idroid_data(root, data, mode, reuse=False):
             marker.write(mode + "\n")
     persona = idroid_services.seed_data_volume(data)
     staged = idroid_services.stage_system_apps(root, data) if not reuse and mode == "skip-setup" else []
+    if mode == "skip-setup":
+        idroid_services.stage_widget_intents(root, data)
     home = seed_idroid_home(root, data) if mode == "skip-setup" else []
     idroid_services.seed_display_preferences(data)
     return home, persona, staged

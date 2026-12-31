@@ -222,6 +222,84 @@ def stage_system_apps(root, data):
     return installed
 
 
+def _container_matches(base, container, identifier, content_class):
+    if not re.fullmatch(r"[0-9A-F]{8}(?:-[0-9A-F]{4}){3}-[0-9A-F]{12}", container.name):
+        return False
+    meta = volume_path(base, container.name + "/.com.apple.mobile_container_manager.metadata.plist")
+    if not meta.is_file() or meta.stat().st_size > 4 << 20:
+        return False
+    try:
+        record = plistlib.loads(meta.read_bytes())
+    except plistlib.InvalidFileException:
+        return False
+    return (isinstance(record, dict) and record.get("MCMMetadataIdentifier") == identifier
+            and record.get("MCMMetadataContentClass") == content_class)
+
+
+def _retire_application_index(data):
+    """Let lsd rediscover new bundle resources on the next launch."""
+    base = volume_path(data, "mobile/Containers/Data/InternalDaemon")
+    if not base.is_dir():
+        return
+    for container in base.iterdir():
+        if not _container_matches(base, container, "com.apple.lsd", 10):
+            continue
+        cache = volume_path(base, container.name + "/Library/Caches")
+        for store in cache.glob("com.apple.LaunchServices-*-v*.csstore"):
+            if not re.fullmatch(r"com\.apple\.LaunchServices-\d+-v\d+\.csstore", store.name):
+                continue
+            # Keep the old, derived application index. Never edit the database
+            # or disturb the system-only store, preferences or icon layout.
+            volume_path(cache, store.name).rename(store.with_name(f"{store.name}.{uuid.uuid4()}.bak"))
+
+
+def stage_widget_intents(root, data):
+    """Include the external calendar schema in the installed widget's LS record."""
+    # 24C69 ships this configuration in a framework instead of the staged
+    # widget. Use only the reviewed firmware pair, never a data-supplied path.
+    provider = volume_path(root, "System/Library/PrivateFrameworks/CalendarWidget.framework/"
+                           "PlugIns/IntentsExtension.appex")
+    relative = Path("MobileCal.app/PlugIns/CalendarWidgetExtension.appex")
+    source = volume_path(root, Path("private/var/staged_system_apps") / relative)
+    definition = Path("Base.lproj/CalendarWidgetIntents.intentdefinition")
+    schema = volume_path(provider, definition)
+    if not schema.is_file() or not source.is_dir():
+        return
+    widget_info = volume_path(source, "Info.plist").read_bytes()
+    widget = plistlib.loads(widget_info)
+    service = plistlib.loads(volume_path(provider, "Info.plist").read_bytes())
+    if (not service.get("CFBundleIdentifier") or
+            service["NSExtension"]["NSExtensionPointIdentifier"] != "com.apple.intents-service" or
+            widget["NSExtension"]["NSExtensionPointIdentifier"] != "com.apple.widgetkit-extension" or
+            widget.get("INIntentsExtensionBundleIdentifier") != service["CFBundleIdentifier"]):
+        raise ValueError("widget and intent provider do not match")
+    supported = widget["NSExtension"]["NSExtensionAttributes"]["IntentsSupported"]
+    resource = schema.read_bytes()
+    names = {intent["INIntentName"] + "Intent" for intent in plistlib.loads(resource)["INIntents"]}
+    if not supported or not names.issuperset(supported):
+        raise ValueError("incomplete widget intent schema")
+    bundles = volume_path(data, "containers/Bundle/Application")
+    for container in bundles.iterdir():
+        if not (container / relative.parts[0]).is_dir():
+            continue
+        if not _container_matches(bundles, container, STAGED_APPS["MobileCal"][0], 1):
+            continue
+        installed = volume_path(bundles, Path(container.name) / relative)
+        if not installed.is_dir() or os.path.lexists(installed / definition.parent):
+            continue
+        info = volume_path(installed, "Info.plist")
+        if not info.is_file() or info.read_bytes() != widget_info:
+            continue
+        # The normal launcher holds the data lock. Publish a complete new
+        # resource directory only once, before the first registration scan.
+        with tempfile.TemporaryDirectory(dir=data) as tmp:
+            folder = Path(tmp) / definition.parent
+            folder.mkdir()
+            (folder / definition.name).write_bytes(resource)
+            _retire_application_index(data)
+            folder.rename(installed / definition.parent)
+
+
 def seed_display_preferences(data):
     """Keep explicit global choices. This virtual device has no Medina display pipe."""
     changed = merge_preferences(data, "Managed Preferences/mobile/.GlobalPreferences.plist", {},
