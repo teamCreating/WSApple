@@ -7,6 +7,12 @@ namespace Launcher;
 internal static class Runtime
 {
     internal static readonly string Root = FindRoot();
+    internal static readonly bool Packaged = HasPackageIdentity();
+    static bool HasPackageIdentity()
+    {
+        try { return Windows.ApplicationModel.Package.Current != null; }
+        catch (InvalidOperationException) { return false; } // Unpackaged Win32 launch.
+    }
     internal static readonly string Profile = Environment.GetEnvironmentVariable("INT_MANAGER_PROFILE")
         ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "iUWP");
     internal static string State => Path.Combine(Profile, "Launcher");
@@ -95,7 +101,8 @@ internal static class Runtime
 
     internal static Task<string> Shell(string script, string[] args, Action<string>? status = null,
         bool logSession = false) =>
-        Run("pwsh.exe", ["-NoProfile", "-NonInteractive", "-File", Path.Combine(Root, script), .. args], status,
+        Run(Packaged ? Path.Combine(Root, "PowerShell", "pwsh.exe") : "pwsh.exe",
+            ["-NoProfile", "-NonInteractive", "-File", Path.Combine(Root, script), .. args], status,
             logSession: logSession);
 
     internal static async Task Check(string system)

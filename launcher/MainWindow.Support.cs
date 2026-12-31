@@ -36,6 +36,8 @@ public sealed partial class MainWindow
         try
         {
             var release = await Support.Latest(lifetime.Token);
+            // Windows owns the MSIX installation. Never apply a portable ZIP to it.
+            if (Runtime.Packaged) release = release with { Asset = null };
             var latest = release.Version;
             if (lifetime.IsCancellationRequested) return;
             Record($"Latest stable release: {latest}");

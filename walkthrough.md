@@ -5411,3 +5411,12 @@ Verified archive integrity and 536 extracted files, ARM64 hello (exit 42), first
 
 Full SHA-256 e18f223c970ef769953ff43680329ba6254561e2ab56ff13b318e1396ccb32af
 Launcher SHA-256 57385612e6009b286ce2f97eba38d2b3dc36fbf00806faecaa324f0fd8106988
+
+## 2026-12-31 15:55:40 UTC+08:00 · WSUAP v0.1.3 MSIX distribution
+
+Built an x64 full-trust MSIX with package identity teamCreating.WSUAP and a dedicated non-exportable self-signed signing key. The packaged launcher uses bundled PowerShell and redirects updates to the release page to protect the Windows-managed installation. Documented packaging and included the manifest template. Retained the tested portable archive as an alternative without a certificate installation.
+
+Verified WinUI first run and logo persistence for unpackaged builds, temporarily registered the developer layout and opened it through its application identity, confirmed local CoreCLR loading, then unregistered it. The bundled shell ran the ARM64 hello probe. Checked the CMS signature against the exported public certificate and compared 1,420 extracted payload files. Phigros showed the F7 HUD with D3D12 at 1902×879 from the extracted payload. No system trust change was made. Windows reports the expected untrusted chain until users trust the publisher. A trusted double-click install on a clean PC remains unverified.
+
+MSIX SHA-256 2353698c4f178969a6c47a5ec95c28f97f6e1c9048c6671e3f244041351d5695
+Public certificate SHA-256 0b058bf750a28989a81f538f4d96d3ffa706c9ab6fe27e215e01d822bb247499
