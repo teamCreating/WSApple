@@ -5362,3 +5362,21 @@ Rebuilt the x64 iNT host and passed the registered app and widget signing checks
 ## 2026-12-31 13:21:59 +08:00 — Synchronize PR 2 with the startup and widget merge
 
 Merged b2426ee after the startup branch landed independently. Preserved all walkthrough entries in timestamp order. The source merged cleanly. The prior PR build passed the local native memory suite, 39 ARM64 runtime tests and the installed application helper case. GitHub Actions run 52906205285 failed the helper case with exit 49, matching the earlier main run 52895203128.
+
+## 2026-12-31 13:24:17 UTC+08:00 · Launcher updates and support
+
+Created the launcher branch in a separate worktree from 3fceedb to preserve the ongoing main merge. Added an English and Simplified Chinese support menu. Resolve the build version from Git tags or an explicit build parameter and check the canonical teamCreating/WSUAP latest stable release asynchronously. Keep update notices separate from installation progress and leave downloads to the user.
+
+Keep a bounded in-memory event history. Export it with the latest optional system session log after a privacy warning, completing the ZIP before replacing the destination. Open an editable GitHub issue with build and runtime details only.
+
+Passed the Release build, first-run and logo persistence checks, offline release parsing, ZIP and issue tests, and live menu checks for a newer release and an ahead-of-release build. Verified export cancellation after the dialog closed. Did not submit an issue, exercise the native save picker end to end or run a firmware session.
+
+## 2026-12-31 13:31:33 UTC+08:00 · In-app launcher updates
+
+Added confirmation, progress and cancellation for GitHub stable updates. Validate the asset digest, size, archive boundaries, required files and launcher assembly version before handing off to a bundled PowerShell helper. Wait for the old process, back up replaced files, restart and roll back on replacement or early startup failure. Restrict source trees to launcher files. Added a launcher-only ZIP to tag builds because the existing CI runtime archive omits WinUI.
+
+Built with zero warnings and errors. Verified the live update offer and cancel dialog with a lower test version, ran the support and WinUI smoke checks, and exercised the local tag packaging commands. Isolated update tests rejected a damaged package, relaunched after launcher-only and full updates, preserved unrelated files, and recovered after a locked file. Fixed the lock handle overload during testing. No new GitHub release was published. End-to-end installation from a newer public release and remote CI remain unverified.
+
+## 2026-12-31 13:34:16 UTC+08:00 · Merge launcher into main for v0.1.2
+
+Merged launcher fac9038 into the latest origin/main 9366165. Both branches appended walkthrough entries, retained here in chronological order. All code merged without conflict. The offline support checks and whitespace validation passed. Selected v0.1.2 because the local 0.1.1 tag identifies an earlier revision. Package the merged WinUI build and refreshed Windows x64 runtime with the verified redistributable dependencies from v0.1.0.

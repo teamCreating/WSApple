@@ -8,6 +8,9 @@
     <AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
     <AppendRuntimeIdentifierToOutputPath>false</AppendRuntimeIdentifierToOutputPath>
     <PlatformTarget>x64</PlatformTarget>
+    <EnableDefaultPriItems>false</EnableDefaultPriItems>
+    <DefaultLanguage>en-US</DefaultLanguage>
+    <Version>0.0.0</Version>
     <UseWinUI>true</UseWinUI>
     <WindowsPackageType>None</WindowsPackageType>
     <EnableMsixTooling>true</EnableMsixTooling>
@@ -18,6 +21,8 @@
     <ImplicitUsings>enable</ImplicitUsings>
   </PropertyGroup>
   <ItemGroup>
+    <EmbeddedResource Include="update.ps1" LogicalName="update.ps1" />
+    <PRIResource Include="Strings/**/*.resw" />
     <Content Include="../build/LauncherIcons/*.ico" Link="Assets/%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
     <Content Include="../docs/images/wsuap-logo*.png" Link="Assets/%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
     <PackageReference Include="Microsoft.Windows.SDK.BuildTools.MSIX" Version="1.7.20250829.1" GeneratePathProperty="true" PrivateAssets="all" />
