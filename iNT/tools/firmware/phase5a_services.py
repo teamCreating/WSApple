@@ -296,6 +296,11 @@ def supporting_files(paths):
     if "/usr/libexec/lockdownd" in paths:
         metadata.add("/System/Cryptexes/OS/usr/lib/libramrod.dylib")
     frameworks = "/System/Library/PrivateFrameworks"
+    # On a fresh volume HMDHAPMetadata constructs its initial database
+    # from this framework resource, which is outside the dyld cache.
+    homekit = f"{frameworks}/HomeKitDaemon.framework"
+    if f"{homekit}/Support/homed" in paths:
+        metadata.add(f"{homekit}/plain-metadata.config")
     extensions = "/System/Library/ExtensionKit/Extensions"
     for program, name, mount in (
         (f"{frameworks}/DeviceRecovery.framework/Support/devicerecoveryd",

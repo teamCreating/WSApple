@@ -324,6 +324,7 @@ class Process {
         if (a[2] && !ports.isSelfThread(uint32_t(a[2]))) return {EINVAL_, true};
         if (a[0] && a[1]) machChange({idroid::ipc::kTaskName, a[0], a[1]}, true);
         if (a[3]) ports.trap(*this, idroid::gen::M_semaphore_signal_trap, {a[3]});
+        ports.retireExceptions(current);
         ports.retireThreadPort();
         childWaits.erase(current);
         threads[current] = {};
@@ -4653,7 +4654,13 @@ public:
         if (kr == 14) return {EINTR_, true};
         return {EINVAL_, true};
     }
-    bool wakePending() const { return !locks.completed.empty() || ports.receiverReady(); }
+    bool wakePending() const { return !locks.completed.empty() || ports.receiverReady() || ports.exceptionReady(); }
+    bool badAccess(uint64_t code, uint64_t address, std::exception_ptr failure) {
+        auto tid = threads[current].identifier ? threads[current].identifier : current + 1;
+        return ports.raiseException(current, tid, 1, code, address, std::move(failure));
+    }
+    template<class Resume>
+    void resumeExceptions(Resume resume) { ports.resumeExceptions(resume); }
     bool awaitingService() const { return ports.awaitingService(); }
     std::optional<system_process::CriticalExit> criticalChildExit() const noexcept {
         return children ? children->criticalExit() : std::nullopt;
