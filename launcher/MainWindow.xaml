@@ -99,6 +99,8 @@
         </StackPanel>
         <TextBlock Text="System Mode" Style="{ThemeResource BodyStrongTextBlockStyle}"/>
         <TextBlock MinHeight="40" Text="在独立窗口中启动 iOS。系统数据单独保存，主屏幕交互仍在实验中。" Style="{StaticResource Detail}"/>
+        <CheckBox x:Name="CompatibilityClock" Content="使用兼容时钟"
+                  ToolTipService.ToolTip="如果启动或打开应用时超时，可选用较慢的系统时钟。"/>
         <Button x:Name="Boot" Content="启动系统" Click="StartSystem" Style="{StaticResource AccentButtonStyle}"/>
         <TextBlock x:Name="BootState" TextWrapping="Wrap" Visibility="Collapsed"/>
        </StackPanel>

@@ -267,19 +267,21 @@ public sealed partial class MainWindow : Window
     {
         if (booting || busy) return;
         booting = true;
-        Boot.IsEnabled = Settings.IsEnabled = false;
+        Boot.IsEnabled = CompatibilityClock.IsEnabled = Settings.IsEnabled = false;
         Boot.Content = "系统运行中";
         try
         {
             var key = System.Security.Cryptography.SHA256.HashData(
                 System.Text.Encoding.UTF8.GetBytes(Path.GetFullPath(system).ToUpperInvariant()));
+            // Keep one timebase across launchd, its workers and input timestamps.
+            var divisor = CompatibilityClock.IsChecked == true ? "6" : "3";
             await Shell("wsapple.ps1", ["ios", "--boot", "--sysroot", system, "--system-data",
                 Path.Combine(State, "SystemData", Convert.ToHexString(key)[..16]), "--boot-process-limit", "192", "--window",
-                "--network", "off", "--boot-clock-divisor", "6", "--display", "390x844@3"], logSession: true);
+                "--network", "off", "--boot-clock-divisor", divisor, "--display", "390x844@3"], logSession: true);
             Message("系统会话已结束。");
         }
         catch (Exception ex) { Message(ex.Message, InfoBarSeverity.Error); }
-        finally { booting = false; Boot.IsEnabled = true; Settings.IsEnabled = !busy; Boot.Content = "启动系统"; }
+        finally { booting = false; Boot.IsEnabled = CompatibilityClock.IsEnabled = true; Settings.IsEnabled = !busy; Boot.Content = "启动系统"; }
     }
 
     async Task<bool> Confirm(string title, string content, string action) =>
