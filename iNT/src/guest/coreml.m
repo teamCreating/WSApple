@@ -3,11 +3,16 @@
 #include "npu.h"
 
 extern void* class_getClassMethod(Class, SEL);
-extern void* method_setImplementation(void*, void*);
+typedef void (*Implementation)(void);
+extern Implementation method_setImplementation(void*, Implementation);
 extern void* malloc(Count);
 extern void free(void*);
 extern void dispatch_async(void*, void (^)(void));
 extern void* dispatch_get_global_queue(long, unsigned long);
+extern Count CVPixelBufferGetWidth(void*), CVPixelBufferGetHeight(void*), CVPixelBufferGetBytesPerRow(void*);
+extern uint32_t CVPixelBufferGetPixelFormatType(void*);
+extern int CVPixelBufferLockBaseAddress(void*, uint64_t), CVPixelBufferUnlockBaseAddress(void*, uint64_t);
+extern void* CVPixelBufferGetBaseAddress(void*);
 
 static id (*loadDefault)(id, SEL, NSURL*, id*);
 static id (*loadConfigured)(id, SEL, NSURL*, MLModelConfiguration*, id*);
@@ -30,6 +35,56 @@ static _Bool contiguous(MLMultiArray* array, NSArray* shape, Count bytes) {
         expected *= [shape[i-1] unsignedLongValue];
     }
     return expected == array.count;
+}
+
+// MIL pixel_buffer_to_tensor preserves the raw channel order. Leave slicing,
+// channel selection, normalization and any resizing to the compiled program.
+static _Bool copyPixels(void* buffer, NSDictionary* spec, float* input, Count bytes) {
+    const Count width = [spec[@"width"] unsignedLongValue], height = [spec[@"height"] unsignedLongValue];
+    if (!buffer || CVPixelBufferGetPixelFormatType(buffer) != 0x42475241u || // kCVPixelFormatType_32BGRA
+        !width || !height || width != CVPixelBufferGetWidth(buffer) || height != CVPixelBufferGetHeight(buffer) ||
+        width > bytes / 16 / height || width * height * 16 != bytes) return 0;
+    const uint64_t readOnly = 1;
+    if (CVPixelBufferLockBaseAddress(buffer, readOnly)) return 0;
+    const uint8_t* base = CVPixelBufferGetBaseAddress(buffer);
+    Count stride = CVPixelBufferGetBytesPerRow(buffer);
+    _Bool valid = base && stride >= width * 4 && stride <= SIZE_MAX / height;
+    if (valid) {
+        for (Count y = 0; y < height; ++y) {
+            const uint8_t* row = base + y * stride;
+            for (Count x = 0; x < width; ++x)
+                for (Count c = 0; c < 4; ++c)
+                    input[(c * height + y) * width + x] = row[4 * x + c];
+        }
+    }
+    return !CVPixelBufferUnlockBaseAddress(buffer, readOnly) && valid;
+}
+
+// The host packs all detector heads into a single flat result in MIL return
+// order. Publish them together only after validating the entire response.
+static id unpackOutputs(NSArray* outputs, const float* data, Count remaining) {
+    NSMutableDictionary* values = [NSMutableDictionary dictionaryWithCapacity:outputs.count];
+    for (Count i = 0; i < outputs.count; ++i) {
+        NSDictionary* field = outputs[i];
+        NSArray* shape = field[@"shape"];
+        MLMultiArrayDataType type = precision(field[@"type"]);
+        MLMultiArray* array = [[[MLMultiArray alloc] initWithShape:shape dataType:type error:0] autorelease];
+        Count n = array.count;
+        if (!n || n > remaining || !contiguous(array, shape, n * sizeof(float))) return 0;
+        if (type == MLMultiArrayDataTypeFloat16) {
+            _Float16* half = array.dataPointer;
+            for (Count j = 0; j < n; ++j) half[j] = data[j];
+        } else {
+            __builtin_memcpy(array.dataPointer, data, n * sizeof(float));
+        }
+        MLFeatureValue* value = [MLFeatureValue featureValueWithMultiArray:array];
+        if (!value) return 0;
+        values[field[@"name"]] = value;
+        remaining -= n;
+        data += n;
+    }
+    if (remaining || values.count != outputs.count) return 0;
+    return [[[MLDictionaryFeatureProvider alloc] initWithDictionary:values error:0] autorelease];
 }
 
 @interface IUWPCoreMLModel : MLModel {
@@ -56,7 +111,19 @@ static _Bool contiguous(MLMultiArray* array, NSArray* shape, Count bytes) {
 }
 - (id)modelDescription { return [[self original:0] modelDescription]; }
 - (id<MLFeatureProvider>)accelerate:(id<MLFeatureProvider>)features {
-    MLMultiArray* input = [[features featureValueForName:spec[@"input"]] multiArrayValue];
+    MLFeatureValue* feature = [features featureValueForName:spec[@"input"]];
+    if (spec[@"outputs"]) {
+        float* src = malloc(sizes.inputBytes);
+        float* dst = malloc(sizes.outputBytes);
+        id result = 0;
+        if (src && dst && copyPixels(feature.imageBufferValue, spec, src, sizes.inputBytes) &&
+            !iuwp_npu_model_infer(slot, src, dst, sizes))
+            result = unpackOutputs(spec[@"outputs"], dst, sizes.outputBytes / sizeof(float));
+        free(src);
+        free(dst);
+        return result;
+    }
+    MLMultiArray* input = feature.multiArrayValue;
     if (!contiguous(input, spec[@"inputShape"], sizes.inputBytes) ||
         input.dataType != precision(spec[@"inputType"])) return 0;
     MLMultiArray* output = [[[MLMultiArray alloc] initWithShape:spec[@"outputShape"]
@@ -191,9 +258,9 @@ __attribute__((constructor)) static void install(void) {
         void* basic = class_getClassMethod(cls, @selector(modelWithContentsOfURL:error:));
         void* configuredMethod = class_getClassMethod(cls, @selector(modelWithContentsOfURL:configuration:error:));
         if (!basic || !configuredMethod) return;
-        loadConfigured = method_setImplementation(configuredMethod, configured);
-        loadDefault = method_setImplementation(basic, standard);
+        loadConfigured = (__typeof__(loadConfigured))method_setImplementation(configuredMethod, (Implementation)configured);
+        loadDefault = (__typeof__(loadDefault))method_setImplementation(basic, (Implementation)standard);
         void* async = class_getClassMethod(cls, @selector(loadContentsOfURL:configuration:completionHandler:));
-        if (async) loadAsync = method_setImplementation(async, asynchronous);
+        if (async) loadAsync = (__typeof__(loadAsync))method_setImplementation(async, (Implementation)asynchronous);
     }
 }

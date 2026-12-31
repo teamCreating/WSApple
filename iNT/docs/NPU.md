@@ -18,7 +18,7 @@ The bridge handles [MLModel](https://developer.apple.com/documentation/coreml/ml
 - The standard launcher checks the executable and embedded frameworks for Core ML imports. It scans up to 8,192 bundle entries and examines up to 16 compiled `.mlmodelc` bundles containing a textual `model.mil`. Static `main` programs with one contiguous Float16 or Float32 multi-array input and output are eligible. The converter checks published feature metadata when present.
 - [The converter](../tools/coreml.py) accepts a subset of MIL 1.x including linear layers, convolutions, batch normalization, common activations, casting, elementwise arithmetic, slicing, reshape, transpose, squeeze and dimension expansion. It validates weight records, shapes and output types before staging OpenVINO IR. Limits include 512 KiB and 512 nonempty lines per program and 16,777,216 aggregate declared elements across its statements.
 - The temporary runtime exposes a model catalog and the guest bridge. Converted weights and IR stay outside guest mounts. The host compiles each selected model on its first eligible load and reuses its inference request until process exit.
-- Dynamic shapes, image and classifier interfaces, encrypted or downloaded models, alternate entry points and unsupported operations stay with Core ML. Raw private ANE clients, ANE device emulation, Vision-only applications without a Core ML import, system boot and WSM are outside this path.
+- For standalone IPAs, dynamic shapes, image and classifier interfaces, encrypted or downloaded models, alternate entry points and unsupported operations stay with Core ML. System Mode uses the separate firmware catalog below.
 
 Run the conversion checks without firmware, then exercise a temporary IPA with a prepared sysroot and a real NPU. The test application imports only system frameworks. It uses two models and checks their outputs, device selection, request reuse and exclusions.
 
@@ -28,6 +28,22 @@ Run the conversion checks without firmware, then exercise a temporary IPA with a
 ```
 
 Add `--model PATH` for each local `.mlmodelc` directory to test. The probe places a copy in a temporary IPA, sends a deterministic input through Core ML, then reports the maximum absolute difference from the OpenVINO CPU backend running the same converted graph. This checks device execution and tensor transfers. It does not measure speedup or validate conversion against Apple hardware.
+
+## System Mode and text scanning
+
+After an x64 `./build.ps1 -Npu` build, the launcher and `./wsapple.ps1 ios --boot` prepare a per-session catalog from the selected iOS firmware. The host selects an ARM64 or ARM64e bridge only for verified platform applications, extensions and services launched by launchd with a supported Core ML or Vision framework dependency. An exec replaces this selection. The local `org.iuwp.npu` lookup leaves Apple service names with launchd. The guest sees the bridge and catalog through a read-only mount. Converted weights remain on Windows.
+
+The full 24C69 firmware preparation includes Vision and text recognition resources. To add missing files to an older installation without booting it, supply its matching IPSW and System Mode root. The extractor checks the system version and launchd database first.
+
+```powershell
+./iNT/.venv/Scripts/python.exe ./iNT/tools/firmware/phase5a_services.py $ipsw $sysroot --device d27ap --extractor ./iNT/build/iuwp-firmware.exe --vision-only
+```
+
+System Mode scans framework resources for up to 128 compiled bundles and stages up to 16 supported models, prioritizing TextRecognition and Vision. The image path accepts static 32BGRA [Core ML image buffers](https://developer.apple.com/documentation/coreml/mlfeaturevalue/imagebuffervalue). It preserves row stride and raw channel order and runs the model's own preprocessing, including conversion of [block-quantized constants](https://github.com/apple/coremltools/blob/main/coremltools/converters/mil/mil/ops/defs/iOS18/compression.py). It packs up to 16 named tensor outputs into one inference and restores each feature's declared shape and precision. Image programs are bounded to 512 KiB, 2,048 statements and 134,217,728 aggregate declared elements.
+
+The 24C69 text detector ships an Espresso description without portable weights. For this layout the converter looks for a unique MIL variant in the same framework of a prepared macOS workspace under `.local`. It checks the model identifier, training description, conversion metadata, image schema and every output name and shape. The 26C62 variant supplies FP16 maps widened to the iOS Float32 interface. Matching metadata does not establish numerical parity. To select a specific trusted companion, set `IUWP_COREML_COMPANION` to its `firmware/rootfs` directory. Set it to `0` to disable pairing. `IUWP_COREML_NPU=0` disables all automatic staging.
+
+The acceleration boundary is a supported MLModel URL load and prediction. Text detection produces score maps. The guest still handles recognition, language selection and postprocessing. Direct private ANE calls, hardware-specific HWX programs, dynamic recognizers, and WSM guests are unsupported. Missing, ambiguous or incompatible models stay on the guest path. With `--trace`, `system-coreml slot=…` identifies a staged model and `system-coreml pid=…` identifies an eligible process. Only a completed `coreml-npu prediction` indicates actual execution.
 
 ## Explicit model client
 

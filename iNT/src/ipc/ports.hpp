@@ -1728,8 +1728,8 @@ class Ports {
         if (m.bits == (complexMessage | (moveSend << 8) | moveOnce) && !m.local &&
             systemTransport() && (sessionOnce.contains(m.remote) || sendOnce.contains(m.remote)))
             m.bits &= ~0xff00u;
-        bool localDisplay = false;
-        if ((trace || kernel.display.available()) && m.remote == kernel.bootstrapPort &&
+        bool localLookup = false;
+        if ((trace || kernel.display.available() || kernel.npuPort) && m.remote == kernel.bootstrapPort &&
             (m.id == 0x400000cf || m.id == 0x40000324) &&
             ports.contains(m.remote) && ports.at(m.remote).shared && ports.at(m.remote).sends) {
             std::vector<uint8_t> body(m.send_size - sizeof(Header));
@@ -1738,8 +1738,11 @@ class Ports {
             if (trace && name) std::fprintf(stderr, " boot-lookup=%.*s pid=%u ", int(name->size()), name->data(), selfPid);
             // In a system boot the display and render services belong to
             // backboardd. A configured screen size cannot replace its listener.
-            if (!systemTransport() && kernel.display.available() && name && kernel.displayService(*name)) {
-                localDisplay = true;
+            // Only the task's own NPU bridge may resolve locally during boot.
+            // Apple service names continue through the inherited launchd port.
+            if (name && ((kernel.npuPort && *name == IUWP_NPU_SERVICE) ||
+                (!systemTransport() && kernel.display.available() && kernel.displayService(*name)))) {
+                localLookup = true;
                 m.remote = kernel.bootstrap;
             }
         }
@@ -1762,7 +1765,7 @@ class Ports {
             return dispatchService(m, request, it->second);
         }
         if (memoryEntries.contains(m.remote)) return MACH_SEND_INVALID_DEST;
-        if (localDisplay || kernelSends.contains(m.remote)) {
+        if (localLookup || kernelSends.contains(m.remote)) {
             constexpr uint32_t makeSendOnce = 21;
             uint32_t expected = copySend | (makeSendOnce << 8);
             const auto io = ioObjects.find(m.remote);
@@ -1859,7 +1862,7 @@ class Ports {
                         std::fprintf(stderr, " panel-power=%u", uint32_t(q->scalars[0]));
                 }
             }
-            if (!localDisplay && m.remote == kernel.bootstrap) {
+            if (!localLookup && m.remote == kernel.bootstrap) {
                 auto body = Bytes(request).subspan(sizeof(Header));
                 if (trustServer) {
                     if (m.id == 0x40000325 || m.id == 0x40000388) return checkInService(m, body);

@@ -16,6 +16,7 @@ STATEMENT = re.compile(rf"({TYPE}) ({NAME}) = (\w+)\(([^()]*)\)(?:\[(.*)\])?;")
 BLOB = re.compile(r'BLOBFILE\(path = (?:string|tensor<string, \[\]>)\("@model_path/weights/([\w.-]+)"\), '
                   r'offset = (?:uint64|tensor<uint64, \[\]>)\((\d+)\)\)')
 FLOATS = {"fp16": ("<f2", 1), "fp32": ("<f4", 2)}
+STORAGE = {**FLOATS, "uint8": ("u1", 3)}
 MAX_ELEMENTS = 1 << 24
 
 
@@ -50,7 +51,7 @@ def constant(spec, attributes, folder, checked, np):
         numbers = [int(i) for i in value.strip("[]").split(",")]
         require(len(numbers) == prod(shape))
         return np.array(numbers, dtype=np.int32).reshape(shape)
-    dtype, code = FLOATS[kind]
+    dtype, code = STORAGE[kind]
     if blob := BLOB.fullmatch(value):
         weights = folder / "weights"
         require(stat.S_ISDIR(checked(weights).st_mode))
@@ -69,6 +70,10 @@ def constant(spec, attributes, folder, checked, np):
     require(prod(shape) <= 4096)
     numbers = value.replace("[", "").replace("]", "").split(",")
     require(len(numbers) == prod(shape))
+    if kind == "uint8":
+        values = [int(x) for x in numbers]
+        require(all(0 <= x <= 255 for x in values))
+        return np.array(values, dtype).reshape(shape)
     return np.array([float.fromhex(x) if "0x" in x else float(x) for x in numbers], dtype).reshape(shape)
 
 
@@ -81,7 +86,30 @@ def operation(name, args, kind, shape, op, np):
         require(isinstance(data, np.ndarray))
         return data
 
-    if name == "linear":
+    if name in ("avg_pool", "max_pool"):
+        from openvino import opset1
+
+        kernel, strides, pad = (literal(k).tolist() for k in ("kernel_sizes", "strides", "pad"))
+        require(len(kernel) == len(strides) == 2 and len(pad) == 4 and min(kernel + strides) > 0 and min(pad) >= 0)
+        mode = {"valid": "valid", "custom": "explicit", "same": "same_upper",
+                "same_lower": "same_lower"}[args.pop("pad_type")]
+        rounding = "ceil" if literal("ceil_mode").item() else "floor"
+        if name == "avg_pool":
+            result = op.avg_pool(x, strides, pad[::2], pad[1::2], kernel,
+                                 bool(literal("exclude_padding_from_average").item()), rounding, mode)
+        else:
+            result = opset1.max_pool(x, strides, pad[::2], pad[1::2], kernel, rounding, mode)
+    elif name == "reduce_mean":
+        result = op.reduce_mean(x, op.constant(literal("axes")), bool(literal("keep_dims").item()))
+    elif name == "clip":
+        result = op.clamp(x, float(literal("alpha").item()), float(literal("beta").item()))
+    elif name == "upsample_bilinear":
+        scales = [literal("scale_factor_" + axis).item() for axis in ("height", "width")]
+        require(len(shape) == 4 and all(s >= 1 and int(s) == s for s in scales))
+        mode = "align_corners" if literal("align_corners").item() else "half_pixel"
+        result = op.interpolate(x, np.array(scales, np.float32), "linear_onnx", "scales",
+                                coordinate_transformation_mode=mode, axes=np.array([2, 3], np.int64))
+    elif name == "linear":
         weights = args.pop("weight")
         require(isinstance(weights, np.ndarray) and weights.ndim == 2)
         result = op.matmul(x, op.constant(weights), False, True)
@@ -148,19 +176,25 @@ def operation(name, args, kind, shape, op, np):
     else:
         result = {"relu": op.relu, "sigmoid": op.sigmoid, "tanh": op.tanh, "identity": lambda v: v}[name](x)
     require(not args and tuple(result.get_output_shape(0)) == shape)
-    require(result.get_output_element_type(0).to_dtype() == np.dtype(FLOATS[kind][0]))
+    require(result.get_output_element_type(0).to_dtype() == np.dtype(STORAGE[kind][0]))
     return result
 
 
-def convert(folder, checked, target):
+def program_lines(folder, checked, limit=512):
     path = folder / "model.mil"
     entry = checked(path)
     require(stat.S_ISREG(entry.st_mode) and 0 < entry.st_size <= 512 << 10)
-    lines = [line.strip() for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
-    require(6 <= len(lines) <= 512 and re.fullmatch(r"program\(1\.\d+\)", lines[0]) and lines[-1] == "}")
+    lines = [line.strip() for line in path.read_text(encoding="utf-8").splitlines()
+             if line.strip() and not line.lstrip().startswith("//")]
+    require(6 <= len(lines) <= limit and re.fullmatch(r"program\(1\.\d+\)", lines[0]) and lines[-1] == "}")
     if lines[1].startswith("[buildInfo = ") and lines[1].endswith("]"):
         del lines[1]
     require(len(lines) >= 6 and lines[1] == "{")
+    return lines
+
+
+def convert(folder, checked, target):
+    lines = program_lines(folder, checked)
     start, end = FUNCTION.fullmatch(lines[2]), RESULT.fullmatch(lines[-2])
     require(start and end)
     input_type, input_shape = tensor(start[1])

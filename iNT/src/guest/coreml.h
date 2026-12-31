@@ -51,6 +51,10 @@ __attribute__((objc_root_class))
 + (instancetype)dictionaryWithObject:(id)value forKey:(id)key;
 - (id)objectForKeyedSubscript:(id)key;
 @end
+@interface NSMutableDictionary : NSDictionary
++ (instancetype)dictionaryWithCapacity:(Count)capacity;
+- (void)setObject:(id)value forKeyedSubscript:(id)key;
+@end
 @interface MLModelConfiguration : NSObject
 @property MLComputeUnits computeUnits;
 - (NSString*)functionName;
@@ -70,6 +74,7 @@ __attribute__((objc_root_class))
 @interface MLFeatureValue : NSObject
 + (instancetype)featureValueWithMultiArray:(MLMultiArray*)array;
 - (MLMultiArray*)multiArrayValue;
+- (void*)imageBufferValue;
 @end
 @protocol MLFeatureProvider
 - (MLFeatureValue*)featureValueForName:(NSString*)name;

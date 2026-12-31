@@ -57,6 +57,52 @@ static void selectMetalBundle(Mounts& paths) {
     system_process::applySystemMetalCapabilities(paths);
 }
 
+// Resolve the bridge afresh after every exec, including xpcproxy replacement.
+// The launcher keys the model catalog by URL in this boot's read-only firmware.
+static void selectSystemCoreML(Mounts& paths, const Image& image) {
+    paths.npu = {};
+    paths.runtime.clear();
+    paths.runtimeLibraries.clear();
+    paths.traceServices = false;
+    if (!paths.systemMode() || paths.init || paths.systemParent != 1 || !paths.systemBootstrap ||
+        !paths.managedImage() || paths.signing.serviceProxy || !paths.bootTrust ||
+        !paths.bootTrust->matchesSystemLaunchProfile() || !(paths.signing.flags & codesign::bootStatusPlatform) ||
+        !image.viaDyld || !image.cache) return;
+    // Vision clients can load Core ML indirectly through the shared cache.
+    const bool client = std::any_of(image.dependencies.begin(), image.dependencies.end(), [](std::string_view dep) {
+        if (!dep.starts_with("/System/Library/")) return false;
+        for (auto framework : {"/CoreML.framework/CoreML", "/Vision.framework/Vision",
+                               "/VisionKit.framework/VisionKit", "/VisionKitCore.framework/VisionKitCore",
+                               "/VisionCore.framework/VisionCore", "/TextRecognition.framework/TextRecognition"})
+            if (dep.ends_with(framework)) return true;
+        return false;
+    });
+    if (!client) return;
+    std::wstring directory(32768, 0);
+    auto size = GetEnvironmentVariableW(L"IUWP_BOOT_COREML", directory.data(), DWORD(directory.size()));
+    if (!size || size >= directory.size()) return;
+    directory.resize(size);
+    try {
+        const std::filesystem::path root(directory);
+        const auto runtime = root / (image.arm64e ? L"arm64e" : L"arm64");
+        constexpr std::string_view name = "iUWPCoreML.dylib";
+        if (!root.is_absolute() || !std::filesystem::is_regular_file(runtime / "CoreML.plist")) return;
+        auto library = readMountedImage(runtime / name);
+        auto sig = codesign::signature(library);
+        if (!sig || !signedRange(library, sig->dataoff, sig->datasize)) return;
+        const auto header = idroid::macho::parse_header(library.data());
+        if (header.filetype != a64::MH_DYLIB ||
+            ((header.cpusubtype & ioswine::CPU_SUBTYPE_MASK) == ioswine::CPU_SUBTYPE_ARM64E) != image.arm64e) return;
+        paths.runtime = runtime;
+        paths.runtimeLibraries.push_back(name);
+        paths.npu = coreMlProvider(root / "models");
+        paths.traceServices = image.trace;
+        if (image.trace) std::fprintf(stderr, "system-coreml pid=%u path=%s\n", paths.systemPid, paths.executableName.c_str());
+    } catch (const std::runtime_error& error) {
+        if (image.trace) std::fprintf(stderr, "system-coreml unavailable: %s\n", error.what());
+    }
+}
+
 static int runSystemProcess(Mounts& paths, bool trace, std::span<const std::string> args,
                             const inbox::Entry* pinned = nullptr,
                             std::string_view appContainer = {}, std::string_view appSigningId = {}) {
@@ -125,6 +171,7 @@ static int runSystemProcess(Mounts& paths, bool trace, std::span<const std::stri
     }
     selectMetalBundle(paths);
     prepareSystem(image, file, paths);
+    selectSystemCoreML(paths, image);
     if (!paths.systemPid) return run(image, file, args, paths);
     // Prepare the next address space before stopping the old engine. The
     // Windows worker, job membership and guest process identity survive exec.
@@ -243,6 +290,7 @@ static int runSystemProcess(Mounts& paths, bool trace, std::span<const std::stri
         }
         target.systemAuditVersion = paths.systemChildren->allocateAuditVersion();
         selectMetalBundle(target);
+        selectSystemCoreML(target, next.image);
         if (trace && target.systemService && target.cpuCompositor && target.executableName == "/usr/libexec/backboardd")
             std::fprintf(stderr, " setexec-compositor=software");
         if (!target.systemAuditVersion) return {EAGAIN_, true};

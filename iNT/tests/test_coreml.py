@@ -16,7 +16,7 @@ except ModuleNotFoundError:
     raise unittest.SkipTest("optional NPU build dependencies are unavailable")
 
 from coreml_app import program
-from tools import coreml, ipa
+from tools import coreml, ipa, system_coreml
 
 
 class Conversion(unittest.TestCase):
@@ -85,6 +85,63 @@ class Conversion(unittest.TestCase):
         catalog = plistlib.loads((runtime / "CoreML.plist").read_bytes())
         self.assertEqual(list(catalog), ["/App/Models/Test.mlmodelc"])
         self.assertFalse(list(runtime.glob("*.xml")))
+
+    def test_system_image_pairing(self):
+        framework = Path("System/Library/PrivateFrameworks/Example.framework")
+        ios = self.root / "iOS"
+        companion = self.root / "companion"
+        guest = ios / framework / "Detector.mlmodelc.bundle"
+        source = companion / framework / "Resources" / "Network.mlmodelc"
+        for folder in (guest, source):
+            folder.mkdir(parents=True)
+        graph = dict(storage="model.espresso.weights_nonane", properties=dict(mldb_token="test-token"))
+        (guest / "model.espresso.net").write_text(json.dumps(graph))
+        (source / "model.mil").write_text("""program(1.2)
+{
+    func main<ios18>(pixel_buffer<FMT_32BGRA, shape=[2, 3]> pixels) {
+        tensor<uint8, [4, 2, 3]> raw = pixel_buffer_to_tensor(input=pixels);
+        string dtype = const()[val = string("fp16")];
+        tensor<fp16, [4, 2, 3]> first = cast(dtype = dtype, x = raw);
+        tensor<fp16, [4, 2, 3]> second = relu(x = first);
+    } -> (second, first);
+}
+""")
+        def schema(dtype, token=None):
+            return [dict(method="predict", shortDescription="training revision",
+                         userDefinedMetadata=dict(mldb_token=token) if token else {},
+                         inputSchema=[dict(name="pixels", type="Image", width=3, height=2, colorspace="BGR")],
+                         outputSchema=[dict(name=name, type="MultiArray", dataType=dtype, shape="[4, 2, 3]")
+                                       for name in ("first", "second")])]
+
+        guest_schema = schema("Float32")
+        (guest / "metadata.json").write_text(json.dumps(guest_schema))
+
+        def pair():
+            return system_coreml.companion_model(guest, ios, self.target, [companion])
+
+        self.assertEqual(list(system_coreml.bundles(ios)), [guest])
+        (source / "metadata.json").write_text(json.dumps(schema("Float16", "other-token")))
+        with self.assertRaises(ValueError):
+            pair()
+        (source / "metadata.json").write_text(json.dumps(schema("Float16", "test-token")))
+        guest_schema[0]["outputSchema"][0]["shape"] = "[4, 3, 2]"
+        (guest / "metadata.json").write_text(json.dumps(guest_schema))
+        with self.assertRaises(ValueError):
+            pair()
+        self.assertFalse(self.target.exists())
+        (guest / "metadata.json").write_text(json.dumps(schema("Float32")))
+        info = pair()
+        self.assertEqual([(f["name"], f["type"]) for f in info["outputs"]],
+                         [("second", "fp32"), ("first", "fp32")])
+        self.assertEqual(list(ov.Core().read_model(self.target).output().shape), [48])
+
+    def test_unsigned_block_weights(self):
+        body = ("data = tensor<uint8, [4]>([0, 128, 4, 8]), "
+                "offset = tensor<uint8, [2]>([128, 6]), scale = tensor<fp16, [2]>([0.5, 2])")
+        result = system_coreml.dequantize(body, "fp16", (4,), self.folder, np)
+        np.testing.assert_array_equal(result, [-64, 0, -4, 4])
+        with self.assertRaises(ValueError):
+            system_coreml.dequantize(body.replace("128", "256"), "fp16", (4,), self.folder, np)
 
 
 if __name__ == "__main__":

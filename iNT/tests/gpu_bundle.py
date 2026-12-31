@@ -73,7 +73,7 @@ def objc_fixups(image, segments, sections, fixups):
                 bind, step = raw >> 63, ((raw >> 51) & 0xFFF) * 4
                 value = raw & ((1 << 51) - 1)
                 if value >= (1 << (24 if bind else 32)) or step % 8:
-                    raise ValueError("unsupported Metal plug-in relocation")
+                    raise ValueError("unsupported arm64e relocation")
                 value |= (bind << 62) | ((step // 8) << 51)
                 if slot in auth:
                     key, discriminator = auth.pop(slot)
@@ -91,7 +91,7 @@ def finish_arm64e(binary, file_type):
     image = bytearray(binary.read_bytes())
     magic, cpu, subtype, kind, count = struct.unpack_from("<5I", image)
     if (magic, cpu, kind) != (0xFEEDFACF, 0x0100000C, file_type) or subtype not in (0, 2, 0x80000002):
-        raise ValueError("unexpected Metal bundle format")
+        raise ValueError("unexpected arm64e image format")
     at, segments, sections, fixups, start = 32, [], {}, None, None
     for _ in range(count):
         cmd, size = struct.unpack_from("<II", image, at)
@@ -107,7 +107,7 @@ def finish_arm64e(binary, file_type):
         at += size
     if not start or not fixups:
         raise ValueError("missing signature or chained fixups")
-    if file_type == 8:
+    if file_type in (6, 8):
         objc_fixups(image, segments, sections, fixups)
     tag, length, entries, slot, offset = struct.unpack_from(">5I", image, start)
     cd = start + offset
