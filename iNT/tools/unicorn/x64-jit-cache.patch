@@ -1,0 +1,124 @@
+--- a/include/uc_priv.h
++++ b/include/uc_priv.h
+@@ -366,6 +366,7 @@
+     int hooks_count[UC_HOOK_MAX];
+     bool iuwp_budget;
+     bool iuwp_local_stop;
++    bool iuwp_compact_jit;
+     uint64_t iuwp_cache_base, iuwp_cache_end;
+     uint64_t *iuwp_translation_stats; /* nanoseconds, completed, unwound */
+     int64_t iuwp_translation_start;
+--- a/qemu/tcg/tcg.c
++++ b/qemu/tcg/tcg.c
+@@ -799,11 +799,14 @@
+
+ /*
+  * Allocate TBs right before their corresponding translated code, making
+- * sure that TBs and code are on different cache lines.
++ * sure that TBs and code normally occupy different cache lines.
++ * The single-owner x64 daemon translator can pack them more tightly:
++ * preserve TCG entry alignment, pointer tags and aligned jump patches.
+  */
+ TranslationBlock *tcg_tb_alloc(TCGContext *s)
+ {
+-    uintptr_t align = s->uc->qemu_icache_linesize;
++    uintptr_t align = s->uc->iuwp_compact_jit ? CODE_GEN_ALIGN
++                                               : s->uc->qemu_icache_linesize;
+     TranslationBlock *tb;
+     void *next;
+
+--- a/qemu/accel/tcg/translate-all.c
++++ b/qemu/accel/tcg/translate-all.c
+@@ -863,7 +863,17 @@
+     return buf;
+ }
+ #elif defined(_WIN32)
+-#define COMMIT_COUNT (1024) // Commit 4MB per exception
++/* Opt in before CPU initialization. Leave other x64 translators at 1 MiB. */
++void iuwp_use_daemon_jit(struct uc_struct *uc)
++{
++    uc->iuwp_compact_jit = true;
++}
++
++static inline size_t iuwp_commit_batch(const struct uc_struct *uc)
++{
++    return uc->iuwp_compact_jit ? 256u << 10 : 1u << 20;
++}
++
+ #define CLOSURE_SIZE (4096)
+
+ #ifdef _WIN64
+@@ -886,8 +896,11 @@
+             // It's our region
+             /* A small helper buffer or the last batch of a large one
+              * may have less than a full commit left in the reservation. */
+-            size_t remaining = (size_t)(right - base);
+-            size_t size = MIN(remaining, COMMIT_COUNT * 4096u);
++            size_t batch = iuwp_commit_batch(uc);
++            /* The fault may be inside a page. Round relative to the actual
++             * reservation so a straddling store cannot commit an extra page. */
++            base = left + ((size_t)(base - left) & ~(batch - 1));
++            size_t size = MIN((size_t)(right - base), batch);
+             if (VirtualAlloc(base, size, MEM_COMMIT, PAGE_EXECUTE_READWRITE)) {
+                 return EXCEPTION_CONTINUE_EXECUTION;
+             } else {
+@@ -995,6 +1008,46 @@
+
+     return VirtualAlloc(NULL, size, MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+ }
++
++/* Called by the owning thread outside uc_emu_start, at the first idle
++ * wait following a flush. Keep the live prefix and current allocation
++ * batch. After a region wraps, later slices can still contain live TBs. */
++size_t iuwp_trim_jit(struct uc_struct *uc, unsigned *seen)
++{
++    TCGContext *s = uc->tcg_ctx;
++    MEMORY_BASIC_INFORMATION info;
++    size_t batch = iuwp_commit_batch(uc);
++    uintptr_t base, cursor, end, tail;
++    if (!s || !s->initial_buffer || !s->region.current ||
++        s->tb_ctx.tb_flush_count == *seen) {
++        return 0;
++    }
++    *seen = s->tb_ctx.tb_flush_count;
++    /* current is one past the active slice. Only a full flush clears
++     * every region list. Recycling one slice leaves its peers intact. */
++    for (size_t i = s->region.current; i < s->region.n; ++i) {
++        if (s->region.heads[i]) {
++            return 0;
++        }
++    }
++    base = (uintptr_t)s->initial_buffer;
++    cursor = (uintptr_t)s->code_gen_ptr;
++    end = base + s->initial_buffer_size;
++    if (cursor <= base || cursor >= end) {
++        return 0;
++    }
++    tail = base + ROUND_UP(cursor - base, batch);
++    if (tail >= end || !VirtualQuery((void *)tail, &info, sizeof(info)) ||
++        info.AllocationBase != s->initial_buffer || info.State != MEM_COMMIT ||
++        info.Type != MEM_PRIVATE ||
++        info.Protect != PAGE_EXECUTE_READWRITE) {
++        return 0;
++    }
++    end = MIN(end, (uintptr_t)info.BaseAddress + info.RegionSize);
++    return end > tail && VirtualFree((void *)tail, end - tail, MEM_DECOMMIT)
++        ? end - tail : 0;
++}
++
+ void free_code_gen_buffer(struct uc_struct *uc)
+ {
+     TCGContext *tcg_ctx = uc->tcg_ctx;
+@@ -1865,10 +1918,8 @@
+     existing_tb = tb_link_page(cpu->uc, tb, phys_pc, phys_page2);
+     /* if the TB already exists, discard what we just translated */
+     if (unlikely(existing_tb != tb)) {
+-        uintptr_t orig_aligned = (uintptr_t)gen_code_buf;
+-
+-        orig_aligned -= ROUND_UP(sizeof(*tb), tcg_ctx->uc->qemu_icache_linesize);
+-        tcg_ctx->code_gen_ptr = (void *)orig_aligned;
++        /* The allocation starts at tb for either alignment policy. */
++        tcg_ctx->code_gen_ptr = (void *)tb;
+         iuwp_end_translation(cpu->uc, false);
+         return existing_tb;
+     }
