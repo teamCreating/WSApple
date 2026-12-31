@@ -44,7 +44,8 @@ internal static class Runtime
     }
 
     internal static async Task<string> Run(string file, string[] args, Action<string>? status = null,
-        bool existingAllowed = false, bool capture = false, bool logSession = false)
+        bool existingAllowed = false, bool capture = false, LaunchPlan? plan = null,
+        CancellationToken token = default)
     {
         var start = new ProcessStartInfo(file) {
             WorkingDirectory = Root, UseShellExecute = false, CreateNoWindow = true,
@@ -53,10 +54,13 @@ internal static class Runtime
         };
         if (status != null) start.Environment["WSUAP_INSTALL_PROGRESS"] = "1";
         foreach (var arg in args) start.ArgumentList.Add(arg);
-        using var log = logSession && Environment.GetEnvironmentVariable("INT_LAUNCHER_SESSION_LOG") == "1"
-            ? new FileStream(Path.Combine(State, $"system-{DateTime.UtcNow:yyyyMMdd-HHmmssfff}Z.log"),
+        if (plan != null)
+            foreach (var (key, value) in plan.Environment) start.Environment[key] = value;
+        using var log = plan?.LogKind is string kind
+            ? new FileStream(Path.Combine(State, $"{kind}-{DateTime.UtcNow:yyyyMMdd-HHmmssfff}Z.log"),
                 FileMode.CreateNew, FileAccess.Write, FileShare.Read, 4096, useAsync: true)
             : null;
+        token.ThrowIfCancellationRequested();
         using var process = Process.Start(start)!;
         async Task<string> Read(StreamReader reader, bool output)
         {
@@ -86,7 +90,13 @@ internal static class Runtime
         }
         var stdout = Read(process.StandardOutput, true);
         var stderr = Read(process.StandardError, false);
-        await process.WaitForExitAsync();
+        try { await process.WaitForExitAsync(token); }
+        catch (OperationCanceledException)
+        {
+            if (!process.HasExited) process.Kill();
+            await Task.WhenAll(stdout, stderr);
+            throw;
+        }
         var result = await stdout;
         var error = await stderr;
         if (existingAllowed && process.ExitCode == 80) return result;
@@ -95,15 +105,16 @@ internal static class Runtime
         return existingAllowed ? "" : result;
     }
 
-    internal static Task<string> Ipa(string library, string[] args, bool detectUpdate = false, Action<string>? status = null) =>
+    internal static Task<string> Ipa(string library, string[] args, bool detectUpdate = false,
+        Action<string>? status = null, LaunchPlan? plan = null) =>
         Run(Python, ["-B", "-X", "utf8", "iNT/tools/ipa.py", "--library", library, .. args],
-            status: status, existingAllowed: detectUpdate, capture: args[0] == "list");
+            status: status, existingAllowed: detectUpdate, capture: args[0] == "list", plan: plan);
 
     internal static Task<string> Shell(string script, string[] args, Action<string>? status = null,
-        bool logSession = false) =>
+        LaunchPlan? plan = null) =>
         Run(Packaged ? Path.Combine(Root, "PowerShell", "pwsh.exe") : "pwsh.exe",
             ["-NoProfile", "-NonInteractive", "-File", Path.Combine(Root, script), .. args], status,
-            logSession: logSession);
+            plan: plan);
 
     internal static async Task Check(string system)
     {

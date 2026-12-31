@@ -778,7 +778,7 @@ def run(library, identifier, args, dyld, cache=None, sysroot=None, *, host=None,
         local_pasteboard=False, isolated_pasteboard=False, close_after_frame=False, reuse_window=False,
         use_saved_pasteboard=True, catalog_pasteboard=None, catalog_cancel=None, data_home=None,
         metal_frames_only=False, expected_version=None, original_notifyd=None, service_trace=False,
-        auto_group=False):
+        auto_group=False, npu_model=None):
     if network is not None and network not in NETWORK_MODES:
         raise ValueError(f"--network must be one of {', '.join(NETWORK_MODES)}")
     home = location(library, identifier)
@@ -909,7 +909,7 @@ def run(library, identifier, args, dyld, cache=None, sysroot=None, *, host=None,
         command.append("--trace")
     if service_trace and host is None:
         command.append("--trace-services")
-    for option, value in (("--network", network), ("--display", display), ("--frame", frame),
+    for option, value in (("--npu-model", npu_model), ("--network", network), ("--display", display), ("--frame", frame),
                           ("--timeout-ms", timeout_ms), ("--instruction-limit", instruction_limit)):
         if value is not None:
             command.extend([option, str(value)])
@@ -977,9 +977,26 @@ def run(library, identifier, args, dyld, cache=None, sysroot=None, *, host=None,
             directory(folder)
         data = prepare_data(home) if data_home is None else data_home
         tail = ["--home", data, folder / record["executable"], *args]
-        if uikit or local_pasteboard:
+        bridge = ROOT / "build/Runtime/iUWPCoreML.dylib"
+        automatic = (standard and not npu_model and "coreml" in plan.capabilities and
+                     os.environ.get("IUWP_COREML_NPU") != "0" and
+                     native_machine() == 0x8664 and bridge.is_file() and
+                     (ROOT / "build/npu/iuwp_npu.dll").is_file())
+        if uikit or local_pasteboard or automatic:
             with tempfile.TemporaryDirectory(prefix="iuwp-ui-") as tmp:
-                runtime = Path(tmp)
+                runtime = Path(tmp) / "Runtime" if automatic else Path(tmp)
+                runtime.mkdir(exist_ok=True)
+                if automatic:
+                    try:
+                        if __package__:
+                            from . import coreml
+                        else:
+                            import coreml
+                        if coreml.stage(folder, Path(tmp), bridge, checked):
+                            command.extend(["--coreml-runtime", tmp])
+                    except (ImportError, OSError, ValueError) as error:
+                        if service_trace and sys.stderr is not None:
+                            print(f"Core ML using guest runtime: {error}", file=sys.stderr)
                 if uikit:
                     stage_uikit(folder, runtime, metal=bool(metal))
                 if local_pasteboard:
@@ -987,7 +1004,9 @@ def run(library, identifier, args, dyld, cache=None, sysroot=None, *, host=None,
                     if not service.is_file():
                         raise ValueError("missing local pasteboard runtime, run ./build.ps1 -Test")
                     shutil.copyfile(service, runtime / service.name)
-                return start([*command, "--uikit-runtime", runtime, *tail])
+                if uikit or local_pasteboard:
+                    command.extend(["--uikit-runtime", runtime])
+                return start([*command, *tail])
         return start([*command, *tail])
 
 
@@ -1355,6 +1374,7 @@ def main(argv=None):
     managed.add_argument("identifiers", nargs="+")
     launch = argparse.ArgumentParser(add_help=False)
     launch.add_argument("--host", type=Path, help="override the native Windows runtime executable")
+    launch.add_argument("--npu-model", type=Path, help="expose a trusted ONNX or OpenVINO IR model to the iNT NPU client")
     launch.add_argument("--data-home", type=Path, help="use a prepared application container outside the library")
     launch.add_argument("--window", action="store_true", help="open an interactive desktop window")
     launch.add_argument("--reuse-window", action="store_true",
@@ -1470,6 +1490,7 @@ def main(argv=None):
             _, cli.identifier, expected_version = install_archive(cli.library, cli.ipa, reuse=True)
         return run(cli.library, cli.identifier, cli.args, cli.dyld, cli.cache, cli.sysroot,
                    host=cli.host, window=cli.window, reuse_window=cli.reuse_window, network=cli.network,
+                   npu_model=cli.npu_model,
                    uikit=cli.uikit, auto_uikit=cli.auto_uikit, data_home=cli.data_home,
                    local_pasteboard=cli.local_pasteboard, isolated_pasteboard=cli.isolated_pasteboard,
                    use_saved_pasteboard=not cli.no_pasteboard, expected_version=expected_version,

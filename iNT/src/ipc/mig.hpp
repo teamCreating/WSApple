@@ -11,6 +11,7 @@
 #include "io_surface_store.hpp"
 #include "../loader/image.hpp"
 #include "../runtime/display.hpp"
+#include "../runtime/npu.hpp"
 #include "../guest/present.h"
 #include <bit>
 #include "../../third_party/ioswine/xpcwire.hpp"
@@ -49,6 +50,7 @@ class KernelMessages {
         if (name && *name == "com.apple.trustd") port = trustPort;
         if (name && *name == "com.apple.securityd") port = keychainPort;
         if (name && *name == IUWP_DISPLAY_SERVICE) port = presentPort;
+        if (name && *name == IUWP_NPU_SERVICE) port = npuPort;
         const int error = port ? 0 : name ? 124 : 22;
         if (name) serviceLookup(*name, port ? "builtin" : "unresolved");
         if (trace && name) {
@@ -836,6 +838,37 @@ public:
     std::function<bool(Bytes)> trustedCodeHash;
     uint32_t displayPort = 0, renderPort = 0, frontBoardPort = 0, hidPort = 0, presentPort = 0;
     uint32_t trustPort = 0, keychainPort = 0;
+    uint32_t npuPort = 0;
+    NpuProvider npuProvider;
+
+    template<class Read, class Write, class Writable>
+    std::vector<uint8_t> npuSubmit(const idroid::ipc::MsgArgs& m, Bytes request,
+                                   Read read, Write write, Writable writable) {
+        // High bits identify a host-staged model. Legacy clients use slot zero.
+        const auto op = m.id & 0xffff;
+        if (!npuProvider || (op != IUWP_NPU_INFO && op != IUWP_NPU_INFER)) return response(m, badId);
+        static_assert(sizeof(IuwpNpuRequest) == 24);
+        const bool info = op == IUWP_NPU_INFO;
+        if (request.size() != 32 + (info ? 0 : sizeof(IuwpNpuRequest)) ||
+            field<uint32_t>(request.data() + 24) || field<uint32_t>(request.data() + 28) != 1)
+            return response(m, badArguments);
+        auto npu = npuProvider(m.id >> 16);
+        if (!npu) return response(m, 5);
+        const uint32_t sizes[] = {npu->sizes.inputBytes, npu->sizes.outputBytes};
+        if (info) return response(m, 0, sizes);
+        const auto q = field<IuwpNpuRequest>(request.data() + 32);
+        if (q.sizes.inputBytes != sizes[0] || q.sizes.outputBytes != sizes[1])
+            return response(m, invalidArgument);
+        // Validate the entire destination before starting a hardware request.
+        // Input is snapshotted first, even when the two guest buffers alias.
+        if (!q.input || !q.output || q.input > UINT64_MAX - sizes[0] || q.output > UINT64_MAX - sizes[1] ||
+            !writable(q.output, sizes[1]) || !read(q.input, npu->input, sizes[0]))
+            return response(m, 1);
+        if (!npu->infer(npu.get())) return response(m, 5);
+        if (m.id >> 16 && traceServices)
+            std::fprintf(stderr, "coreml-npu prediction slot=%u\n", m.id >> 16);
+        return response(m, write(q.output, npu->output, sizes[1]) ? 0 : 1);
+    }
     bool serviceEndpoint(uint32_t name) const {
         return name && (name == frontBoardPort || name == hidPort || name == trustPort || name == keychainPort);
     }

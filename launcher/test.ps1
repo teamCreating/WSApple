@@ -49,6 +49,26 @@ function Test-StartupPrompt {
     Write-Output 'Startup update prompt and deferred installation OK'
 }
 
+function Test-LauncherCapabilities {
+    $control = Wait-LauncherElement 'Capabilities' -ById
+    $expander = $control.GetCurrentPattern([Windows.Automation.ExpandCollapsePattern]::Pattern)
+    $expander.Expand()
+    try {
+        foreach ($pass in 1, 2) {
+            $rescan = Wait-LauncherElement 'Rescan' -ById
+            foreach ($id in 'DeviceSummary','CpuName','ModeDetails','GpuName','GpuDetails','NpuName','NpuDetails') {
+                $value = (Wait-LauncherElement $id -ById).Current.Name
+                if ([string]::IsNullOrWhiteSpace($value)) { throw "Missing capability detail $id" }
+            }
+            if ($pass -eq 1) {
+                $rescan.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
+                Start-Sleep -Milliseconds 200
+            }
+        }
+        Write-Output 'Capability detection and rescan OK'
+    } finally { $expander.Collapse() }
+}
+
 function Start-LauncherCheck {
     Start-Process -FilePath $exe -Environment @{ INT_MANAGER_PROFILE = $profile } -PassThru -WindowStyle Hidden
 }
@@ -82,6 +102,7 @@ try {
     Invoke-LauncherButton '笑脸窗口'
     [void](Wait-LauncherElement 'WSUAP · 笑脸窗口')
     Write-Output 'Logo selection and persistence OK'
+    Test-LauncherCapabilities
     if ($Sysroot) {
         Close-LauncherCheck
         [IO.File]::WriteAllText("$settings/system.txt", (Resolve-Path -LiteralPath $Sysroot).Path)

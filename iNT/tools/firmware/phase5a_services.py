@@ -296,6 +296,11 @@ def supporting_files(paths):
     if "/usr/libexec/lockdownd" in paths:
         metadata.add("/System/Cryptexes/OS/usr/lib/libramrod.dylib")
     frameworks = "/System/Library/PrivateFrameworks"
+    # On a fresh volume HMDHAPMetadata constructs its initial database
+    # from this framework resource, which is outside the dyld cache.
+    homekit = f"{frameworks}/HomeKitDaemon.framework"
+    if f"{homekit}/Support/homed" in paths:
+        metadata.add(f"{homekit}/plain-metadata.config")
     extensions = "/System/Library/ExtensionKit/Extensions"
     for program, name, mount in (
         (f"{frameworks}/DeviceRecovery.framework/Support/devicerecoveryd",
@@ -379,6 +384,16 @@ def unexpected_gaps(missing, build, device, allow_known=False):
     return missing
 
 
+def vision_resources(args, base, frameworks):
+    # The shared cache supplies code, but not the detector graph, weights
+    # or language resources. Only request frameworks present on this volume.
+    vision = tuple(f"{base}/{name}" for name in frameworks if name in {
+        "TextRecognition.framework", "Vision.framework", "VisionCore.framework",
+        "VisionKit.framework", "VisionKitCore.framework"})
+    if vision:
+        yield from service_tree_files(os_listing(args, vision, "-list-files"), vision)
+
+
 def populate(args):
     root = args.root.resolve(strict=True)
     with tempfile.TemporaryDirectory() as tmp:
@@ -386,6 +401,14 @@ def populate(args):
         for name in (DATABASE, VERSION):
             if (Path(tmp) / name).read_bytes() != (root / name).read_bytes():
                 raise ValueError(f"Firmware mismatch: {name}")
+    if getattr(args, "vision_only", False):
+        resources = set()
+        for base in ("System/Library/Frameworks", "System/Library/PrivateFrameworks"):
+            resources.update(vision_resources(args, base, os_listing(args, base)))
+        for (volume, mount), pending in missing_files(root, resources).items():
+            extract(args, volume, root / mount, sorted(pending), required=True)
+        print(f"Vision resources available: {len(resources)}")
+        return
     database = plistlib.loads((root / DATABASE).read_bytes())
     jobs = list(programs(database, args.launch_daemon, extensions_only=args.extensions_only,
                          daemons_only=args.daemons_only))
@@ -409,7 +432,9 @@ def populate(args):
                             str(system_cache), str(args.ipsw)], check=True)
         for group in ("Frameworks", "PrivateFrameworks"):
             base = f"System/Library/{group}"
-            metadata.update(framework_metadata(base, os_listing(args, base)))
+            frameworks = os_listing(args, base)
+            metadata.update(framework_metadata(base, frameworks))
+            metadata.update(vision_resources(args, base, frameworks))
             models = set(framework_models(base, os_listing(args, base, "-framework-models")))
             print(f"{group} model resources: {len(models)}")
             metadata.update(models)
@@ -487,6 +512,8 @@ if __name__ == "__main__":
     parser.add_argument("--allow-known-24c69-gaps", action="store_true",
                         help="allow only known absent D27AP 24C69 binaries for launcher installations")
     subset = parser.add_mutually_exclusive_group()
+    subset.add_argument("--vision-only", action="store_true",
+                        help="add missing Vision and text recognition resources to an existing matching system root")
     subset.add_argument("--daemons-only", action="store_true",
                         help="populate every LaunchDaemon without installing additional app extensions")
     subset.add_argument("--extensions-only", action="store_true",

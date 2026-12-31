@@ -27,9 +27,11 @@ public static class SupportChecks
         File.WriteAllText(Path.Combine(path, "system-private.log"), "private");
         File.WriteAllText(Path.Combine(path, "system.txt"), "private");
         const string session = "system-20261231-123456789Z.log";
-        foreach (var count in new[] { 1, 2 })
+        const string appSession = "app-20261231-123456789Z.log";
+        foreach (var count in new[] { 1, 2, 3 })
         {
             if (count == 2) File.WriteAllText(Path.Combine(path, session), "session");
+            if (count == 3) File.WriteAllText(Path.Combine(path, appSession), "app trace");
             using var stream = new MemoryStream();
             Support.Export(stream, path, new[] { "test event", path });
             stream.Position = 0;
@@ -40,7 +42,8 @@ public static class SupportChecks
                 return reader.ReadToEnd();
             }
             if (zip.Entries.Count != count || !Read("launcher.log").Contains("test event")
-                || (count == 2 && Read(session) != "session"))
+                || (count >= 2 && Read(session) != "session")
+                || (count == 3 && Read(appSession) != "app trace"))
                 throw new Exception("Unexpected archive contents");
         }
 

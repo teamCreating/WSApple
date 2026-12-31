@@ -10,7 +10,6 @@
   <data name="Current" xml:space="preserve"><value>没有更新的稳定版。当前版本为 {0}。</value></data>
   <data name="Unknown" xml:space="preserve"><value>最新稳定版为 {0}。本地版本未知。</value></data>
   <data name="Failed" xml:space="preserve"><value>暂时无法检查更新，请稍后重试。</value></data>
-  <data name="Privacy" xml:space="preserve"><value>导出本次启动器日志和最近一份系统日志（如有）？日志可能包含本机路径和应用数据，请在分享前检查。</value></data>
   <data name="Save" xml:space="preserve"><value>保存 ZIP</value></data>
   <data name="Saved" xml:space="preserve"><value>日志已保存至 {0}</value></data>
   <data name="CancelExport" xml:space="preserve"><value>取消</value></data>
@@ -44,4 +43,81 @@
   <data name="Rollback" xml:space="preserve"><value>更新失败，已恢复原文件。详情请查看</value></data>
   <data name="EndSessions" xml:space="preserve"><value>请先退出正在运行的应用和系统会话，再进行更新。</value></data>
   <data name="Cancelled" xml:space="preserve"><value>已取消更新。</value></data>
+  <data name="DeviceTitle.Text" xml:space="preserve"><value>本机能力</value></data>
+  <data name="Rescan.Content" xml:space="preserve"><value>重新检测</value></data>
+  <data name="DeviceScan" xml:space="preserve"><value>正在检测 GPU 和 NPU 支持情况…</value></data>
+  <data name="DeviceStatus" xml:space="preserve"><value>GPU (Vulkan) · {0}     NPU (Core ML) · {1}</value></data>
+  <data name="DeviceReady" xml:space="preserve"><value>可用</value></data>
+  <data name="DeviceMissing" xml:space="preserve"><value>缺少组件</value></data>
+  <data name="DeviceDisabled" xml:space="preserve"><value>已禁用</value></data>
+  <data name="DeviceUnavailable" xml:space="preserve"><value>不可用</value></data>
+  <data name="DeviceCustom" xml:space="preserve"><value>自定义图形桥</value></data>
+  <data name="DeviceFailed" xml:space="preserve"><value>检测失败</value></data>
+  <data name="DevicePlatform" xml:space="preserve"><value>需要 Windows x64</value></data>
+  <data name="DeviceUnknown" xml:space="preserve"><value>未识别到设备</value></data>
+  <data name="DeviceModes" xml:space="preserve"><value>已配置应用模式和系统模式。</value></data>
+  <data name="DeviceApps" xml:space="preserve"><value>已配置应用模式。系统模式还需要补充固件资源。</value></data>
+  <data name="DeviceSetup" xml:space="preserve"><value>请选择或安装 iOS 系统，再使用应用模式和系统模式。</value></data>
+  <data name="DeviceRuntime" xml:space="preserve"><value>宿主或应用运行组件不完整，请恢复完整安装包。</value></data>
+  <data name="GpuReady" xml:space="preserve"><value>系统模式 · Vulkan 图形桥已通过像素读回测试。</value></data>
+  <data name="GpuMissing" xml:space="preserve"><value>系统模式 · 缺少宿主、图形桥或 Metal 组件，可能使用 CPU 渲染。</value></data>
+  <data name="GpuCustom" xml:space="preserve"><value>系统模式 · 已通过 WSM_REIMS_DLL 指定外部图形桥，未测试该库。</value></data>
+  <data name="GpuUnavailable" xml:space="preserve"><value>系统模式 · Vulkan 初始化或读回失败，请检查显卡驱动。</value></data>
+  <data name="GpuFailed" xml:space="preserve"><value>无法检测 Vulkan 图形桥，请检查其依赖项和显卡驱动。</value></data>
+  <data name="NpuReady" xml:space="preserve"><value>应用模式 · OpenVINO 已识别此 NPU。符合条件的 Core ML 模型可使用它，实际执行取决于应用和模型。</value></data>
+  <data name="NpuMissing" xml:space="preserve"><value>应用模式 · 缺少宿主、Core ML 或 OpenVINO 组件，请使用包含 NPU 支持的版本。</value></data>
+  <data name="NpuDisabled" xml:space="preserve"><value>IUWP_COREML_NPU=0 已禁用 Core ML 自动加速。</value></data>
+  <data name="NpuUnavailable" xml:space="preserve"><value>OpenVINO 未发现支持的 NPU，请检查 Intel NPU 驱动。</value></data>
+  <data name="NpuFailed" xml:space="preserve"><value>无法查询 OpenVINO，请检查 Intel NPU 驱动及运行组件。</value></data>
+  <data name="NpuPlatform" xml:space="preserve"><value>Core ML 自动加速需要原生 Windows x64。</value></data>
+  <data name="ProbeMissing" xml:space="preserve"><value>缺少随附的 Python 运行环境或设备检测工具。</value></data>
+  <data name="DeveloperItem.Text" xml:space="preserve"><value>开发者模式…</value></data>
+  <data name="DevActive.Text" xml:space="preserve"><value>开发者模式已开启 · 编辑启动设置</value></data>
+  <data name="DevDialog.Title" xml:space="preserve"><value>开发者模式</value></data>
+  <data name="DevDialog.PrimaryButtonText" xml:space="preserve"><value>保存</value></data>
+  <data name="DevDialog.SecondaryButtonText" xml:space="preserve"><value>恢复默认</value></data>
+  <data name="DevDialog.CloseButtonText" xml:space="preserve"><value>取消</value></data>
+  <data name="EnableDeveloper.Header" xml:space="preserve"><value>使用自定义启动设置</value></data>
+  <data name="DevHint.Text" xml:space="preserve"><value>设置只影响新会话。请先退出运行中的应用再启动。关闭开发者模式会保留设置。</value></data>
+  <data name="DevSystemTab.Text" xml:space="preserve"><value>系统</value></data>
+  <data name="DevAppTab.Text" xml:space="preserve"><value>应用</value></data>
+  <data name="DevTraceTab.Text" xml:space="preserve"><value>诊断</value></data>
+  <data name="DevGpu.Header" xml:space="preserve"><value>GPU 模式</value></data>
+  <data name="Dev_full" xml:space="preserve"><value>完整 · GPU 合成</value></data>
+  <data name="Dev_apps" xml:space="preserve"><value>应用 · CPU 合成</value></data>
+  <data name="Dev_services" xml:space="preserve"><value>受限服务 · CPU 合成</value></data>
+  <data name="DevSystemNpu.Content" xml:space="preserve"><value>允许系统 Core ML 使用 NPU</value></data>
+  <data name="DevDisplay.Header" xml:space="preserve"><value>显示尺寸与缩放</value></data>
+  <data name="Dev_auto" xml:space="preserve"><value>自动适应方向</value></data>
+  <data name="DevProcesses.Header" xml:space="preserve"><value>进程上限（2–224）</value></data>
+  <data name="DevNetwork.Header" xml:space="preserve"><value>网络访问</value></data>
+  <data name="Dev_off" xml:space="preserve"><value>关闭</value></data>
+  <data name="Dev_loopback" xml:space="preserve"><value>仅本机回环</value></data>
+  <data name="Dev_client" xml:space="preserve"><value>TCP 客户端和 DNS</value></data>
+  <data name="DevNetworkHint.Text" xml:space="preserve"><value>回环模式可访问本机服务。客户端模式还允许对外 TCP 连接和 DNS 查询。</value></data>
+  <data name="DevClock.Header" xml:space="preserve"><value>时钟除数（1–64）</value></data>
+  <data name="DevClockHint" xml:space="preserve"><value>设为 3 时，系统内 1 秒对应本机 3 秒。设为 6 可使用兼容时钟。</value></data>
+  <data name="DevRealtime" xml:space="preserve"><value>联网要求原速时钟。关闭网络前，实际除数为 1。</value></data>
+  <data name="DevFullServices.Content" xml:space="preserve"><value>使用完整服务配置</value></data>
+  <data name="DevServicesHint.Text" xml:space="preserve"><value>完整服务使用独立的数据卷。关闭此项即可返回默认 iDroid 数据卷。</value></data>
+  <data name="DevAppNpu.Content" xml:space="preserve"><value>允许 Core ML 使用 NPU</value></data>
+  <data name="DevMetal.Content" xml:space="preserve"><value>允许 Metal 加速</value></data>
+  <data name="DevUIKit.Content" xml:space="preserve"><value>强制使用 UIKit 桥</value></data>
+  <data name="DevReuse.Content" xml:space="preserve"><value>复用运行中的窗口</value></data>
+  <data name="DevGroup.Content" xml:space="preserve"><value>自动选择唯一的私有应用组</value></data>
+  <data name="DevPasteboard.Content" xml:space="preserve"><value>允许自动及已保存的剪贴板设置</value></data>
+  <data name="DevNotifications.Content" xml:space="preserve"><value>允许自动启动 notifyd</value></data>
+  <data name="DevAutoHint.Text" xml:space="preserve"><value>功能仍需兼容的硬件、组件和应用。已有环境变量限制仍然生效。</value></data>
+  <data name="DevLogs.Content" xml:space="preserve"><value>保存系统和应用会话日志</value></data>
+  <data name="DevMetrics.Content" xml:space="preserve"><value>记录系统启动指标</value></data>
+  <data name="DevServiceTrace.Content" xml:space="preserve"><value>跟踪应用服务</value></data>
+  <data name="DevTrace.Content" xml:space="preserve"><value>跟踪系统与应用执行</value></data>
+  <data name="DevLogHint.Text" xml:space="preserve"><value>指标和跟踪会自动保存相应日志。每份日志上限 256 MiB，可能包含路径或隐私数据。跟踪可能降低运行速度。</value></data>
+  <data name="DevValidation.Text" xml:space="preserve"><value>进程上限和时钟除数必须是整数。</value></data>
+  <data name="DevLoadError" xml:space="preserve"><value>无法读取开发者设置，已使用默认启动设置。</value></data>
+  <data name="DevSaved" xml:space="preserve"><value>开发者设置已保存，将在新会话中生效。</value></data>
+  <data name="DevOff" xml:space="preserve"><value>已关闭开发者模式，恢复默认启动设置。</value></data>
+  <data name="Privacy" xml:space="preserve"><value>导出本次启动器记录，以及最近一份系统和应用日志（如有）？分享前请检查路径和隐私数据。</value></data>
+  <data name="DevAccess" xml:space="preserve"><value>网络 · 系统 {0}    应用 {1}</value></data>
+  <data name="DevSystemNpuHint.Text" xml:space="preserve"><value>需要系统 Core ML 桥和兼容的固件模型。勾选后仍遵循 IUWP_COREML_NPU=0 的限制。</value></data>
 </root>

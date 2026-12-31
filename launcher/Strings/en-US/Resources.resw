@@ -10,7 +10,6 @@
   <data name="Current" xml:space="preserve"><value>No newer stable release. Current version: {0}.</value></data>
   <data name="Unknown" xml:space="preserve"><value>Latest stable release: {0}. Local version unknown.</value></data>
   <data name="Failed" xml:space="preserve"><value>Could not check for updates. Try again later.</value></data>
-  <data name="Privacy" xml:space="preserve"><value>Export this launch and the latest system log (if available)? Logs may contain local paths and app data. Review before sharing.</value></data>
   <data name="Save" xml:space="preserve"><value>Save ZIP</value></data>
   <data name="Saved" xml:space="preserve"><value>Logs saved to {0}</value></data>
   <data name="CancelExport" xml:space="preserve"><value>Cancel</value></data>
@@ -44,4 +43,81 @@
   <data name="Rollback" xml:space="preserve"><value>Update failed. Previous files restored. Details in</value></data>
   <data name="EndSessions" xml:space="preserve"><value>Close running apps and system sessions before updating.</value></data>
   <data name="Cancelled" xml:space="preserve"><value>Update cancelled.</value></data>
+  <data name="DeviceTitle.Text" xml:space="preserve"><value>Device capabilities</value></data>
+  <data name="Rescan.Content" xml:space="preserve"><value>Check again</value></data>
+  <data name="DeviceScan" xml:space="preserve"><value>Checking GPU and NPU support…</value></data>
+  <data name="DeviceStatus" xml:space="preserve"><value>GPU (Vulkan) · {0}     NPU (Core ML) · {1}</value></data>
+  <data name="DeviceReady" xml:space="preserve"><value>Available</value></data>
+  <data name="DeviceMissing" xml:space="preserve"><value>Components missing</value></data>
+  <data name="DeviceDisabled" xml:space="preserve"><value>Disabled</value></data>
+  <data name="DeviceUnavailable" xml:space="preserve"><value>Unavailable</value></data>
+  <data name="DeviceCustom" xml:space="preserve"><value>Custom bridge</value></data>
+  <data name="DeviceFailed" xml:space="preserve"><value>Check failed</value></data>
+  <data name="DevicePlatform" xml:space="preserve"><value>Requires Windows x64</value></data>
+  <data name="DeviceUnknown" xml:space="preserve"><value>No device identified</value></data>
+  <data name="DeviceModes" xml:space="preserve"><value>Application and system modes are configured.</value></data>
+  <data name="DeviceApps" xml:space="preserve"><value>Application mode is configured. System mode needs additional firmware resources.</value></data>
+  <data name="DeviceSetup" xml:space="preserve"><value>Select or install an iOS system to use application and system modes.</value></data>
+  <data name="DeviceRuntime" xml:space="preserve"><value>The host or application runtime is incomplete. Restore the full installation.</value></data>
+  <data name="GpuReady" xml:space="preserve"><value>System mode · The Vulkan bridge passed a pixel readback test.</value></data>
+  <data name="GpuMissing" xml:space="preserve"><value>System mode · The host, graphics bridge or Metal bundle is missing. CPU rendering may be used.</value></data>
+  <data name="GpuCustom" xml:space="preserve"><value>System mode · WSM_REIMS_DLL overrides the built-in bridge. The custom library was not tested.</value></data>
+  <data name="GpuUnavailable" xml:space="preserve"><value>System mode · Vulkan initialization or readback failed. Check the GPU driver.</value></data>
+  <data name="GpuFailed" xml:space="preserve"><value>Could not test the Vulkan bridge. Check its dependencies and the graphics driver.</value></data>
+  <data name="NpuReady" xml:space="preserve"><value>Application mode · OpenVINO recognizes this NPU. Eligible Core ML models can use it. Actual execution depends on the app and model.</value></data>
+  <data name="NpuMissing" xml:space="preserve"><value>Application mode · Required host, Core ML or OpenVINO components are missing. Use an NPU-enabled build.</value></data>
+  <data name="NpuDisabled" xml:space="preserve"><value>Automatic Core ML acceleration is disabled by IUWP_COREML_NPU=0.</value></data>
+  <data name="NpuUnavailable" xml:space="preserve"><value>OpenVINO found no supported NPU. Check the Intel NPU driver.</value></data>
+  <data name="NpuFailed" xml:space="preserve"><value>Could not query OpenVINO. Check the Intel NPU driver and runtime components.</value></data>
+  <data name="NpuPlatform" xml:space="preserve"><value>Automatic Core ML acceleration requires native Windows x64.</value></data>
+  <data name="ProbeMissing" xml:space="preserve"><value>The bundled Python runtime or device check tool is missing.</value></data>
+  <data name="DeveloperItem.Text" xml:space="preserve"><value>Developer mode…</value></data>
+  <data name="DevActive.Text" xml:space="preserve"><value>Developer mode is on · Edit launch settings</value></data>
+  <data name="DevDialog.Title" xml:space="preserve"><value>Developer mode</value></data>
+  <data name="DevDialog.PrimaryButtonText" xml:space="preserve"><value>Save</value></data>
+  <data name="DevDialog.SecondaryButtonText" xml:space="preserve"><value>Reset</value></data>
+  <data name="DevDialog.CloseButtonText" xml:space="preserve"><value>Cancel</value></data>
+  <data name="EnableDeveloper.Header" xml:space="preserve"><value>Use custom launch settings</value></data>
+  <data name="DevHint.Text" xml:space="preserve"><value>Changes apply to new sessions. Close running apps before relaunching. Turning this off keeps your settings.</value></data>
+  <data name="DevSystemTab.Text" xml:space="preserve"><value>System</value></data>
+  <data name="DevAppTab.Text" xml:space="preserve"><value>Apps</value></data>
+  <data name="DevTraceTab.Text" xml:space="preserve"><value>Diagnostics</value></data>
+  <data name="DevGpu.Header" xml:space="preserve"><value>GPU mode</value></data>
+  <data name="Dev_full" xml:space="preserve"><value>Full · GPU composition</value></data>
+  <data name="Dev_apps" xml:space="preserve"><value>Apps · CPU composition</value></data>
+  <data name="Dev_services" xml:space="preserve"><value>Limited services · CPU composition</value></data>
+  <data name="DevSystemNpu.Content" xml:space="preserve"><value>Allow system Core ML to use the NPU</value></data>
+  <data name="DevDisplay.Header" xml:space="preserve"><value>Display size and scale</value></data>
+  <data name="Dev_auto" xml:space="preserve"><value>Automatic orientation</value></data>
+  <data name="DevProcesses.Header" xml:space="preserve"><value>Process limit (2–224)</value></data>
+  <data name="DevNetwork.Header" xml:space="preserve"><value>Network access</value></data>
+  <data name="Dev_off" xml:space="preserve"><value>Off</value></data>
+  <data name="Dev_loopback" xml:space="preserve"><value>Localhost only</value></data>
+  <data name="Dev_client" xml:space="preserve"><value>TCP client and DNS</value></data>
+  <data name="DevNetworkHint.Text" xml:space="preserve"><value>Loopback can reach local services. Client mode also allows outbound TCP connections and DNS.</value></data>
+  <data name="DevClock.Header" xml:space="preserve"><value>Clock divisor (1–64)</value></data>
+  <data name="DevClockHint" xml:space="preserve"><value>At 3, one guest second takes three host seconds. Use 6 for the compatibility clock.</value></data>
+  <data name="DevRealtime" xml:space="preserve"><value>Networking requires real time. The effective divisor is 1 until networking is off.</value></data>
+  <data name="DevFullServices.Content" xml:space="preserve"><value>Use the full service profile</value></data>
+  <data name="DevServicesHint.Text" xml:space="preserve"><value>Uses a separate data volume. Turn off to return to the default iDroid volume.</value></data>
+  <data name="DevAppNpu.Content" xml:space="preserve"><value>Allow Core ML to use the NPU</value></data>
+  <data name="DevMetal.Content" xml:space="preserve"><value>Allow Metal acceleration</value></data>
+  <data name="DevUIKit.Content" xml:space="preserve"><value>Force the UIKit bridge</value></data>
+  <data name="DevReuse.Content" xml:space="preserve"><value>Reuse running windows</value></data>
+  <data name="DevGroup.Content" xml:space="preserve"><value>Select a single private app group automatically</value></data>
+  <data name="DevPasteboard.Content" xml:space="preserve"><value>Allow automatic and saved clipboard settings</value></data>
+  <data name="DevNotifications.Content" xml:space="preserve"><value>Allow automatic notifyd startup</value></data>
+  <data name="DevAutoHint.Text" xml:space="preserve"><value>Features still require compatible hardware, components and apps. Environment overrides still apply.</value></data>
+  <data name="DevLogs.Content" xml:space="preserve"><value>Save system and app session logs</value></data>
+  <data name="DevMetrics.Content" xml:space="preserve"><value>Record system boot metrics</value></data>
+  <data name="DevServiceTrace.Content" xml:space="preserve"><value>Trace application services</value></data>
+  <data name="DevTrace.Content" xml:space="preserve"><value>Trace system and app execution</value></data>
+  <data name="DevLogHint.Text" xml:space="preserve"><value>Metrics and tracing automatically save the relevant logs. Each log is limited to 256 MiB and may include paths or private data. Tracing can slow down sessions.</value></data>
+  <data name="DevValidation.Text" xml:space="preserve"><value>Enter whole numbers for the process limit and clock divisor.</value></data>
+  <data name="DevLoadError" xml:space="preserve"><value>Could not load developer settings. Default launch settings are in use.</value></data>
+  <data name="DevSaved" xml:space="preserve"><value>Developer settings saved for new sessions.</value></data>
+  <data name="DevOff" xml:space="preserve"><value>Developer mode is off. Default launch settings restored.</value></data>
+  <data name="Privacy" xml:space="preserve"><value>Export launcher events and the latest system and app logs, if present? Review paths and private data before sharing.</value></data>
+  <data name="DevAccess" xml:space="preserve"><value>Network · System: {0}    Apps: {1}</value></data>
+  <data name="DevSystemNpuHint.Text" xml:space="preserve"><value>Requires the system Core ML bridge and compatible firmware models. Allowing the NPU respects IUWP_COREML_NPU=0.</value></data>
 </root>

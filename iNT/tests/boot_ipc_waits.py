@@ -427,7 +427,7 @@ def add_reference(report, processes, reference):
 
 ROUTE = re.compile(rb"iUWPBootRoute stage=(enqueue|dequeue|discard) seq=(\d+) id=([0-9a-f]+) "
                    rb"from=(\d+)/(\d+) to=(\d+)/(\d+) transit=([01])(?: size=(\d+) reply_to=(\d+))?"
-                   rb"(?: hops=(\d+) carrier=(\d+)/(\d+))?")
+                   rb"(?: hops=(\d+) carrier=(\d+)/(\d+))?(?: host_us=(\d+))?")
 
 
 def kernel_routes(root):
@@ -453,6 +453,8 @@ def kernel_routes(root):
                 route["replyTo"] = int(m[10]) or None
             route[stage] = dict(pid=int(m[6]) or None, version=int(m[7]) or None,
                                 inTransit=m[8] == b"1")
+            if m[14]:
+                route[stage]["hostUs"] = int(m[14])
             if m[11] and m[8] == b"1":
                 route[stage].update(hops=int(m[11]), carrierPid=int(m[12]) or None,
                                     carrierVersion=int(m[13]) or None)
@@ -461,6 +463,19 @@ def kernel_routes(root):
     for response in ordered:
         if request := by_serial.get(response.get("replyTo")):
             request.setdefault("replySequences", []).append(response["sequence"])
+    for request in ordered:
+        replies = request.get("replySequences", ())
+        if len(replies) != 1:
+            continue
+        response = by_serial[replies[0]]
+        # Only measure complete, chronologically valid header reply grants.
+        # A transferred right can be answered by a different task.
+        stamps = [row.get(stage, {}).get("hostUs") for row in (request, response)
+                  for stage in ("enqueue", "dequeue")]
+        if None not in stamps and stamps == sorted(stamps):
+            sent, read, answered, received = stamps
+            request["timingUs"] = dict(requestQueue=read - sent, service=answered - read,
+                                       replyQueue=received - answered, total=received - sent)
     return ordered
 
 
@@ -514,6 +529,10 @@ def rpc_peers(routes, processes):
                 groups[key]["carrier"] = endpoint(*carrier)
         group = groups[key]
         group["counts"][request["progress"]] += 1
+        if timing := request.get("timingUs"):
+            group["timedReplies"] = group.get("timedReplies", 0) + 1
+            if "slowest" not in group or timing["total"] > group["slowest"]["timingUs"]["total"]:
+                group["slowest"] = dict(sequence=request["sequence"], timingUs=timing)
         if request["progress"] != "replyDequeued":
             group["incomplete"].append(request["sequence"])
     return list(groups.values())

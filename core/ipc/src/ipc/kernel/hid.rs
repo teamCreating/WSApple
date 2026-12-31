@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use wsapple_display::Input;
 
 #[cfg(not(feature = "desktop"))]
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 #[allow(dead_code)]
 pub(crate) enum Input {
     Pointer { x: f64, y: f64, buttons: u32 },

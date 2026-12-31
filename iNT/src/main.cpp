@@ -7,6 +7,7 @@
 #include "windows/desktop.hpp"
 #include "windows/audio.hpp"
 #include "windows/gpu_app.hpp"
+#include "windows/npu.hpp"
 #include "windows/document.hpp"
 #include "security/codesign.hpp"
 #include "darwin/system_process.hpp"
@@ -54,6 +55,52 @@ static void selectMetalBundle(Mounts& paths) {
             == system_process::GraphicsAccess::metal)
         paths.metalBundle = systemMetalBundle();
     system_process::applySystemMetalCapabilities(paths);
+}
+
+// Resolve the bridge afresh after every exec, including xpcproxy replacement.
+// The launcher keys the model catalog by URL in this boot's read-only firmware.
+static void selectSystemCoreML(Mounts& paths, const Image& image) {
+    paths.npu = {};
+    paths.runtime.clear();
+    paths.runtimeLibraries.clear();
+    paths.traceServices = false;
+    if (!paths.systemMode() || paths.init || paths.systemParent != 1 || !paths.systemBootstrap ||
+        !paths.managedImage() || paths.signing.serviceProxy || !paths.bootTrust ||
+        !paths.bootTrust->matchesSystemLaunchProfile() || !(paths.signing.flags & codesign::bootStatusPlatform) ||
+        !image.viaDyld || !image.cache) return;
+    // Vision clients can load Core ML indirectly through the shared cache.
+    const bool client = std::any_of(image.dependencies.begin(), image.dependencies.end(), [](std::string_view dep) {
+        if (!dep.starts_with("/System/Library/")) return false;
+        for (auto framework : {"/CoreML.framework/CoreML", "/Vision.framework/Vision",
+                               "/VisionKit.framework/VisionKit", "/VisionKitCore.framework/VisionKitCore",
+                               "/VisionCore.framework/VisionCore", "/TextRecognition.framework/TextRecognition"})
+            if (dep.ends_with(framework)) return true;
+        return false;
+    });
+    if (!client) return;
+    std::wstring directory(32768, 0);
+    auto size = GetEnvironmentVariableW(L"IUWP_BOOT_COREML", directory.data(), DWORD(directory.size()));
+    if (!size || size >= directory.size()) return;
+    directory.resize(size);
+    try {
+        const std::filesystem::path root(directory);
+        const auto runtime = root / (image.arm64e ? L"arm64e" : L"arm64");
+        constexpr std::string_view name = "iUWPCoreML.dylib";
+        if (!root.is_absolute() || !std::filesystem::is_regular_file(runtime / "CoreML.plist")) return;
+        auto library = readMountedImage(runtime / name);
+        auto sig = codesign::signature(library);
+        if (!sig || !signedRange(library, sig->dataoff, sig->datasize)) return;
+        const auto header = idroid::macho::parse_header(library.data());
+        if (header.filetype != a64::MH_DYLIB ||
+            ((header.cpusubtype & ioswine::CPU_SUBTYPE_MASK) == ioswine::CPU_SUBTYPE_ARM64E) != image.arm64e) return;
+        paths.runtime = runtime;
+        paths.runtimeLibraries.push_back(name);
+        paths.npu = coreMlProvider(root / "models");
+        paths.traceServices = image.trace;
+        if (image.trace) std::fprintf(stderr, "system-coreml pid=%u path=%s\n", paths.systemPid, paths.executableName.c_str());
+    } catch (const std::runtime_error& error) {
+        if (image.trace) std::fprintf(stderr, "system-coreml unavailable: %s\n", error.what());
+    }
 }
 
 static int runSystemProcess(Mounts& paths, bool trace, std::span<const std::string> args,
@@ -124,6 +171,7 @@ static int runSystemProcess(Mounts& paths, bool trace, std::span<const std::stri
     }
     selectMetalBundle(paths);
     prepareSystem(image, file, paths);
+    selectSystemCoreML(paths, image);
     if (!paths.systemPid) return run(image, file, args, paths);
     // Prepare the next address space before stopping the old engine. The
     // Windows worker, job membership and guest process identity survive exec.
@@ -242,6 +290,7 @@ static int runSystemProcess(Mounts& paths, bool trace, std::span<const std::stri
         }
         target.systemAuditVersion = paths.systemChildren->allocateAuditVersion();
         selectMetalBundle(target);
+        selectSystemCoreML(target, next.image);
         if (trace && target.systemService && target.cpuCompositor && target.executableName == "/usr/libexec/backboardd")
             std::fprintf(stderr, " setexec-compositor=software");
         if (!target.systemAuditVersion) return {EAGAIN_, true};
@@ -389,7 +438,7 @@ static int runSystemChild(int argc, wchar_t** argv) {
              (state.applicationChild || state.parent != 1 || !state.trustMapping)) ||
             length != sizeof state + fileBytes + state.textBytes) return 125;
         if (state.applicationChild) {
-            if (state.firmwareMapping) return 125;
+            if (state.firmwareMapping || state.nativeMapping) return 125;
             if (state.parent <= 1 || state.trustMapping || state.bootstrapName || state.pidMapping ||
                 state.fileWake || state.persistWake ||
                 state.identityMapping || state.credentials.uid || state.auditVersion ||
@@ -443,6 +492,10 @@ static int runSystemChild(int argc, wchar_t** argv) {
             if (state.firmwareMapping)
                 paths.systemChildren->firmware = std::make_shared<FirmwareIndex>(
                     reinterpret_cast<HANDLE>(state.firmwareMapping));
+            if (state.nativeMapping) {
+                if (state.parent != 1) return 125;
+                paths.systemChildren->nativeReader.reset(reinterpret_cast<HANDLE>(state.nativeMapping));
+            }
             Handle identity(reinterpret_cast<HANDLE>(state.identityMapping));
             identityView.reset(MapViewOfFile(identity.get(), FILE_MAP_WRITE, 0, 0, sizeof(IdentityUpdates)));
             if (!identityView) return 125;
@@ -939,6 +992,8 @@ int wmain(int argc, wchar_t** argv) {
     std::vector<std::string> environment;
     std::vector<std::string> systemEnvironment;
     const wchar_t* runtime = nullptr;
+    const wchar_t* npuModel = nullptr;
+    const wchar_t* coreMlRuntime = nullptr;
     struct FrameStep {
         iuwp::PointerPosition point{};
         uint32_t wait = 0;
@@ -959,6 +1014,19 @@ int wmain(int argc, wchar_t** argv) {
     const wchar_t *dyld = nullptr, *home = nullptr, *cache = nullptr, *sysroot = nullptr, *systemData = nullptr;
     while (first < argc) {
         auto arg = std::wstring_view(argv[first]);
+        if (arg == L"--coreml-runtime") {
+            if (coreMlRuntime || ++first >= argc || !*argv[first]) return 125;
+            coreMlRuntime = argv[first++];
+            continue;
+        }
+        if (arg == L"--npu-model") {
+            if (npuModel || ++first >= argc || !*argv[first]) {
+                std::fprintf(stderr, "expected one --npu-model FILE\n");
+                return 125;
+            }
+            npuModel = argv[first++];
+            continue;
+        }
         if (arg == L"--backend") {
             auto mode = ++first < argc ? std::wstring_view(argv[first++]) : std::wstring_view{};
             if (mode == L"auto") backend = iuwp::Backend::automatic;
@@ -1234,6 +1302,14 @@ int wmain(int argc, wchar_t** argv) {
         else if (arg == L"--sysroot") sysroot = argv[first++];
         else cache = argv[first++];
     }
+    if (coreMlRuntime && (boot || npuModel || !sysroot || !home || bundleIdentifier.empty())) {
+        std::fprintf(stderr, "Core ML acceleration requires an installed standalone app and a sysroot\n");
+        return 125;
+    }
+    if (npuModel && boot) {
+        std::fprintf(stderr, "--npu-model requires a standalone application\n");
+        return 125;
+    }
     if (gpuMode && !boot) {
         std::fprintf(stderr, "--gpu-mode requires --boot\n");
         return 125;
@@ -1311,7 +1387,7 @@ int wmain(int argc, wchar_t** argv) {
         return 2;
     }
     if ((!boot && argc <= first) || (framePath && !display.available()) || (!steps.empty() && !framePath)) {
-        std::fprintf(stderr, "usage: iuwp [--backend auto|native|translated] [--trace] [--trace-services] [--local-pasteboard] [--network off|loopback|client] [--timeout-ms N] [--instruction-limit N] [--window [--reuse-window|--exclusive-window]] [--display WIDTHxHEIGHT[@SCALE] [--frame FILE.bmp [--close-after-frame] [--tap X,Y | --swipe X1,Y1,X2,Y2 | --wait-frames N | --wait-picker]... [--type-text TEXT] [--key ACTION]... [--pick-file FILE ... | --cancel-picker]]] [--guest-env NAME=VALUE]... [--bundle-id ID] [--sysroot <dir>] [--uikit-runtime <dir>] [--dyld <MH_DYLINKER>] [--cache <dyld_shared_cache>] [--home <dir>] <ARM64 Mach-O> [args...]\n");
+        std::fprintf(stderr, "usage: iuwp [--npu-model FILE] [--backend auto|native|translated] [--trace] [--trace-services] [--local-pasteboard] [--network off|loopback|client] [--timeout-ms N] [--instruction-limit N] [--window [--reuse-window|--exclusive-window]] [--display WIDTHxHEIGHT[@SCALE] [--frame FILE.bmp [--close-after-frame] [--tap X,Y | --swipe X1,Y1,X2,Y2 | --wait-frames N | --wait-picker]... [--type-text TEXT] [--key ACTION]... [--pick-file FILE ... | --cancel-picker]]] [--guest-env NAME=VALUE]... [--bundle-id ID] [--sysroot <dir>] [--uikit-runtime <dir>] [--dyld <MH_DYLINKER>] [--cache <dyld_shared_cache>] [--home <dir>] <ARM64 Mach-O> [args...]\n");
         std::fprintf(stderr, "Use --isolated-pasteboard in place of --local-pasteboard for a private WSM service.\n");
         return 125;
     }
@@ -1390,6 +1466,9 @@ int wmain(int argc, wchar_t** argv) {
             paths.spawnHelpers = std::move(spawnHelpers);
         }
         if (desktopLaunch == iuwp::DesktopLaunch::reuse && iuwp::activateDesktop(home)) return 0;
+        if (npuModel) paths.npu = [session = iuwp::openNpu(npuModel)](uint32_t slot) {
+            return slot ? nullptr : session;
+        };
         auto bytes = home ? iuwp::readMountedImage(executable) : iuwp::readImage(argv[first]);
         auto mode = (dyld || sysroot) ? iuwp::LoadMode::dynamic :
                     (home || cache) ? iuwp::LoadMode::embedded : iuwp::LoadMode::direct;
@@ -1406,6 +1485,16 @@ int wmain(int argc, wchar_t** argv) {
             paths.runtime = std::filesystem::absolute(runtime).lexically_normal();
             if (window || framePath) paths.runtimeLibraries.push_back(iuwp::Mounts::uiLibrary);
             if (localPasteboard) paths.runtimeLibraries.push_back(iuwp::Mounts::pasteboardLibrary);
+        }
+        if (coreMlRuntime) {
+            auto root = std::filesystem::canonical(coreMlRuntime);
+            if (runtime && !std::filesystem::equivalent(paths.runtime, root / "Runtime"))
+                throw std::runtime_error("inconsistent application runtime directories");
+            paths.runtime = root / "Runtime";
+            paths.runtimeLibraries.push_back("iUWPCoreML.dylib");
+            paths.npu = iuwp::coreMlProvider(root / "models");
+        }
+        if (!paths.runtimeLibraries.empty()) {
             for (auto name : paths.runtimeLibraries) {
                 auto library = iuwp::readMountedImage(paths.runtime / name);
                 auto sig = iuwp::codesign::signature(library);

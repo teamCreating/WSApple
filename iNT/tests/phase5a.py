@@ -2717,7 +2717,8 @@ def main(argv=None):
             command.extend(["--frame", folder / "panel.bmp"])
     report = {"command": list(map(str, command)), "network": args.network, "runtimeExitCode": None,
               "bootCpuHeadroomRequested": args.boot_cpu_headroom,
-              "bootIpcReserveRequested": os.environ.get("IUWP_BOOT_IPC_RESERVE") == "1",
+              "bootIpcReserveRequested": os.environ.get(
+                  "IUWP_BOOT_IPC_RESERVE", "1" if args.boot_process_limit > 64 else "0") == "1",
               "bootMode": args.boot_mode, "evidenceMode": "metrics" if args.boot_metrics else "trace",
               "hostModelLabel": args.host_model, "guestModelLabel": args.guest_model,
               "systemRoot": str(root), "systemData": str(data), "workerTraceDir": str(workers),

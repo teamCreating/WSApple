@@ -285,6 +285,42 @@ SpringBoard 也会发出 92 字节的同步 `0x9c42`，在消息头指定一次�
 
 此模式省略逐调用身份和输入证据，phase5a.json 的 evidenceMode 为 metrics。boot_acceptance.py 不接受它作为图形或整机验收。正式测量请移除该选项，以新卷复测。
 
-### Phase 5A 首次 IPC 连接实验
+### Phase 5A first IPC connection and RPC timing
 
-构建当前 `iuwp_phase3.dll`，在启动采集器的宿主进程环境设置 `IUWP_BOOT_IPC_RESERVE=1`。默认关闭。只在 PID 1 的本地桥保留最多 8 个已完成启动、尚未获分配的线程，每个线程最多承担一条私有管道。空位不足回退直接创建。对照时使用相同二进制、采证级别和独立新卷，关闭实验可将值设为 0。这个开关与低频计时相互独立，不能通过客体 `--system-env` 启用。
+Build the host and `iuwp_phase3.dll` together. Verified launchd sessions with more than 64 process slots request up to eight ready IPC server threads by default. PID 1 creates and replenishes them in the background. Each thread serves a single private pipe after bootstrap authorization. An empty reserve falls back to ordinary thread creation. Set the host variable `IUWP_BOOT_IPC_RESERVE` to `0` or `1` for paired runs on separate fresh volumes. Guest environment overrides do not affect this option. Older bridges use the previous explicit opt-in behavior.
+
+For detailed tracing, set `IUWP_BOOT_ROUTE_ID=40000000` and `IUWP_BOOT_ROUTE_FILE` to a new absolute `boot-routes.log` in the evidence directory. Use trace mode and run `python -B iNT/tests/boot_ipc_waits.py <evidence-directory>`. For each peer pair, `rpcPeers[].slowest` identifies the longest complete request by serial. The host monotonic timestamps separate request queue time (including service startup), time between request dequeue and reply enqueue (including nested work), and reply queue time. These intervals exclude caller-side processing. A reply grant alone cannot establish that a guest thread was blocked. Older or incomplete traces retain their delivery status without inferred durations.
+
+## Reuse x64 code during a system session
+
+Set the host environment variable `IUWP_BOOT_NATIVE_BODIES=1` before starting System Mode to let the launchd translator publish short native integer sequences to its direct system workers. This is opt-in. Stop the session to discard the anonymous section. No persisted history is required. With tracing or boot metrics, engines report `native-bodies published=... reused=...` on destruction. Counts include retranslations and exclude processes forcibly terminated by Windows.
+
+Only the producer can write the section. Workers map it read-only and never execute it in place. Each worker fetches and decodes its own A64 words, checks the PC, CPU flags, length and direct branch eligibility, then copies a matching straight-line x64 body into its own translation cache. The local backend regenerates the poll, constant pool, guest PC update, jumps and exit addresses. Unsupported instructions, instrumented blocks and mismatches use ordinary translation. This path currently covers a subset of integer operations ending in B or BL. It does not share mutable links or reduce the size of each worker's code reservation.
+
+Run `./build.ps1 -Test` from iNT to exercise both process roles, code changes, hooks, budget exits, execute permission revocation and region recycling. Measure complete sessions separately before drawing conclusions about boot latency.
+
+## Optional dyld precompilation on Windows x64
+
+The translated iOS host can learn block entry points from an actual launch. Use an existing, private host directory outside all guest mounts. Set just one of the two directory variables in a fresh PowerShell session. Both unset is the normal launch mode. Setting both disables the feature.
+
+From `iNT`, after building the host and the `dispatch` guest, replace `$system` with a prepared iOS root and run the same executable twice.
+
+```powershell
+$history = (New-Item -ItemType Directory -Path "build/dyld-$([guid]::NewGuid())").FullName
+try {
+    $env:IUWP_DYLD_RECORD = $history
+    ./build/iuwp.exe --sysroot $system --network off ./build/dispatch
+    $env:IUWP_DYLD_RECORD = $null
+    $env:IUWP_DYLD_PREWARM = $history
+    ./build/iuwp.exe --sysroot $system --network off ./build/dispatch
+} finally {
+    $env:IUWP_DYLD_RECORD = $null
+    $env:IUWP_DYLD_PREWARM = $null
+}
+```
+
+The same variables apply to normal System Mode host launches and their translated workers. The launchd policy adapter may install hooks after loading, so the host skips images with a service policy. Recording samples the first 256 budget polls, retaining up to 128 distinct offsets into the read-only executable dyld segment. Each file contains offsets, an executable UUID, the segment digest and a checksum. A later recording replaces that executable's history. Missing, malformed and stale histories leave translation to demand.
+
+Replay uses the current process's configured engine while the host sets up services and system information. It cancels outstanding work before the first commpage mapping. A pending read or the current block can still delay the join. The diagnostic `prepared` counts completed requests. It can be zero and does not measure hits, time saved or full boot performance.
+
+Run `python -B tests/dyld_startup.py $system` for the firmware-backed regression. Add `--system-binary "$system/usr/libexec/xpcproxy"` to check a standalone, instruction-limited firmware launch. Use `--require-prewarm` when measuring whether any request completed in the available window.

@@ -5421,15 +5421,52 @@ Verified WinUI first run and logo persistence for unpackaged builds, temporarily
 MSIX SHA-256 2353698c4f178969a6c47a5ec95c28f97f6e1c9048c6671e3f244041351d5695
 Public certificate SHA-256 0b058bf750a28989a81f538f4d96d3ffa706c9ab6fe27e215e01d822bb247499
 
-## 2026-12-31 22:25:41 +08:00 | Phase 5A Perf 4
+## 2026-12-31 19:58:51 UTC+08:00 · Optional NPU inference for standalone iOS applications
 
-Reserved the guest range and full guest budget up front for eligible private zero-filled read/write mmap and Mach allocations of at least 256 KiB. The translated backend with a virtual TLB maps up to four neighbouring guest pages on CPU access, syscall copies or memory-entry capture. Boundaries, holes, protections and existing backing limit each run. Zero advice skips untouched pages. Fixed, shared, permanent, purgeable and initialized mappings retain their prior handling.
+Added a Windows x64 OpenVINO plug-in built with -Npu. A host-selected --npu-model grants one standalone process access to a compiled model through the private org.iuwp.npu Mach service. The guest can query byte counts and submit float32 buffers. The host checks lengths and memory access, copies input before writing output and reuses the inference request. This keeps file selection on Windows and avoids loading OpenVINO during ordinary launches. The plug-in explicitly targets the NPU and reports its execution device. Current scope is one static input and one static output, up to 64 MiB each. Existing Core ML and ANE calls are unchanged.
 
-Compared this branch with 94d840c in separate x64 release builds on Windows. Each 24C69 run used a fresh copy of the same stopped data volume with 9,357 live owner records rebound, 192 slots, idle exit, clock divisor 3, network off and a 390x844@3 GPU window. Used the first launchd clock and the 64th metric-spawn timestamp, converted from guest ticks. Took the first host sample at or beyond that launch and closed the window about three seconds later. Both runs exited cleanly. This single pair measures early startup only. All 39 ARM64 runtime tests passed on both builds.
+Added the guest C client, IPA launch options, a hardware regression and [usage instructions](iNT/docs/NPU.md). On a Core Ultra 5 225H with Intel AI Boost driver 32.0.100.5540 and OpenVINO 2026.5.1, the compiled device was NPU.0. Verified matrix multiplication and ReLU with two inputs, including overlapping buffers, in a freestanding ARM64 program and a temporary IPA using the original iOS libSystem. Also verified ONNX with a Unicode path, IR, unavailable service, malformed and multi-output models, bad addresses and byte counts. A clean directory without the plug-in ran hello with exit 42 and rejected an explicit NPU request with exit 125.
 
-A then B reached the marker in 24.344 and 21.639 seconds. Both samples had 64 spawns and 47 live hosts. Aggregate private commit was 4,440.66 and 3,973.24 MiB respectively. This is a 467.42 MiB reduction in this pair. Scheduling and page-touch differences can influence the result.
+Quick passed. The shared IPC and bridge suites passed 55 and 47 tests respectively. A running session held the bridge DLL open during the copy step. Its SHA-256 matched the newly built file, so the iNT regression ran separately with the existing bridge and the active session was left running.
 
-Built tests/system/anonymous_commit.c like arenas.c with the Darwin linker and libSystem.tbd. Ran tests/anonymous_commit.py with baseline, candidate, sysroot and guest arguments in ABBA order. A 32 MiB mmap and 32 MiB Mach allocation together raised private commit by 64.91 MiB versus 0.78 MiB at reservation, about 65 versus 1.63 to 1.70 MiB at 1% touched, and 65 versus 17.26 to 17.38 MiB at 25%. Fully touched memory cost 66.18 MiB versus about 65 MiB eager. After unmapping, about 2 MiB remained above the initial sample versus 1.12 to 1.74 MiB eager. The guest verified zero fill, protection changes, written bytes, partial unmapping and fixed replacement. Dense workloads pay extra mapping overhead.
+The x64 iNT build and regression completed successfully. The offline run skipped eight network tests requiring a sysroot, four optional third-party IPA cases and the Win32 clipboard check because CreateWindowStationW returned error 183. The NPU test was also run separately with a prepared application sysroot and passed both routes.
+
+## 2026-12-31 21:05:49 UTC+08:00 · Automatic Core ML acceleration on the Windows NPU
+
+Added an optional guest Core ML bridge to the x64 `-Npu` build. The standalone IPA launcher discovers linked Core ML frameworks and converts supported bundled ML programs into temporary OpenVINO IR outside the guest mounts. It reads bounded MIL statements and weights, validates the feature schema when present and leaves unsupported graphs to the guest. The application keeps its original executable and models.
+
+Standard MLModel URL factories select the bridge for all-devices and CPU plus Neural Engine policies. CPU-only and CPU/GPU policies stay with Core ML. Each staged model has a separate Mach slot. The host compiles on first use and keeps each request for the launch. Slot zero still serves the explicit client. The guest supports contiguous Float16 and Float32 multi-arrays, synchronous and asynchronous prediction, and batches. Unsupported requests and NPU failures defer to the original framework. The host option `IUWP_COREML_NPU=0` disables automatic staging.
+
+Verified the normal open and run paths with a temporary ARM64 IPA linked only against Apple system frameworks. On Intel Core Ultra 5 225H, OpenVINO reported Intel AI Boost on NPU.0. Two models compiled once each for five correct predictions, including a batch and async load and prediction. CPU-only, CPU/GPU and disabled launches avoided NPU execution. The four converter tests and the existing explicit NPU tests passed, including the installed libSystem client.
+
+Tested the same executable with four unmodified compiled model bundles from the local macOS firmware inside temporary IPAs using an iOS application sysroot. Compared one deterministic input per model to the same converted graph on OpenVINO CPU. These measurements check device and tensor transport, without establishing Apple hardware parity or a speedup.
+
+| Compiled model | Output elements | Maximum absolute difference |
+| --- | ---: | ---: |
+| wavernn_linear_model | 1152 | 0.007423401 |
+| GNSSRangeErrorModel | 12 | 0.04032898 |
+| sceneLuxB2DItpMLModel | 3 | 0.0003543496 |
+| btcs_range_estimatorKparam2_0 | 1 | 0.0033168793 |
+
+See [NPU inference](iNT/docs/NPU.md) for supported operations and repeatable tests. The automatic path handles a static single-input and single-output MIL subset. Private ANE clients, system boot and WSM remain outside this implementation. No third-party application binary or device-specific ANE driver was used as an end-to-end compatibility test.
+
+Quick and the x64 NPU build with bridge and regression checks completed successfully. The shared IPC and bridge suites passed 55 and 47 tests. The offline suite skipped eight network tests needing a sysroot, four third-party IPA cases requiring external inputs and the Win32 clipboard check because CreateWindowStationW failed with error 183. The Core ML and explicit NPU firmware tests ran separately against the local application sysroot.
+
+## 2026-12-31 21:33:57 UTC+08:00 · Launcher device capabilities
+
+Added a collapsible, localized hardware summary and an on-demand rescan. Report the Windows CPU and configured launch modes. Check the bundled Vulkan bridge with a one-pixel clear/readback and query NPU availability through the installed OpenVINO runtime after checking the application Core ML components. Present PnP names separately from usability when optional components are missing or disabled. Run each driver probe in an isolated Python process with a 12-second timeout and cancel on window close. Keep model inference out of startup.
+
+The x64 Release build passed with zero warnings. On this machine the Vulkan test returned Intel Arc 130T, OpenVINO identified Intel AI Boost, and the separate iNT NPU client verified inference on NPU.0. Tested the missing-component and disabled cases, custom GPU override, startup and rescan. A logo flyout timed out on the first combined UI run. The full rerun passed logo persistence, device detection, rescan, TapLamp install/update and library checks. No universal model compatibility or system-mode NPU execution is inferred from these probes.
+
+## 2026-12-31 21:47:16 UTC+08:00 · System Mode Core ML routing for text detection
+
+Added per-session model preparation to the x64 System Mode launcher. The host selects a signed ARM64 or ARM64e bridge after checking the platform identity and Core ML or Vision dependencies of a managed launchd child. Re-evaluate eligibility on exec so an xpcproxy replacement receives its own selection. Resolve only the task-local NPU name locally and leave the system bootstrap namespace intact. Guest applications keep their original binaries and framework APIs.
+
+Added optional Vision resource recovery for matching firmware and included these resources in full 24C69 preparation. Converted static BGRA image programs with unsigned block weights, pooling, reductions, clipping, concatenation and bilinear upsampling. Pack all detector maps for one host inference and rebuild named arrays in the guest. The 24C69 Espresso detector omits portable weights. A unique local companion MIL program must match its framework, model identifier, training description, conversion metadata, input and output contracts. The matched 26C62 variant widens seven Float16 maps to the iOS Float32 interface. The companion source is configurable and can be disabled independently. See [NPU support](iNT/docs/NPU.md).
+
+Built the Windows host, OpenVINO plug-in and both guest bridges with the NPU build option. Checked Python compilation, PowerShell syntax and whitespace. After verifying the matching IPSW version and launchd database, filled 418 missing Vision files in the local apps-24C69 system root, bringing the inventory to 431. Offline staging from that root produced the text detector IR and both runtime catalogs. Firmware, weights and generated artifacts remain local.
+
+Added regression cases for model pairing, output order, schema mismatch and unsigned dequantization. Deferred all test runs, guest startup and hardware inference. Actual service selection, detector execution, precision and speed remain unverified. The bridge covers eligible MLModel predictions only. Direct private ANE requests, Apple HWX programs and the dynamic text recognition stage remain outside this implementation.
 
 ## 2026-12-31 22:13:49 +08:00 — CPU 6, share one x64 software TLB check across A64 load pairs
 
@@ -5472,6 +5509,16 @@ Reproduce with PowerShell 7 from the repository root. A is the load-only 5c0f721
 
 The stack case regressed in every pair. Keep this version experimental and evaluate retaining the scalar path for stores with SP writeback.
 
+## 2026-12-31 22:25:41 +08:00 | Phase 5A Perf 4
+
+Reserved the guest range and full guest budget up front for eligible private zero-filled read/write mmap and Mach allocations of at least 256 KiB. The translated backend with a virtual TLB maps up to four neighbouring guest pages on CPU access, syscall copies or memory-entry capture. Boundaries, holes, protections and existing backing limit each run. Zero advice skips untouched pages. Fixed, shared, permanent, purgeable and initialized mappings retain their prior handling.
+
+Compared this branch with 94d840c in separate x64 release builds on Windows. Each 24C69 run used a fresh copy of the same stopped data volume with 9,357 live owner records rebound, 192 slots, idle exit, clock divisor 3, network off and a 390x844@3 GPU window. Used the first launchd clock and the 64th metric-spawn timestamp, converted from guest ticks. Took the first host sample at or beyond that launch and closed the window about three seconds later. Both runs exited cleanly. This single pair measures early startup only. All 39 ARM64 runtime tests passed on both builds.
+
+A then B reached the marker in 24.344 and 21.639 seconds. Both samples had 64 spawns and 47 live hosts. Aggregate private commit was 4,440.66 and 3,973.24 MiB respectively. This is a 467.42 MiB reduction in this pair. Scheduling and page-touch differences can influence the result.
+
+Built tests/system/anonymous_commit.c like arenas.c with the Darwin linker and libSystem.tbd. Ran tests/anonymous_commit.py with baseline, candidate, sysroot and guest arguments in ABBA order. A 32 MiB mmap and 32 MiB Mach allocation together raised private commit by 64.91 MiB versus 0.78 MiB at reservation, about 65 versus 1.63 to 1.70 MiB at 1% touched, and 65 versus 17.26 to 17.38 MiB at 25%. Fully touched memory cost 66.18 MiB versus about 65 MiB eager. After unmapping, about 2 MiB remained above the initial sample versus 1.12 to 1.74 MiB eager. The guest verified zero fill, protection changes, written bytes, partial unmapping and fixed replacement. Dense workloads pay extra mapping overhead.
+
 ## 2026-12-31 22:28:52 +08:00 CPU6 keep scalar stores for SP writeback
 
 The first store trial (727de74) regressed in every stack pair. Retain the original scalar translation for STP with a pre- or post-indexed SP and preserve the load selection from 5c0f721. A store using SP as an ordinary base without writeback remains eligible. No changes to the MMIO helper or host memory protections were required.
@@ -5493,6 +5540,12 @@ The stack case now exercises the same scalar STP and paired LDP paths on both si
 
 Preserved the main branch anonymous-memory changes and appended the three CPU 6 experiment records. The retained switches are -PairedLoads and -PairedStores. Stores require the shared load infrastructure. Both are off by default, including normal host builds. SP writeback stores stay scalar. The later profiling and displacement experiments remain on their original branch.
 
+## 2026-12-31 23:00:13 UTC+08:00 · Launcher developer mode
+
+Added an opt-in, localized developer dialog with System, Apps and Diagnostics sections. Save validated per-profile options atomically, keep edits inactive when disabled, and show both network policies on the launcher while enabled. Build fresh argument lists and child-only environment overrides for each launch. Isolate the full service volume, enforce real-time networking, and keep the normal compatibility clock and launch defaults when disabled. Record opt-in traces with bounded session logs and export the latest app and system logs separately.
+
+The x64 launcher built with zero warnings and errors. Tested settings persistence, reset, disabled defaults, malformed values, argument and environment mapping, network clock constraints, and ZIP contents. Exercised all three tabs in an isolated WinUI profile and confirmed save, restart, disable and reset. Launched TapLamp at 390x844@1 and verified the actual service trace, disabled clipboard and notifyd, and window arguments. First run, logo persistence, hardware rescan, IPA installation, update and archive checks passed. Did not cold boot the full system, connect a guest to an external network or benchmark acceleration.
+
 ## 2026-12-31 23:01:00 +08:00 — Enable x64 paired accesses and bring over dispatch tests
 
 This supersedes the previous opt-in setting. Both the normal host build and the standalone Unicorn build enable paired loads and stores on x64. Use `-PairedStores:$false` for loads alone or `-PairedLoads:$false` for the scalar baseline. Both switches affect the archive cache key. Stores depend on the load patch for the page-span check. ARM64 builds keep their previous paths. The CPU 6 implementation ends at 0d1f7e6, including the scalar SP writeback guard. The normal x64 `-Test` path now runs both pair regression programs in every mode.
@@ -5502,3 +5555,94 @@ Selected only the CPU 5 tests and diagnostics from 7104e91. The ring tests and s
 The default build passed ten native tests covering budgets, launchd, both SVC paths, shared TLB, store exits, comparisons, indirect branches and paired loads and stores. Load-only and scalar builds passed the indirect and both pair tests. The BR/RET phase and ring checks passed. Foundation and headless TapLamp passed slot accounting, including the TapLamp pixel assertion. The cycle runner completed two pairs each on logical CPUs 10 and 6 for System and Foundation. These were functional checks only. The standard x64 engine also passed Foundation, Dispatch, System and TapLamp without the diagnostic adapter. No full system boot was measured.
 
 Only this log overlaps the Perf 2–5 worktrees by path. The production and diagnostic patch sequences both applied with the Perf 5 hotpaths patch in isolated indices. The temporary guest budget patch applied against all four engine copies. The Perf 4 changes already present in main are preserved.
+
+## 2027-01-01 02:02:13 UTC+08:00 · HomeKit metadata on first launch
+
+Seven homed workers in the local widget-logs9 capture reached the same HomeKitDaemon trap at image offset 0x124b090 after both current and built-in HAP metadata resolved to nil. The dyld cache provides the implementation. The separate plain-metadata.config resource was missing from the extracted system root. Include the original resource in the Phase 5A manifest and in full or targeted service extraction when the firmware supplies the HomeKit daemon.
+
+Verified with a temporary ARM64 guest calling HMDHAPMetadata.makeBuiltin against the original D27AP 24C69 framework in an isolated root with writable temporary storage. Without the resource it returned nil (exit 3). Adding only the original OS file returned an instance (exit 0). Running phase5a_services.py with --launch-daemon com.apple.homed against the matching IPSW restored the missing resource and the guest passed again. Existing roots need this refresh. Passed 30 firmware and 91 Phase 5A offline tests. No full boot or daemon lifetime measurement was performed.
+
+## 2027-01-01 02:02:22 UTC+08:00 · Rotate x64 translation cache regions
+
+The current x64 translator flushed the whole arena when allocation failed. Divide arenas with at least 2 MiB of usable space into four FIFO regions and reclaim only the oldest on overflow. Walk its TBs in reverse allocation order, remove hash, page, direct-link, jump cache and host-PC references, and drop the dispatcher's previous block before resuming. Keep explicit flushes and small-arena fallback. Look up fault PCs across the full reservation. Give out-of-execution cache requests an exception frame so a full arena returns a recoverable error.
+
+Built the pinned Unicorn archive and ran regions, budget, SVC, SVC results, indirect branch and shared TLB tests. A 4 MiB guest regression forced 74 rotations, retained a recent block across the first rotation, retranslated the oldest, and checked direct branches, exact load fault PC, explicit flush, revocation and replacement. This checks cache behavior. The historical 17.9% estimate has not been measured in a new system boot.
+
+## 2027-01-01 02:04:29 UTC+08:00 · Reduce first-contact waits on the boot IPC path
+
+The archived analysis in docs/phase5a-ios-status.md records 30.314 seconds spent attaching the installd proxy in run 119. Runs 123/124 and 125/126 found shorter first pipe round trips with ready receivers, with inconsistent overall startup progress. The existing server reserve was opt-in and synchronously created each replacement on the dispatch path. For expanded launchd boots, prepare up to eight one-use pipe servers in the background and replace each assigned slot asynchronously. Keep bootstrap checks, direct creation on an empty reserve, the host override, small-session defaults and the older bridge ABI. Scheduling experiments on ordinary services do not cover the initial proxy wait.
+
+Record monotonic host times inside opt-in WSM route snapshots. The offline report joins complete requests and replies by grant serial, attributes the actual reader, and separates queue, service and return time. It leaves durations absent for incomplete, ambiguous or older records. No service is skipped and the caller still needs its real reply.
+
+Verified the x64 Release bridge and native port tests including service bootstrap, hybrid notification and status batches. Passed 49 bridge, 55 standard IPC, 93 collector and 23 wait analysis tests. The optional no-default-features IPC unit-test build failed on missing PartialEq for the existing HID Input type. The bridge itself built with that feature selection.
+
+In six alternating pairs of the expanded_boot_rpc_queued_before_service_start fixture, each arm queued 384 requests before creating the receiving task, transferred the listener and verified each reply over real private pipes. With host route tracing, median kernel enqueue to reply dequeue was 547 microseconds with the reserve disabled and 467 enabled. P95 was 1342 and 619 microseconds respectively, with request queue P95 at 754 and 455 microseconds. This controlled sample excludes guest initialization. No full-system boot was run here, and the historical 99.86-second lsd request and impact on first frame remain unverified.
+
+## 2027-01-01 02:05:55 UTC+08:00 · Match HID event equality across IPC feature sets
+
+The headless IPC build defines its own Input enum. It lacked the PartialEq implementation already derived by the desktop equivalent, preventing the pending-key queue assertions from compiling. Derive the same trait on the fallback type. The queue, event fields and tests are unchanged.
+
+The Release IPC suite passed all 55 tests both with and without default features. All 49 Phase 3 bridge tests passed with the headless dependency.
+
+## 2027-01-01 02:08:27 UTC+08:00 · Optional dyld startup history for translated iOS processes
+
+Added opt-in recording and precompilation to the Windows x64 host. Sample the existing startup budget polls and atomically publish up to 128 distinct offsets per executable. Check the current loader's SHA-256, executable UUID, file length, checksum, bounds, alignment and instruction sections before requesting any translation. No guest or host code is stored. Pass the two directory settings through the host worker environment only. Skip service-policy images where code hooks can be added after load.
+
+Reuse normal segment mapping, CPU configuration, interrupt hooks and budget checks. A worker reads the file during setup, then receives exclusive access to the mapped engine while the main thread prepares services, system version and sysctls. A Windows event enables immediate handoff during this short window. Cancellation and join precede any further mapping, execution or engine teardown. Startup can still wait for an outstanding read or request. See [testing instructions](iNT/docs/TESTING.md#optional-dyld-precompilation-on-windows-x64).
+
+Built the optimized x64 host with the locally rebuilt Unicorn archive. The module boundary test and standalone hello (exit 42) passed. All three startup regressions passed against the 24C69 firmware with --require-prewarm. Four fresh dispatch runs prepared 387 of 512 requested candidates in the last test. Both budget stops and normal libSystem results were preserved. The test exercised missing, truncated, oversized, corrupt, stale, duplicate, unaligned and out-of-range histories.
+
+Separately recorded original xpcproxy, lsd and installd from 24C69 without a system session, offline, stopping each after one million guest instructions. Six alternating process pairs per image produced the following observations. Times include Windows process creation and exit. The host was shared with other builds. These figures establish neither service readiness nor full boot acceleration.
+
+| Executable | Prepared blocks per replay | Median default ms | Median replay ms |
+| --- | --- | ---: | ---: |
+| xpcproxy | 128 in all six | 76.95 | 71.58 |
+| lsd | 114, 125, 128, 128, 128, 128 | 77.43 | 73.27 |
+| installd | 128 in all six | 80.41 | 77.71 |
+
+The feature remains disabled by default. Full System Mode boot and worker propagation were not exercised.
+
+## 2027-01-01 02:10:00 UTC+08:00 · Reuse generated x64 integer bodies across system workers
+
+Added an optional single-producer native body store in an anonymous Windows section. Direct boot workers inherit only a read-only handle. The engine checks the guest words, PC, flags, local exit and instrumentation after normal fetch and decode. It copies only eligible integer bodies before the direct jump, rejecting RIP-relative constants and generating the poll, branch and return locally. Immutable slots use release/acquire publication and last only for the boot session. See iNT/docs/TESTING.md for the host switch and coverage.
+
+An initial poll overflow exposed a missing constant pool for far calls. The reader now creates and finalizes its own pool. Built the pinned x64 archive. A separate Windows reader verified three first-pass hits including BL, two after changing one word, zero with a code hook, read-only access, linked execution, budget stops and execute revocation. Regions, budget, indirect, SVC, SVC result and shared TLB also passed. No full-boot hit rate or speedup inferred. The feature stays off by default.
+
+## 2027-01-01 02:12:05 UTC+08:00 · Protected per-thread Mach exception ports
+
+The 24C69 ContentIndex initialization in searchd reads the previous handlers, then installs a local EXCEPTION_IDENTITY_PROTECTED handler with 64-bit codes for bad access and software exceptions. The complex 60-byte thread_set_exception_ports request (3613) previously failed header validation with 0x10000010. Accept and validate that MIG layout, retain local send rights per thread and return the grouped actions to thread_get_exception_ports. The translated ARM64 scheduler now stops a thread on invalid memory access and sends a protected message with its thread ID and a task-local identity token. A successful send-once reply retries the original instruction. Rejection, abandoning the right and discarding a short receive preserve the underlying fault. Checked the wire layouts against [XNU thread_act.defs](https://github.com/apple-oss-distributions/xnu/blob/main/osfmk/mach/thread_act.defs) and [mach_exc.defs](https://github.com/apple-oss-distributions/xnu/blob/main/osfmk/mach/mach_exc.defs).
+
+Scope is local protected handler registration and EXC_BAD_ACCESS dispatch in the translated engine. The software mask can be saved and restored, but this does not add Unix signal generation, exception state editing, swap RPCs or cross-task exception handling. Unsupported behaviors and nonlocal ports are rejected.
+
+The x64 optimized host built with four existing imeCaret warnings. Nine runtime tests passed including a new two-thread ARM64 guest exercising handler isolation, rights, partial removal, recovery after page repair and three failure cases. A separate 24C69 libSystem guest reproduced 0x10000010 before the change and passed set/get after it. The original searchd with networking off failed the same call and exited with UC_ERR_WRITE_UNMAPPED on the old host. The new host installed the port and reached a wait at the 7.5 s test limit. In a separate reduced system root with the HomeKit data model, the original homed opened plain-metadata.config and continued until the 30 s limit. A minimal root without the model failed earlier with an unrelated schema error. These standalone runs do not establish full launchd boot, service readiness or a CPU saving.
+
+## 2027-01-01 02:22:22 +08:00 — Repository discovery and compatibility
+
+Made the root README English-first and retained the Chinese guide with reciprocal navigation. Linked a compatibility page to measured Phigros playback and distinguished upstream macOS login from local desktop support. Updated the GitHub description and 15 topics to identify the platforms and runtime mechanisms. Verified metadata by reading it back, checked local link targets and matched all ten PowerShell blocks across languages. Documentation only. Runtime tests were not repeated.
+
+## 2027-01-01 02:23:33 UTC+08:00 · Phase 5A integrated verification on Windows x64
+
+Checked the five startup items against npu at 21ed2bf and the separate CPU and scheduling experiments. The previous shared file mappings did not share generated code, and increasing one translator's capacity still left it subject to a full flush. Integrated the IPC changes, native bodies, history, service extraction and protected exception handling through e7e00ad. Bind the callback and exception hooks before the optional handoff to the precompiler.
+
+Verified the local D27AP 24C69 system version and launchd database against the matching IPSW. The targeted HomeKit extraction added one missing file to .local/phase5a/apps-24C69 and reported four of four supporting files present. Firmware and data volumes remain outside Git.
+
+The first diagnostic attempt lacked the timezone directory required by tzinit and stopped with child status 2. Repeated the capture with the documented log and user directories on a new data volume. A 70-second training run on the pre-service-merge host created 179 history files. Replayed them on the integrated host with the read-only native body cache enabled. Both runs used full services, fresh skip-setup data, networking off, 144 process slots, the ordinary clock and a headless 390x844@3 panel. Training used metrics and replay used tracing. The runs are unsuitable as paired performance samples.
+
+| Area | Evidence from the 180-second replay |
+| --- | --- |
+| Service exits | One searchd image (163) and one homed image (210). Registration 3613 returned zero at searchd line 4094. Neither worker reported the earlier fatal diagnostic or restarted during observation. The standalone HomeKit test separately checked metadata access. |
+| Request latency | All 13 traced lsd (106) to installd (237) requests had replies dequeued. Median 5.426 ms. The first request, serial 43102, was the longest at 12.981690 s. It spent 10.579433 s queued, 2.401890 s with the receiver and 367 microseconds in the reply queue. The next twelve were at most 22.281 ms. Initial service startup still dominates. |
+| Cache reclamation | The native regression observed 74 region rotations and retention of newer blocks. No full-session percentage reduction was measured. |
+| Machine code | The root published 4,856 native bodies. 342 worker reports counted 618,383 reuses including repeat translations and exec transitions. Forced exits may omit reports. |
+| Asynchronous preparation | 485 worker image reports, 458 with candidates and 433 with completed requests. Prepared 53,057 of 57,944 candidates. These counts do not establish later execution or time saved. |
+
+Local evidence is in .local/dec-replay/phase5a.json and routes.json. The latter was generated with iNT/tests/boot_ipc_waits.py. Target images verified. The run reached the configured time budget (exit 125) without panel output. First frame, interaction, eventual service lifetime and a causal speedup over historical timings remain unverified. No residual test host was observed.
+
+Quick, the x64 iNT build and offline regression, 55 IPC tests, 49 bridge tests, C ABI interoperability, 93 collector tests, 23 wait analysis tests and 30 firmware tests passed. The offline suite skipped eight sysroot-dependent network checks, four external IPA checks and the clipboard check blocked by CreateWindowStationW error 183. Three additional 24C69 dyld tests passed with required precompilation, including isolated xpcproxy, lsd and installd launches. Each of those three prepared 128 blocks. The separate dispatch test prepared 500 blocks over four fresh processes.
+
+## 2027-01-01 02:31:11 UTC+08:00 · Merge npu into main
+
+- Integrated local npu (5a63030) with main (65cd488), preserving both branches' unpublished commits and the complete walkthrough history.
+- Kept NPU packaging alongside the existing paired load and store switches. Included both sets of Unicorn patches in archive invalidation and build order so changes to either branch's inputs trigger a rebuild. Kept both regression suites in the x64 test path.
+- Verified paired accesses, cache rotation, native body reuse, six Core ML tests and ARM64 inference on Intel AI Boost. The launcher build, support and developer checks and 30 Phase 5A service tests passed.
+- The broader x64 test run skipped the Win32 clipboard check after CreateWindowStationW returned 183. The in-memory adapter passed. Zig exited with code 5 during the desktop input build, which compiled and passed when the remaining checks resumed from that step.

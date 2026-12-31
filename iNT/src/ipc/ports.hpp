@@ -18,6 +18,7 @@
 #include <cstdio>
 #include <deque>
 #include <functional>
+#include <exception>
 #include <map>
 #include <memory>
 #include <optional>
@@ -156,6 +157,7 @@ class Ports {
         std::vector<uint32_t> bankOffsets{};
         std::vector<uint32_t> portNames{}; // pending COPY_SEND arrays, in descriptor order
         bool entryShortage = false;
+        uint32_t exceptionReply = 0;
     };
     struct Vector { uint64_t data, receive; uint32_t sendSize, receiveSize; };
     static_assert(sizeof(Vector) == 24);
@@ -686,6 +688,7 @@ class Ports {
         return &it->second;
     }
     void discard(const Envelope& envelope) {
+        if (envelope.exceptionReply) exceptionWaits.at(envelope.exceptionReply).accepted = false;
         auto& bytes = envelope.bytes;
         if (envelope.memoryReply) releaseEntry(envelope.memoryReply, false);
         if (envelope.surfaceReply) surfaces.finishReply(envelope.surfaceReply, false);
@@ -917,7 +920,7 @@ class Ports {
         auto once = sendOnce.find(target);
         bool consumeOnce = target && a[5] == 18;
         if (target) {
-            if (a[5] == 18 && once != sendOnce.end()) target = once->second;
+            if (a[5] == 18 && once != sendOnce.end() && once->second) target = once->second;
             else if (a[5] != 21 || !canReceive(target)) return invalidRight;
         }
         uint32_t* slot = nullptr;
@@ -1558,6 +1561,7 @@ class Ports {
         return success;
     }
 
+    #include "thread_exceptions.inc"
     #include "ports_session.inc"
 
     std::optional<uint32_t> namedService(const idroid::ipc::MsgArgs& m, Bytes body) {
@@ -1570,7 +1574,7 @@ class Ports {
             auto key = launchd::checkInName(body, launchd::CheckIn::bootstrap);
             // A system process launched under a private alias can use the
             // original bootstrap ABI. WSM still owns the listener grant.
-            if (!key || !session.routes(*key) || *key == IUWP_DISPLAY_SERVICE) return {};
+            if (!key || !session.routes(*key) || *key == IUWP_DISPLAY_SERVICE || *key == IUWP_NPU_SERVICE) return {};
             return sharedService(m, true, *key);
         }
         bool checkIn = m.id == 0x40000325;
@@ -1604,7 +1608,7 @@ class Ports {
         // Check-in still goes through its WSM listener role.
         if (*key == privatePasteboard && catalogPasteboard(session.service))
             return sharedService(m, checkIn, session.service);
-        if (session.routes(*key) && *key != IUWP_DISPLAY_SERVICE)
+        if (session.routes(*key) && *key != IUWP_DISPLAY_SERVICE && *key != IUWP_NPU_SERVICE)
             return sharedService(m, checkIn, *key);
         auto entry = services.find(*key);
         if (!checkIn) {
@@ -1616,7 +1620,8 @@ class Ports {
         // Accept application names in this task only. The guest cannot
         // publish a replacement for a system daemon or the host display.
         bool pasted = localPasteboard && *key == pasteboardName;
-        if ((!pasted && key->starts_with("com.apple.")) || *key == "com.apple" || *key == IUWP_DISPLAY_SERVICE)
+        if ((!pasted && key->starts_with("com.apple.")) || *key == "com.apple" ||
+            *key == IUWP_DISPLAY_SERVICE || *key == IUWP_NPU_SERVICE)
             return deliverService(m.local, ioswine::xpc::reply(124), true);
         if (entry != services.end()) return deliverService(m.local, ioswine::xpc::reply(16), true);
         auto port = services.size() < 64 ? create() : 0;
@@ -1727,8 +1732,8 @@ class Ports {
         if (m.bits == (complexMessage | (moveSend << 8) | moveOnce) && !m.local &&
             systemTransport() && (sessionOnce.contains(m.remote) || sendOnce.contains(m.remote)))
             m.bits &= ~0xff00u;
-        bool localDisplay = false;
-        if ((trace || kernel.display.available()) && m.remote == kernel.bootstrapPort &&
+        bool localLookup = false;
+        if ((trace || kernel.display.available() || kernel.npuPort) && m.remote == kernel.bootstrapPort &&
             (m.id == 0x400000cf || m.id == 0x40000324) &&
             ports.contains(m.remote) && ports.at(m.remote).shared && ports.at(m.remote).sends) {
             std::vector<uint8_t> body(m.send_size - sizeof(Header));
@@ -1737,8 +1742,11 @@ class Ports {
             if (trace && name) std::fprintf(stderr, " boot-lookup=%.*s pid=%u ", int(name->size()), name->data(), selfPid);
             // In a system boot the display and render services belong to
             // backboardd. A configured screen size cannot replace its listener.
-            if (!systemTransport() && kernel.display.available() && name && kernel.displayService(*name)) {
-                localDisplay = true;
+            // Only the task's own NPU bridge may resolve locally during boot.
+            // Apple service names continue through the inherited launchd port.
+            if (name && ((kernel.npuPort && *name == IUWP_NPU_SERVICE) ||
+                (!systemTransport() && kernel.display.available() && kernel.displayService(*name)))) {
+                localLookup = true;
                 m.remote = kernel.bootstrap;
             }
         }
@@ -1761,7 +1769,7 @@ class Ports {
             return dispatchService(m, request, it->second);
         }
         if (memoryEntries.contains(m.remote)) return MACH_SEND_INVALID_DEST;
-        if (localDisplay || kernelSends.contains(m.remote)) {
+        if (localLookup || kernelSends.contains(m.remote)) {
             constexpr uint32_t makeSendOnce = 21;
             uint32_t expected = copySend | (makeSendOnce << 8);
             const auto io = ioObjects.find(m.remote);
@@ -1780,6 +1788,7 @@ class Ports {
                     std::fprintf(stderr, " panel-notify=%u install=%d", words[12], int(words[7] != 0));
             }
             if (m.id == idroid::gen::MIG_mach_ports_register ||
+                m.id == idroid::gen::MIG_thread_set_exception_ports ||
                 (hid && hid->complex(m.id)) ||
                 kernel.ioNotification(m) || kernel.registryInterest(m) ||
                 m.id == idroid::gen::MIG_io_service_open_extended ||
@@ -1858,7 +1867,7 @@ class Ports {
                         std::fprintf(stderr, " panel-power=%u", uint32_t(q->scalars[0]));
                 }
             }
-            if (!localDisplay && m.remote == kernel.bootstrap) {
+            if (!localLookup && m.remote == kernel.bootstrap) {
                 auto body = Bytes(request).subspan(sizeof(Header));
                 if (trustServer) {
                     if (m.id == 0x40000325 || m.id == 0x40000388) return checkInService(m, body);
@@ -1949,22 +1958,20 @@ class Ports {
                 }
                 return KernelMessages::response(m, -303);
             };
-            auto getThreadExceptions = [&]() {
+            unsigned returnedActions = 0;
+            auto threadExceptions = [&]() {
                 if constexpr (requires { guest.threadIndex(m.remote); }) {
-                    if (guest.threadIndex(m.remote)) {
-                        if (request.size() != 36 || (m.bits & complexMessage) || request[28] != 1)
-                            return KernelMessages::response(m, -304);
-                        // Only exception types 1 through 13 have mask bits on this guest.
-                        if (field<uint32_t>(request.data() + 32) & ~0x3ffeu)
-                            return KernelMessages::response(m, invalidArgument);
-                        // No per-thread exception action can currently be installed.
-                        // Do not claim success for set/swap without actual dispatch.
-                        return KernelMessages::emptyExceptionPorts(m);
+                    if (auto index = guest.threadIndex(m.remote)) {
+                        if (m.id == idroid::gen::MIG_thread_set_exception_ports)
+                            return KernelMessages::response(m, setExceptions(*index, request, count));
+                        return getExceptions(m, *index, request, returnedActions);
                     }
                 }
                 return KernelMessages::response(m, -303);
             };
-            auto bytes = m.id == idroid::gen::MIG_thread_get_exception_ports_from_user ? getThreadExceptions() :
+            auto bytes = identityToken && m.remote == identityToken ? identityReply(m, request) :
+                (m.id == idroid::gen::MIG_thread_get_exception_ports_from_user ||
+                 m.id == idroid::gen::MIG_thread_set_exception_ports) ? threadExceptions() :
                 m.id == idroid::gen::MIG_thread_get_state_to_user ? getThreadState() :
                 threadControl ? KernelMessages::response(m, holdThread()) :
                 m.remote == idroid::ipc::kTaskName && m.id == idroid::gen::MIG_mach_port_extract_right ?
@@ -1981,6 +1988,8 @@ class Ports {
                 kernel.taskNameReply(m, request, taskNameIdentity(m.remote)) :
                 kernel.gpuService && m.remote == kernel.gpuService &&
                     (m.id == IUWP_GPU_COMMAND || m.id == IUWP_GPU_CLEAR) ? kernel.gpuSubmit(m, request, read, write) :
+                kernel.npuPort && m.remote == kernel.npuPort ? kernel.npuSubmit(m, request, read, write,
+                    [&](uint64_t addr, size_t bytes) { return guest.accessible(addr, bytes, 2); }) :
                 m.remote == kernel.presentPort ? kernel.submit(m, request, read, write,
                 [this](bool live) { return pasteboardListener(live); }) :
                 kernel.reply(m, request, outOfLine, [&](uint32_t count, uint32_t policy) {
@@ -2033,7 +2042,7 @@ class Ports {
                 return replaceSpecial(slot, name, validateOnly);
             }, trace);
             using namespace idroid::gen;
-            if (trace && (threadControl || m.id == MIG_host_get_io_main)) {
+            if (trace && (threadControl || m.id == MIG_host_get_io_main || m.id == MIG_thread_set_exception_ports)) {
                 const bool returnedPort = bytes.size() == 40 && (field<uint32_t>(bytes.data()) & complexMessage);
                 std::fprintf(stderr, " mig=%u target=%x name=%x kr=%d", m.id, m.remote,
                              returnedPort ? field<uint32_t>(bytes.data() + 28) : 0,
@@ -2080,7 +2089,11 @@ class Ports {
             // A special-port reply carries a guest right with a kernel
             // sender. Retain it until copyout or destruction of the queue.
             auto& envelope = reply->second.queue.back();
-            if (extractTarget) {
+            if (returnedActions) {
+                for (unsigned i = 0; i < returnedActions; ++i)
+                    ++ports.at(field<uint32_t>(envelope.bytes.data() + 28 + 12 * i)).inFlight;
+                envelope.localDescriptor = true;
+            } else if (extractTarget) {
                 ++ports.at(extractTarget).queuedOnce;
                 envelope.localDescriptor = true;
             } else if (m.remote == idroid::ipc::kTaskName && m.id == idroid::gen::MIG_mach_ports_lookup &&
@@ -2118,6 +2131,17 @@ class Ports {
             return deadNames.contains(m.remote) ? MACH_SEND_INVALID_DEST : MACH_SEND_INVALID_RIGHT;
         }
         auto remote = destination == moveOnce ? once->second : m.remote;
+        if (destination == moveOnce && !remote) {
+            // Only consume the kernel's send-once right for a MIG reply.
+            // Rejection or abandonment propagates the original guest fault.
+            uint32_t words[3]{};
+            if (m.bits != moveOnce || m.send_size != 36 || m.id != exceptionMessage + 100)
+                return MACH_SEND_INVALID_HEADER;
+            if (!guest.copyIn(m.buf + sizeof(Header), words, sizeof words)) return MACH_SEND_INVALID_DATA;
+            exceptionWaits.at(m.remote).accepted = !words[0] && words[1] == 1 && !words[2];
+            sendOnce.erase(once);
+            return success;
+        }
         if (trustServer && answer && destination == moveOnce && remote == answer) {
             if (m.bits != moveOnce || m.id != 0x20000000u || m.send_size < 44) {
                 trustServer->close();
@@ -2272,7 +2296,7 @@ class Ports {
             // Kernel display and IOKit replies carry a single OOL payload.
             if (!local && !envelope.outOfLine.empty())
                 bodyError = mapPayload(guest, bytes.data() + 28, envelope.outOfLine);
-            if (!local && !envelope.localDescriptor && size >= 40 && (field<uint32_t>(bytes.data()) & 0x80000000u) &&
+            if (!local && !envelope.localDescriptor && !envelope.exceptionReply && size >= 40 && (field<uint32_t>(bytes.data()) & 0x80000000u) &&
                 field<uint32_t>(bytes.data() + 24) == 1 && field<uint32_t>(bytes.data() + 36) == (17u << 16))
                 copySendRight(field<uint32_t>(bytes.data() + 28));
             if (envelope.voucher && (m.options & 0x800)) {
@@ -2299,6 +2323,12 @@ class Ports {
             // A surface port is returned in a scalar. It becomes valid
             // only after full delivery of the reply to the guest.
             if (!written) bodyError |= receiveVmError;
+            if (envelope.exceptionReply && !bodyError) {
+                // Zero identifies a kernel reply target with no user-space
+                // receive right. It cannot be exported as a local port.
+                copySendRight(identityToken);
+                sendOnce.emplace(std::exchange(envelope.exceptionReply, 0u), 0u);
+            }
             for (const auto& [name, grant] : brokerNames) {
                 if (!bodyError) {
                     auto& peer = peerTaskNames.at(name);
@@ -2979,7 +3009,7 @@ public:
         // Only the send right crosses the worker boundary. The receive
         // right, including its guard and context, stays in the parent.
         if (port.published || port.connectionFor || timers.contains(it->first) ||
-            !session.bootRoot({selfPid, kernel.uid, kernel.gid, kernel.auditVersion})) return {};
+            !session.bootRoot({selfPid, kernel.uid, kernel.gid, kernel.auditVersion}, activeCadence.enabled)) return {};
         // Prepare both host aliases before handing either to the worker.
         // Roll back new aliases and added send references on every failure.
         struct Shadow {
@@ -3129,6 +3159,11 @@ public:
         if (trace) std::fprintf(stderr, "ipc=app-attach task=%u pid=%u\n", session.call(SessionIpc::pid), selfPid);
     }
     KernelMessages kernel;
+    void enableNpu(const NpuProvider& provider) {
+        kernel.npuPort = newName();
+        if (!kernel.npuPort) throw std::runtime_error("cannot allocate NPU service port");
+        kernel.npuProvider = provider;
+    }
     bool enableSurfaceSync(const std::shared_ptr<gpu::Channel>& channel) {
         if (!channel || kernel.gpuService || !publishedImage || !systemTransport() ||
             !channel->box().luid || InterlockedCompareExchange(&channel->box().dead, 0, 0)) return false;
@@ -3565,7 +3600,8 @@ public:
                 return guest.copyOut(a[2], &type, sizeof type) ? success : invalidAddress;
             }
             if (!dropOnce) return invalidRight;
-            notify(once->second, 71, 0);
+            if (once->second) notify(once->second, 71, 0);
+            else exceptionWaits.at(once->first).accepted = false;
             sendOnce.erase(once);
             return success;
         }

@@ -207,12 +207,14 @@ public sealed partial class MainWindow : Window
         Root.Loaded -= Ready;
         Record("Launcher started");
         _ = CheckUpdates(false);
+        _ = ScanCapabilities();
         DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, LoadProfile);
     }
 
     async void LoadProfile()
     {
         await LoadSettings();
+        LoadDeveloperSettings();
         profileReady = true;
         PromptWhenReady();
         if (Environment.GetEnvironmentVariable("WSUAP_UPDATE_FAILED") is string folder)
@@ -247,8 +249,9 @@ public sealed partial class MainWindow : Window
         File.Move(tmp, Runtime.Settings, true);
         system = path;
         SystemPath.Text = path;
-        bool canBoot = new[] { "StaticTrustCache", "sbin/launchd", "System/Library/xpc/launchd.plist",
+        canBoot = new[] { "StaticTrustCache", "sbin/launchd", "System/Library/xpc/launchd.plist",
             "System/Library/CoreServices/SpringBoard.app/SpringBoard" }.All(p => File.Exists(Path.Combine(system, p)));
+        UpdateModeDetails();
         Boot.IsEnabled = canBoot && !booting;
         BootState.Visibility = canBoot ? Visibility.Collapsed : Visibility.Visible;
         BootState.Text = "此目录缺少启动资源。请从系统设置安装完整固件，或使用应用模式。";
@@ -333,6 +336,40 @@ public sealed partial class MainWindow : Window
         Message("系统已验证，请选择启动模式。", InfoBarSeverity.Success);
     });
 
+    DeveloperSettings developer = new();
+    static string DeveloperFile => Path.Combine(State, "developer.json");
+
+    void ShowDeveloperStatus()
+    {
+        DeveloperNetwork.Text = string.Format(resources.GetString("DevAccess"),
+            resources.GetString("Dev_" + developer.SystemNetwork), resources.GetString("Dev_" + developer.AppNetwork));
+        DeveloperBadge.Visibility = developer.Enabled ? Visibility.Visible : Visibility.Collapsed;
+        CompatibilityClock.Visibility = developer.Enabled ? Visibility.Collapsed : Visibility.Visible;
+    }
+
+    void LoadDeveloperSettings()
+    {
+        if (!Path.IsPathFullyQualified(State)) return;
+        try { developer = DeveloperSettings.Load(DeveloperFile); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException or InvalidDataException)
+        {
+            developer = new();
+            Message(resources.GetString("DevLoadError"), InfoBarSeverity.Warning);
+        }
+        ShowDeveloperStatus();
+    }
+
+    async void EditDeveloperSettings(object sender, RoutedEventArgs e) => await Work(async () => {
+        var dialog = new DeveloperDialog(developer) { XamlRoot = Root.XamlRoot };
+        if (await dialog.ShowAsync() != ContentDialogResult.Primary) return;
+        if (!Path.IsPathFullyQualified(State)) throw new IOException(resources.GetString("DevLoadError"));
+        Directory.CreateDirectory(State);
+        dialog.Settings.Save(DeveloperFile);
+        developer = dialog.Settings;
+        ShowDeveloperStatus();
+        Message(resources.GetString(developer.Enabled ? "DevSaved" : "DevOff"), InfoBarSeverity.Success);
+    }, preserveNotice: true);
+
     async void StartSystem(object sender, RoutedEventArgs e)
     {
         if (booting || busy) return;
@@ -344,11 +381,9 @@ public sealed partial class MainWindow : Window
         {
             var key = System.Security.Cryptography.SHA256.HashData(
                 System.Text.Encoding.UTF8.GetBytes(Path.GetFullPath(system).ToUpperInvariant()));
-            // Keep one timebase across launchd, its workers and input timestamps.
-            var divisor = CompatibilityClock.IsChecked == true ? "6" : "3";
-            await Shell("wsapple.ps1", ["ios", "--boot", "--sysroot", system, "--system-data",
-                Path.Combine(State, "SystemData", Convert.ToHexString(key)[..16]), "--boot-process-limit", "192", "--window",
-                "--network", "off", "--boot-clock-divisor", divisor, "--display", "390x844@3"], logSession: true);
+            var volume = Path.Combine(State, "SystemData", Convert.ToHexString(key)[..16]);
+            var plan = developer.SystemPlan(system, volume, CompatibilityClock.IsChecked == true);
+            await Shell("wsapple.ps1", plan.Arguments, plan: plan);
             Message("系统会话已结束。");
         }
         catch (Exception ex) { Message(ex.Message, InfoBarSeverity.Error); }
@@ -406,8 +441,8 @@ public sealed partial class MainWindow : Window
                 run.IsEnabled = false;
                 try
                 {
-                    var session = Ipa(library, ["run", "--window", "--reuse-window", "--auto-uikit",
-                        "--sysroot", system, "--auto-group", "--display", "auto", "--", app.Identifier]);
+                    var plan = developer.AppPlan(system, app.Identifier);
+                    var session = Ipa(library, plan.Arguments, plan: plan);
                     await Task.WhenAny(session, Task.Delay(1500));
                     run.IsEnabled = true;
                     await session;

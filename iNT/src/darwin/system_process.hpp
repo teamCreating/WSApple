@@ -408,7 +408,7 @@ struct Startup {
     uint64_t entryMapping = 0;
     uint32_t entryLength = 0, entryProtection = 0;
     uint64_t instructions, bootstrapInput = 0, bootstrapOutput = 0, executable = 0, trustMapping = 0;
-    uint64_t bootstrapWake = 0, firmwareMapping = 0;
+    uint64_t bootstrapWake = 0, firmwareMapping = 0, nativeMapping = 0;
     uint32_t restoreEntryPriority = 0, privateWorkerTrace = 0;
 };
 
@@ -1812,6 +1812,7 @@ class Table {
 
 public:
     std::shared_ptr<FirmwareIndex> firmware;
+    Handle nativeReader;
     KinfoProc64 initInfo{};
     std::shared_ptr<BootPanel> panel;
     std::shared_ptr<gpu::Channel> graphics;
@@ -2549,6 +2550,10 @@ public:
         Handle index;
         if (!application && firmware && firmware->handle()) index = duplicate(firmware->handle());
         state.firmwareMapping = uintptr_t(index.get());
+        Handle bodies;
+        if (!application && state.parent == 1 && nativeReader)
+            bodies = duplicate(nativeReader.get());
+        state.nativeMapping = uintptr_t(bodies.get());
         auto trustHandle = trust ? duplicate(trust->handle()) : Handle{};
         if (!executableHandle || (trust && !trustHandle)) return {EAGAIN_, true};
         state.executable = uintptr_t(executableHandle.get());
@@ -2611,6 +2616,7 @@ public:
         for (const auto& h : gpuHandles) if (h) inherited.push_back(h.get());
         if (section) inherited.push_back(section.get());
         if (index) inherited.push_back(index.get());
+        if (bodies) inherited.push_back(bodies.get());
         if (trustHandle) inherited.push_back(trustHandle.get());
         if (out) inherited.push_back(out.get());
         if (err) inherited.push_back(err.get());
@@ -2649,6 +2655,27 @@ public:
         std::wstring environment = L"SystemRoot=";
         environment += system;
         environment.push_back(0);
+
+        // These host-only directories never enter the Darwin environment.
+        auto forwardDirectory = [&](const wchar_t* name) {
+            auto size = GetEnvironmentVariableW(name, nullptr, 0);
+            if (size > 1 && size < 32768) {
+                std::wstring directory(size, 0);
+                if (GetEnvironmentVariableW(name, directory.data(), size) == size - 1) {
+                    environment += name;
+                    environment += L'=';
+                    environment += directory; // includes the terminating NUL
+                }
+            }
+        };
+        if (!application && state.parent == 1 && (state.systemService || state.systemApplication))
+            forwardDirectory(L"IUWP_BOOT_COREML");
+#if defined(__x86_64__) || defined(_M_X64)
+        if (!application) {
+            forwardDirectory(L"IUWP_DYLD_RECORD");
+            forwardDirectory(L"IUWP_DYLD_PREWARM");
+        }
+#endif
 
         if (state.systemService && state.parent == 1 && !application && limit() > 64 && bootCpuHeadroom()) {
             environment += L"IUWP_BOOT_CPU_HEADROOM=1";

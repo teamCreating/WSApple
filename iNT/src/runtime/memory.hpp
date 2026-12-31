@@ -5,6 +5,13 @@
 namespace iuwp {
 class Memory {
 public:
+    // Exclusive engine handoff while the loader prepares host-only state.
+    // The owner must also join on exception before releasing guest memory.
+    struct StartupTranslation {
+        virtual void grant() = 0;
+        virtual void finish() = 0;
+        virtual ~StartupTranslation() = default;
+    };
     virtual void map(uint64_t base, uint64_t length, unsigned prot, Bytes data) = 0;
     virtual void unmap(uint64_t base, uint64_t length) = 0;
     virtual void protect(uint64_t base, uint64_t length, unsigned prot) = 0;

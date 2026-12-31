@@ -89,6 +89,12 @@ class Launcher(unittest.TestCase):
         self.assertIn("--reuse-window requires --window", errors.getvalue())
         self.start.assert_not_called()
 
+    def test_npu_model_is_a_host_option_only_before_the_identifier(self):
+        option = ["--npu-model", "local model.onnx"]
+        launcher.main([*self.cli, *option, self.identifier, "--npu-model", "guest.xml"])
+        self.start.assert_called_once_with([HOST, "--bundle-id", self.identifier, *option, *self.paths,
+                                            "--npu-model", "guest.xml"])
+
     def test_network_modes(self):
         for mode in ("off", "loopback", "client"):
             with self.subTest(mode=mode):

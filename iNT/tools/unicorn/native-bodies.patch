@@ -1,0 +1,73 @@
+--- a/qemu/include/tcg/tcg.h
++++ b/qemu/include/tcg/tcg.h
+@@ -624,4 +624,10 @@ struct TCGContext {
+     int nb_ops;
+     bool iuwp_entry_poll;
++    const struct IuwpNativeSlot *native_in;
++    struct IuwpNativeSlot *native_out;
++    uint64_t *native_stats;
++    uint32_t native_words[16];
++    unsigned native_count, native_end;
++    bool native_relative;
+
+     /* goto_tb support */
+--- a/qemu/target/arm/translate-a64.c
++++ b/qemu/target/arm/translate-a64.c
+@@ -14600,4 +14600,9 @@ static void disas_a64_insn(CPUARMState *env, DisasContext *s)
+     s->pc_curr = s->base.pc_next;
+     insn = arm_ldl_code(env, s->base.pc_next, s->sctlr_b);
++    TCGContext *record = s->uc->tcg_ctx;
++    if ((record->native_in || record->native_out) &&
++        record->native_count < ARRAY_SIZE(record->native_words)) {
++        record->native_words[record->native_count++] = insn;
++    }
+
+     s->insn = insn;
+--- a/qemu/tcg/i386/tcg-target.inc.c
++++ b/qemu/tcg/i386/tcg-target.inc.c
+@@ -1025,4 +1025,5 @@ static void tcg_out_movi(TCGContext *s, TCGType type,
+     diff = arg - ((uintptr_t)s->code_ptr + 7);
+     if (diff == (int32_t)diff) {
++        if (!s->native_end) s->native_relative = true;
+         tcg_out_opc(s, OPC_LEA | P_REXW, ret, 0, 0);
+         tcg_out8(s, (LOWREGMASK(ret) << 3) | 5);
+@@ -2274,4 +2275,5 @@ static inline void tcg_out_op(TCGContext *s, TCGOpcode opc,
+         break;
+     case INDEX_op_goto_tb:
++        s->native_end = tcg_current_code_size(s);
+         if (s->tb_jmp_insn_offset) {
+             /* direct jump method */
+--- a/qemu/tcg/tcg.c
++++ b/qemu/tcg/tcg.c
+@@ -912,4 +912,6 @@ void tcg_func_start(TCGContext *s)
+ {
+     tcg_pool_reset(s);
++    s->native_count = s->native_end = 0;
++    s->native_relative = false;
+     s->nb_temps = s->nb_globals;
+
+@@ -3840,6 +3842,12 @@ static void iuwp_emit_entry_poll(TCGContext *s, const TranslationBlock *tb)
+ }
+
++#include "native-bodies.inc"
++
+ int tcg_gen_code(TCGContext *s, TranslationBlock *tb)
+ {
++    if (s->native_in) {
++        int result = iuwp_native_replay(s, tb);
++        if (result) return result;
++    }
+     int i, num_insns;
+     TCGOp *op;
+@@ -3902,4 +3910,5 @@ int tcg_gen_code(TCGContext *s, TranslationBlock *tb)
+         iuwp_emit_entry_poll(s, tb);
+     }
++    size_t body_start = tcg_current_code_size(s);
+     num_insns = -1;
+     QTAILQ_FOREACH(op, &s->ops, link) {
+@@ -3996,4 +4005,5 @@ int tcg_gen_code(TCGContext *s, TranslationBlock *tb)
+     }
+
++    if (s->native_out) iuwp_native_publish(s, tb, body_start);
+     /* flush instruction cache */
+     flush_icache_range((uintptr_t)s->code_buf, (uintptr_t)s->code_ptr);

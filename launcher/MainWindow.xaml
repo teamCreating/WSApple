@@ -46,6 +46,7 @@
          <MenuFlyoutItem x:Name="CheckItem" x:Uid="Check" Click="CheckNow"/>
          <MenuFlyoutItem x:Uid="Releases" Click="OpenReleases"/>
          <MenuFlyoutSeparator/>
+         <MenuFlyoutItem x:Name="DeveloperItem" x:Uid="DeveloperItem" Click="EditDeveloperSettings"/>
          <MenuFlyoutItem x:Uid="Export" Click="ExportLogs"/>
          <MenuFlyoutItem x:Uid="Issue" Click="OpenIssue"/>
         </MenuFlyout>
@@ -53,6 +54,12 @@
       </Button>
      </StackPanel>
     </Grid>
+    <Button x:Name="DeveloperBadge" Click="EditDeveloperSettings" Visibility="Collapsed" HorizontalAlignment="Stretch">
+     <StackPanel Spacing="3">
+      <TextBlock x:Uid="DevActive" Style="{ThemeResource BodyStrongTextBlockStyle}" TextWrapping="Wrap"/>
+      <TextBlock x:Name="DeveloperNetwork" Style="{StaticResource Detail}"/>
+     </StackPanel>
+    </Button>
     <InfoBar x:Name="UpdateNotice" IsClosable="True">
      <InfoBar.Content>
       <StackPanel Orientation="Horizontal" Spacing="6">
@@ -61,6 +68,29 @@
       </StackPanel>
      </InfoBar.Content>
     </InfoBar>
+    <Expander x:Name="Capabilities" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch">
+     <Expander.Header>
+      <StackPanel Orientation="Vertical" Spacing="3" Margin="0,6">
+       <TextBlock x:Uid="DeviceTitle" Style="{ThemeResource BodyStrongTextBlockStyle}"/>
+       <TextBlock x:Name="DeviceSummary" Style="{StaticResource Detail}"/>
+      </StackPanel>
+     </Expander.Header>
+     <StackPanel Spacing="14">
+      <StackPanel Spacing="3">
+       <TextBlock x:Name="CpuName" Style="{ThemeResource BodyStrongTextBlockStyle}" TextWrapping="Wrap"/>
+       <TextBlock x:Name="ModeDetails" Style="{StaticResource Detail}"/>
+      </StackPanel>
+      <StackPanel Spacing="3">
+       <TextBlock x:Name="GpuName" Style="{ThemeResource BodyStrongTextBlockStyle}" TextWrapping="Wrap"/>
+       <TextBlock x:Name="GpuDetails" Style="{StaticResource Detail}"/>
+      </StackPanel>
+      <StackPanel Spacing="3">
+       <TextBlock x:Name="NpuName" Style="{ThemeResource BodyStrongTextBlockStyle}" TextWrapping="Wrap"/>
+       <TextBlock x:Name="NpuDetails" Style="{StaticResource Detail}"/>
+      </StackPanel>
+      <Button x:Uid="Rescan" x:Name="Rescan" Click="RescanClick"/>
+     </StackPanel>
+    </Expander>
     <StackPanel x:Name="Setup" Spacing="16" Visibility="Collapsed">
      <Grid x:Name="Steps">
       <Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="0"/></Grid.ColumnDefinitions>
