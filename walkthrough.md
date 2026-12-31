@@ -5682,3 +5682,10 @@ Built and linked the merged Windows x64 host with paired loads and stores enable
 ## 2027-01-01 02:53:47 +08:00 — Local cleanup
 
 Removed 25 isolated launcher test profiles, two Phase 3 export check directories and the release incremental cache (51,171,892 bytes total). Checked for tracked files, links and nested repositories before removal. Preserved local worktrees, release packages and built executables. Verified the selected directories were gone and the tracked tree was unchanged before logging this entry.
+
+## 2027-01-01 03:09:25 UTC+08:00 · Launcher storage management
+
+- Added a localized storage dialog in setup and the support menu. It scans in the background, shows free space by location, opens folders in Explorer and reuses the location picker for future downloads and installations.
+- Separate logical file sizes from disk availability because shared or sparse files can change the actual space recovered. List systems, persistent data, installed apps and uninstall archives separately. Skip reparse points and report partial scans.
+- Restrict cleanup to the configured firmware filename and partial download plus launcher session logs. Require explicit selection and file review, block cleanup during launcher sessions, check file metadata again, and refresh usage after deletion. No recursive cleanup of user directories.
+- Release build passed with zero warnings. The isolated storage test covered size accounting, a junction, cancellations, locks, changed files and selection boundaries. WinUI automation verified preview, cancellation, deletion and refresh with a temporary profile, plus logo persistence and device checks.

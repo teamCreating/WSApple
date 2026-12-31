@@ -120,4 +120,38 @@
   <data name="Privacy" xml:space="preserve"><value>Export launcher events and the latest system and app logs, if present? Review paths and private data before sharing.</value></data>
   <data name="DevAccess" xml:space="preserve"><value>Network · System: {0}    Apps: {1}</value></data>
   <data name="DevSystemNpuHint.Text" xml:space="preserve"><value>Requires the system Core ML bridge and compatible firmware models. Allowing the NPU respects IUWP_COREML_NPU=0.</value></data>
+  <data name="StorageButton.Content" xml:space="preserve"><value>Manage storage</value></data>
+  <data name="StorageMenu.Text" xml:space="preserve"><value>Manage storage</value></data>
+  <data name="SpaceTitle" xml:space="preserve"><value>Storage</value></data>
+  <data name="SpaceClose" xml:space="preserve"><value>Close</value></data>
+  <data name="SpaceClean" xml:space="preserve"><value>Review cleanup</value></data>
+  <data name="SpaceRefresh" xml:space="preserve"><value>Refresh</value></data>
+  <data name="SpaceScanning" xml:space="preserve"><value>Checking disk space and measuring files…</value></data>
+  <data name="SpaceWarning" xml:space="preserve"><value>Permanently delete {0:N0} files ({1})? Partial downloads will restart from the beginning.</value></data>
+  <data name="SpaceConfirm" xml:space="preserve"><value>Confirm cleanup</value></data>
+  <data name="SpaceDelete" xml:space="preserve"><value>Delete permanently</value></data>
+  <data name="SpaceCleaning" xml:space="preserve"><value>Deleting selected files…</value></data>
+  <data name="SpaceNoImage" xml:space="preserve"><value>No firmware selected</value></data>
+  <data name="SpaceSelectImage" xml:space="preserve"><value>Select or download an IPSW to install.</value></data>
+  <data name="SpaceResult" xml:space="preserve"><value>Deleted {0:N0} files ({1}). Skipped {2:N0} changed, missing or inaccessible files.</value></data>
+  <data name="SpaceCapacity" xml:space="preserve"><value>{0} available of {1}</value></data>
+  <data name="SpaceSkipped" xml:space="preserve"><value>Incomplete scan. Skipped {0:N0} links or inaccessible entries.</value></data>
+  <data name="SpaceBusy" xml:space="preserve"><value>Exit running apps and the system, then refresh to enable cleanup.</value></data>
+  <data name="SpaceHint" xml:space="preserve"><value>Select downloads or logs to remove. Open a path to manage files in Explorer.</value></data>
+  <data name="SpaceSelection" xml:space="preserve"><value>Selected {0} of {1} available for cleanup</value></data>
+  <data name="SpaceChoice" xml:space="preserve"><value>{0} ({1:N0})  ·  {2}</value></data>
+  <data name="SpaceProtected" xml:space="preserve"><value>Systems and apps</value></data>
+  <data name="SpaceLogical" xml:space="preserve"><value>These items are excluded from cleanup. File sizes include shared files and may differ from space on disk.</value></data>
+  <data name="SpaceSystem" xml:space="preserve"><value>Installed systems</value></data>
+  <data name="SpaceData" xml:space="preserve"><value>System data</value></data>
+  <data name="SpaceApp" xml:space="preserve"><value>Apps and data</value></data>
+  <data name="SpaceArchive" xml:space="preserve"><value>Uninstalled app archives</value></data>
+  <data name="SpaceImage" xml:space="preserve"><value>Downloaded IPSW</value></data>
+  <data name="SpacePart" xml:space="preserve"><value>Partial IPSW download</value></data>
+  <data name="SpaceLogs" xml:space="preserve"><value>App and system logs</value></data>
+  <data name="SpaceOpenFailed" xml:space="preserve"><value>Could not open {0}</value></data>
+  <data name="SpaceLocation" xml:space="preserve"><value>Downloads and installations</value></data>
+  <data name="SpaceChange" xml:space="preserve"><value>Change location…</value></data>
+  <data name="SpaceFuture" xml:space="preserve"><value>Changing this location affects future downloads and installs. Existing files stay in place.</value></data>
+  <data name="SpaceOther" xml:space="preserve"><value>Other storage locations</value></data>
 </root>

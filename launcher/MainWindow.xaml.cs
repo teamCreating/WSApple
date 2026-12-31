@@ -283,14 +283,17 @@ public sealed partial class MainWindow : Window
         return (await picker.PickSingleFolderAsync())?.Path;
     }
 
-    async void PickStorage(object sender, RoutedEventArgs e) => await Work(async () => {
+    async void PickStorage(object sender, RoutedEventArgs e) => await Work(ChangeStorage);
+
+    async Task ChangeStorage()
+    {
         if (await Folder() is not string folder) return;
         var selected = Path.Combine(folder, "WSUAP");
         Directory.CreateDirectory(selected);
         File.WriteAllText(StorageFile, selected);
         storage = selected;
         Target.Text = storage;
-    });
+    }
 
     async void PickSystem(object sender, RoutedEventArgs e) => await Work(async () => {
         if (await Folder() is string path) await Use(path);
