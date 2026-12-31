@@ -309,6 +309,14 @@ class ServicePaths(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "unknown.service"):
             list(programs(db, ["com.apple.powerd", "unknown.service"]))
 
+    def test_homekit_metadata_for_fresh_volumes(self):
+        bundle = "/System/Library/PrivateFrameworks/HomeKitDaemon.framework"
+        config = f"{bundle}/plain-metadata.config"
+        self.assertIn(config, supporting_files({f"{bundle}/Support/homed"}))
+        self.assertNotIn(config, supporting_files({"/usr/libexec/homed"}))
+        manifest = Path(__file__).with_name("phase5a.paths").read_text(encoding="utf-8")
+        self.assertIn(config[1:], manifest.splitlines())
+
     def test_standalone_framework_mounts(self):
         private = "/System/Library/PrivateFrameworks"
         recovery = f"{private}/DeviceRecovery.framework/Support/devicerecoveryd"
