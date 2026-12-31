@@ -92,8 +92,9 @@ static void scenario(int profile, int collision, int bench) {
         printf("conflict=%d direct=%llu fallback=%llu exits=%llu\n", collision,
                (unsigned long long)hits, (unsigned long long)fallback,
                (unsigned long long)exits);
-        if (hits + fallback + exits != 8192 ||
-            (collision ? fallback : hits) < 8000) exit(5);
+        /* After the two cold exits both destinations must stay cached,
+         * even when their natural indices coincide. */
+        if (hits != 8190 || fallback || exits != 2) exit(5);
     }
     if (bench && !profile) {
         const uint64_t n = 1000000;
@@ -119,6 +120,14 @@ static void scenario(int profile, int collision, int bench) {
         }
     }
 
+    /* Exercise the explicit translation API with both ways populated.
+     * A and B have different lengths, so a wrong cache hit is visible. */
+    for (unsigned j = 0; j < 4; ++j) {
+        uc_tb tb = {0};
+        uint64_t pc = j & 1 ? b : A;
+        check(uc_ctl_request_cache(uc, pc, &tb));
+        if (tb.pc != pc || tb.size != (pc == A ? 8 : sizeof code)) exit(13);
+    }
     /* At STOP, B was last used. Start at B to reach A indirectly. */
     check(uc_ctl_remove_cache(uc, A, A + 8));
     write_a(uc, 4);

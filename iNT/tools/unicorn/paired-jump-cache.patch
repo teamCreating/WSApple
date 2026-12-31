@@ -1,0 +1,136 @@
+--- a/qemu/include/exec/tb-lookup.h
++++ b/qemu/include/exec/tb-lookup.h
+@@ -49,6 +49,30 @@
+     return (addr_diff | state_diff) == 0;
+ }
+
++/* A pair always lies in the same aligned page-invalidation range.
++ * Preserve the natural index for the common first probe. Only a refill
++ * displaces a block, so alternating targets require no cache writes. */
++static inline TranslationBlock *
++iuwp_tb_probe(CPUState *cpu, unsigned hash, target_ulong pc,
++              target_ulong cs_base, uint32_t flags, uint32_t cf_mask)
++{
++    TranslationBlock *tb = cpu->tb_jmp_cache[hash];
++    if (likely(iuwp_tb_match(cpu, tb, pc, cs_base, flags, cf_mask))) {
++        return tb;
++    }
++    tb = cpu->tb_jmp_cache[hash ^ 1u];
++    return iuwp_tb_match(cpu, tb, pc, cs_base, flags, cf_mask) ? tb : NULL;
++}
++
++static inline void iuwp_tb_install(CPUState *cpu, unsigned hash, TranslationBlock *tb)
++{
++    TranslationBlock *prior = cpu->tb_jmp_cache[hash];
++    if (prior) {
++        cpu->tb_jmp_cache[hash ^ 1u] = prior;
++    }
++    cpu->tb_jmp_cache[hash] = tb;
++}
++
+ /* Might cause an exception, so have a longjmp destination ready */
+ static inline TranslationBlock *
+ tb_lookup__cpu_state(CPUState *cpu, target_ulong *pc, target_ulong *cs_base,
+@@ -65,19 +89,19 @@
+         cpu_get_tb_cpu_state(env, pc, cs_base, flags);
+     }
+     hash = tb_jmp_cache_hash_func(env->uc, *pc);
+-    tb = cpu->tb_jmp_cache[hash];
+
+     cf_mask &= ~CF_CLUSTER_MASK;
+     cf_mask |= ((uint32_t)cpu->cluster_index) << CF_CLUSTER_SHIFT;
+
+-    if (likely(iuwp_tb_match(cpu, tb, *pc, *cs_base, *flags, cf_mask))) {
++    tb = iuwp_tb_probe(cpu, hash, *pc, *cs_base, *flags, cf_mask);
++    if (likely(tb)) {
+         return tb;
+     }
+     tb = tb_htable_lookup(cpu, *pc, *cs_base, *flags, cf_mask);
+     if (tb == NULL) {
+         return NULL;
+     }
+-    cpu->tb_jmp_cache[hash] = tb;
++    iuwp_tb_install(cpu, hash, tb);
+     return tb;
+ }
+
+--- a/qemu/accel/tcg/cpu-exec.c
++++ b/qemu/accel/tcg/cpu-exec.c
+@@ -272,7 +272,7 @@
+         tb = tb_gen_code(cpu, pc, cs_base, flags, cf_mask);
+         mmap_unlock();
+         /* We add the TB in the virtual pc hash table for the fast lookup */
+-        cpu->tb_jmp_cache[tb_jmp_cache_hash_func(cpu->uc, pc)] = tb;
++        iuwp_tb_install(cpu, tb_jmp_cache_hash_func(cpu->uc, pc), tb);
+
+         if (uc->last_tb) {
+             UC_TB_COPY(&cur_tb, tb);
+--- a/qemu/accel/tcg/tcg-runtime.c
++++ b/qemu/accel/tcg/tcg-runtime.c
+@@ -169,10 +169,10 @@
+         CPUState *cpu = env_cpu(env);
+         target_ulong pc = env->pc;
+         unsigned hash = tb_jmp_cache_hash_func(env->uc, pc);
+-        TranslationBlock *tb = cpu->tb_jmp_cache[hash];
+         uint32_t cf = (curr_cflags() & ~CF_CLUSTER_MASK) |
+                       ((uint32_t)cpu->cluster_index << CF_CLUSTER_SHIFT);
+-        if (likely(iuwp_tb_match(cpu, tb, pc, 0, flags, cf))) {
++        TranslationBlock *tb = iuwp_tb_probe(cpu, hash, pc, 0, flags, cf);
++        if (likely(tb)) {
+             return tb->tc.ptr;
+         }
+     }
+--- a/qemu/accel/tcg/translate-all.c
++++ b/qemu/accel/tcg/translate-all.c
+@@ -28,7 +28,7 @@
+ #include "exec/ram_addr.h"
+
+ #include "exec/cputlb.h"
+-#include "exec/tb-hash.h"
++#include "exec/tb-lookup.h"
+ #include "translate-all.h"
+ #include "qemu/bitmap.h"
+ #include "qemu/timer.h"
+@@ -1165,27 +1165,21 @@
+     pc = addr;
+
+     hash = tb_jmp_cache_hash_func(env->uc, pc);
+-    tb = cpu->tb_jmp_cache[hash];
+
+     cflags &= ~CF_CLUSTER_MASK;
+     cflags |= ((uint32_t)cpu->cluster_index) << CF_CLUSTER_SHIFT;
+
+-    if (unlikely(!(tb &&
+-                   tb->pc == pc &&
+-                   tb->cs_base == cs_base &&
+-                   tb->flags == flags &&
+-                   tb->trace_vcpu_dstate == *cpu->trace_dstate &&
+-                   (tb_cflags(tb) & (CF_HASH_MASK | CF_INVALID)) == cflags))) {
+-
++    tb = iuwp_tb_probe(cpu, hash, pc, cs_base, flags, cflags);
++    if (unlikely(!tb)) {
+         tb = tb_htable_lookup(cpu, pc, cs_base, flags, cflags);
+-        cpu->tb_jmp_cache[hash] = tb;
+
+         if (tb == NULL) {
+             mmap_lock();
+             tb = tb_gen_code(cpu, pc, cs_base, flags, cflags);
+             mmap_unlock();
+-            /* We add the TB in the virtual pc hash table for the fast lookup */
+-            cpu->tb_jmp_cache[hash] = tb;
++        }
++        if (tb) {
++            iuwp_tb_install(cpu, hash, tb);
+         }
+     }
+
+@@ -1524,6 +1518,9 @@
+     h = tb_jmp_cache_hash_func(uc, tb->pc);
+     if (cpu->tb_jmp_cache[h] == tb) {
+         cpu->tb_jmp_cache[h] = NULL;
++    }
++    if (cpu->tb_jmp_cache[h ^ 1u] == tb) {
++        cpu->tb_jmp_cache[h ^ 1u] = NULL;
+     }
+
+     /* suppress this TB from the two jump lists */
