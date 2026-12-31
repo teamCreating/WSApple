@@ -5495,3 +5495,9 @@ In six alternating pairs of the expanded_boot_rpc_queued_before_service_start fi
 The headless IPC build defines its own Input enum. It lacked the PartialEq implementation already derived by the desktop equivalent, preventing the pending-key queue assertions from compiling. Derive the same trait on the fallback type. The queue, event fields and tests are unchanged.
 
 The Release IPC suite passed all 55 tests both with and without default features. All 49 Phase 3 bridge tests passed with the headless dependency.
+
+## 2027-01-01 02:10:00 UTC+08:00 · Reuse generated x64 integer bodies across system workers
+
+Added an optional single-producer native body store in an anonymous Windows section. Direct boot workers inherit only a read-only handle. The engine checks the guest words, PC, flags, local exit and instrumentation after normal fetch and decode. It copies only eligible integer bodies before the direct jump, rejecting RIP-relative constants and generating the poll, branch and return locally. Immutable slots use release/acquire publication and last only for the boot session. See iNT/docs/TESTING.md for the host switch and coverage.
+
+An initial poll overflow exposed a missing constant pool for far calls. The reader now creates and finalizes its own pool. Built the pinned x64 archive. A separate Windows reader verified three first-pass hits including BL, two after changing one word, zero with a code hook, read-only access, linked execution, budget stops and execute revocation. Regions, budget, indirect, SVC, SVC result and shared TLB also passed. No full-boot hit rate or speedup inferred. The feature stays off by default.

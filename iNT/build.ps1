@@ -124,6 +124,9 @@ try {
                 $regionsTest = "build/$architecture/unicorn_regions.exe"
                 Invoke-BuildTool $zig cc -target $target -O2 -Wall -Wextra "-Ibuild/$architecture/include" tests/unicorn_regions.c "build/$architecture/unicorn.a" -o $regionsTest
                 Invoke-BuildTool "./$regionsTest"
+                $nativeTest = "build/$architecture/unicorn_native.exe"
+                Invoke-BuildTool $zig cc -target $target -O2 -Wall -Wextra "-Ibuild/$architecture/include" tests/unicorn_native.c "build/$architecture/unicorn.a" -o $nativeTest
+                Invoke-BuildTool "./$nativeTest"
             }
         }
     }

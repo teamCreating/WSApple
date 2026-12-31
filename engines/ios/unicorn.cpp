@@ -13,6 +13,8 @@ extern "C" void iuwp_clrex(uc_engine*);
 extern "C" void iuwp_rearm_write(uc_engine*, uint64_t, uint64_t);
 #if defined(__x86_64__) || defined(_M_X64)
 extern "C" int32_t iuwp_svc_registers(uc_engine*, uint64_t[8]);
+extern "C" size_t iuwp_native_bytes();
+extern "C" void iuwp_native_attach(uc_engine*, const void*, void*, uint64_t[2]);
 extern "C" void iuwp_svc_result(uc_engine*, uint64_t, bool, bool, uint32_t);
 #endif
 extern "C" uint32_t* iuwp_attach_budget(uc_engine*, uint32_t, uint64_t, uint64_t, bool);
@@ -27,6 +29,35 @@ class Engine final : public Memory {
     Process process{*this};
     std::exception_ptr failure;
     bool trace = false;
+#if defined(__x86_64__) || defined(_M_X64)
+    system_process::View bodies;
+    uint64_t nativeStats[2]{};
+    void attachBodies(const Mounts& paths) {
+        if (!paths.systemChildren) return;
+        auto& reader = paths.systemChildren->nativeReader;
+        const auto bytes = iuwp_native_bytes();
+        if (paths.init) {
+            auto setting = std::getenv("IUWP_BOOT_NATIVE_BODIES");
+            if (!setting || std::string_view(setting) != "1") return;
+            // Only the root maps writable pages. Its mapping handle is
+            // never inherited and no guest receives the section.
+            system_process::Handle section(CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr,
+                PAGE_READWRITE, 0, DWORD(bytes), nullptr));
+            HANDLE copy = nullptr;
+            if (!section || !DuplicateHandle(GetCurrentProcess(), section.get(), GetCurrentProcess(),
+                                             &copy, FILE_MAP_READ, FALSE, 0)) return;
+            system_process::Handle restricted(copy);
+            void* writer = MapViewOfFile(section.get(), FILE_MAP_WRITE, 0, 0, bytes);
+            if (!writer) return;
+            bodies.reset(writer);
+            reader = std::move(restricted);
+            iuwp_native_attach(uc, nullptr, writer, nativeStats);
+        } else if (reader && paths.systemParent == 1) {
+            bodies.reset(MapViewOfFile(reader.get(), FILE_MAP_READ, 0, 0, bytes));
+            if (bodies) iuwp_native_attach(uc, bodies.get(), nullptr, nativeStats);
+        }
+    }
+#endif
     struct CpuTiming {
         uint64_t translation[3]{};
         uint64_t start = 0, emuStart = 0, emu = 0;
@@ -776,7 +807,13 @@ class Engine final : public Memory {
 
 public:
     Engine() { check(uc_open(UC_ARCH_ARM64, UC_MODE_ARM, &uc)); }
-    ~Engine() override { uc_close(uc); }
+    ~Engine() override {
+        uc_close(uc);
+#if defined(__x86_64__) || defined(_M_X64)
+        if (bodies && (trace || system_process::bootMetrics()))
+            std::fprintf(stderr, "native-bodies published=%llu reused=%llu\n", nativeStats[0], nativeStats[1]);
+#endif
+    }
     Engine(const Engine&) = delete;
     Engine& operator=(const Engine&) = delete;
 
@@ -986,6 +1023,9 @@ public:
         // This worker owns the engine and starts it without a Unicorn timeout.
         // External stop requests are polled at block entry.
         counter = iuwp_attach_budget(uc, seed, cache ? cache->base() : 0, cache ? cache->end() : 0, true);
+#if defined(__x86_64__) || defined(_M_X64)
+        attachBodies(paths);
+#endif
         if (timed) iuwp_translation_stats(uc, cpuTiming.translation);
         if (cpuTiming.profileDispatch) iuwp_dispatch_stats(uc, cpuTiming.dispatch);
         auto setting = std::getenv("IUWP_PROFILE_GUEST");

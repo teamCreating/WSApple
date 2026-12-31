@@ -46,6 +46,9 @@ if ($Architecture -eq 'x64') {
     $key += " $((Get-FileHash -LiteralPath $pairedJumpCache).Hash)"
     $regions = "$PSScriptRoot/unicorn/cache-regions.patch"
     $key += " $((Get-FileHash -LiteralPath $regions).Hash)"
+    $nativeBodies = "$PSScriptRoot/unicorn/native-bodies.patch"
+    $nativeInclude = "$PSScriptRoot/unicorn/native-bodies.inc"
+    $key += " $((Get-FileHash -LiteralPath $nativeBodies).Hash) $((Get-FileHash -LiteralPath $nativeInclude).Hash)"
     $simd = "$PSScriptRoot/unicorn/pauth-ssse3.h"
     $key += " $((Get-FileHash -LiteralPath $simd).Hash)"
 }
@@ -154,6 +157,10 @@ try {
         (Get-Content -LiteralPath $regions -Raw).Replace("`r`n", "`n") |
             git -C $repo apply --cached --whitespace=error -
         if ($LASTEXITCODE) { throw 'Cannot partition the x64 translation cache' }
+        (Get-Content -LiteralPath $nativeBodies -Raw).Replace("`r`n", "`n") |
+            git -C $repo apply --cached --whitespace=error -
+        if ($LASTEXITCODE) { throw 'Cannot apply x64 native body reuse' }
+        Copy-Item -LiteralPath $nativeInclude -Destination $stage
     }
     if ($Architecture -eq 'arm64') {
         # Only modify the temporary index. Upstream emits x86 instructions

@@ -438,7 +438,7 @@ static int runSystemChild(int argc, wchar_t** argv) {
              (state.applicationChild || state.parent != 1 || !state.trustMapping)) ||
             length != sizeof state + fileBytes + state.textBytes) return 125;
         if (state.applicationChild) {
-            if (state.firmwareMapping) return 125;
+            if (state.firmwareMapping || state.nativeMapping) return 125;
             if (state.parent <= 1 || state.trustMapping || state.bootstrapName || state.pidMapping ||
                 state.fileWake || state.persistWake ||
                 state.identityMapping || state.credentials.uid || state.auditVersion ||
@@ -492,6 +492,10 @@ static int runSystemChild(int argc, wchar_t** argv) {
             if (state.firmwareMapping)
                 paths.systemChildren->firmware = std::make_shared<FirmwareIndex>(
                     reinterpret_cast<HANDLE>(state.firmwareMapping));
+            if (state.nativeMapping) {
+                if (state.parent != 1) return 125;
+                paths.systemChildren->nativeReader.reset(reinterpret_cast<HANDLE>(state.nativeMapping));
+            }
             Handle identity(reinterpret_cast<HANDLE>(state.identityMapping));
             identityView.reset(MapViewOfFile(identity.get(), FILE_MAP_WRITE, 0, 0, sizeof(IdentityUpdates)));
             if (!identityView) return 125;
