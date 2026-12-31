@@ -5420,3 +5420,11 @@ Verified WinUI first run and logo persistence for unpackaged builds, temporarily
 
 MSIX SHA-256 2353698c4f178969a6c47a5ec95c28f97f6e1c9048c6671e3f244041351d5695
 Public certificate SHA-256 0b058bf750a28989a81f538f4d96d3ffa706c9ab6fe27e215e01d822bb247499
+
+## 2026-12-31 21:59:18 +08:00 — CPU 2, precompile executed page offsets on a fresh Unicorn engine
+
+Added an isolated Windows x64 experiment under `iNT/tools/experiments/unicorn-prewarm`. A training process counts block entries from an A64 loop followed by a single-pass tail. On a later launch, precompile only offsets entered more than once, ranked by frequency. The host selects a fully mapped, immutable, ordinary 16 KiB RX page. Its SHA-256 must match the recorded page. The fixed-size record holds counters indexed by aligned offsets and no host code. The probe rebases the guest page and uses `uc_ctl_request_cache` after installing the current engine budget. A cap bounds requests. The fixture's stop PC lies outside the requested blocks. No production paths use the experiment.
+
+With a normal x64 Unicorn archive and Zig installed, run `./iNT/tools/experiments/unicorn-prewarm/compare.ps1 -Pairs 16` in PowerShell 7. The script accepts alternate Zig and Library paths. The 94d840c archive used here has SHA-256 522CD3005F6D933CC56B18AEAA37861693C08C046B80DFAB425276BAD1A3EE2D. Verified stale content, non-executable and writable mappings, missing mappings, a two-block cap, a budget stop on the second block, removal of execute permission and remapping different code. The normal run checks register values, PC, exact budget and completed translations for both modes.
+
+The 16 alternating fresh-process pairs in `ab-94d840c.csv` measured from immediately before opening Unicorn through guest completion. Training and process creation are separate. Prewarming moved 1,024 of 1,537 translations ahead of execution, leaving 513 during the run including the stop block. Median execution fell from 4.789 to 1.372 ms in 16/16 pairs. Reading the profile, checking identity and compiling cost a median 3.640 ms. Total medians were 7.217 ms cold and 7.772 ms warm. Warm won only 6/16 pairs, with a median paired increase of 15.62%. Background work varied. Keep this opt-in prototype isolated. The results do not justify synchronous startup prewarming or predict whole-system timings.
