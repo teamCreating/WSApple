@@ -5229,3 +5229,11 @@ Compared 82ac04a and this change using separate offline copies of the same stopp
 | Distinct extension check-ins with a session UUID | 12 | 22 |
 
 Maps, News, Calendar, Tips, Stocks, Weather and Notes all checked in. A check-in does not prove a rendered timeline. Five other proxy failures remain. Actual extension execution adds work. The first comparison was 1.174 s slower and does not establish a whole-boot speedup.
+
+## 2026-12-31 10:16:03 +08:00 — Phase 5A P0-2, account for recent XPC demand during reclamation
+
+Discarded a proportional exit-budget experiment. Its two submissions took 198.532 s and 224.273 s (c1 and c2). A local file search overlapped the first. Smaller batches did not reduce reloading and the original budgets are restored.
+
+Instead the worker notes newly received synchronous XPC requests at a scheduler wait. A new request invalidates a pending idle grant without marking the daemon clean. In iDroid mode the manager skips recently used daemons for the existing policy interval while host memory permits. At less than 3% physical availability or at most 600 MiB physical or commit headroom the manager retains all originally eligible candidates. Suspended extensions, clean/dirty semantics, existing restart history and the guest clock remain unchanged. The timestamp resets on exec and slot reuse.
+
+Added coverage for a grant racing a request, unchanged clean state, elapsed intervals, clock ordering and reset. Passed the native codesign suite including 35 installed widgets and 33 apps, 19 boot tests and 90 Phase 5A tests. Same isolated-volume procedure and policy bytes as P0-1. First submission fell from 182.100 s (b1) to 158.955 s (c3), 23.145 s faster in this pair. Both painted and exited normally. Spawns fell from 223 to 215 and idle exits from 41 to 39. Reloads before submission increased from 15 to 16. There is no demonstrated overall reduction in restart count or repeatable time gain from a single pair.

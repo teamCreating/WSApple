@@ -1989,6 +1989,11 @@ public:
         };
         std::array<Pick, maximumProcessLimit> picks;
         size_t count = 0;
+        // At critical physical or commit headroom keep the full original
+        // victim set. Otherwise give recently used daemons one quiet interval.
+        constexpr uint64_t reserve = 600ull << 20;
+        const bool protectDemand = idroidJetsamEnabled() && mem.ullAvailPhys > reserve &&
+                                   mem.ullAvailPageFile > reserve && available >= 3;
         for (auto& record : children) {
             if (record.suspendedThread || !record.identityView ||
                 record.crashBehavior || record.needsBootstrap) continue;
@@ -1998,6 +2003,7 @@ public:
             auto updates = static_cast<const IdentityUpdates*>(record.identityView.get());
             const auto flags = IdentityUpdates::load(updates->dirtyStatus);
             const bool suspended = slot->isExtension();
+            if (protectDemand && !suspended && slot->recentDemand(now, policy.minimumMs)) continue;
             const bool pressure = suspended && (extensions.extra || extensions.shared) &&
                 (!extensions.onDemandOnly || (IdleExitSlot::load(slot->controller) & IdleExitSlot::onDemand));
             const auto ordinary = (!suspended || !policy.pressure) ? slot->candidate(now, policy, flags) : 0;

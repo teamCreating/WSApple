@@ -167,6 +167,7 @@ class Process {
     uint32_t* dirtyStatus = nullptr;
     system_process::IdleExitSlot* jetsamSlot = nullptr;
     system_process::IdleExitSlot* idleExit = nullptr;
+    uint64_t lastIdleRequests = 0;
     LONG* suspendCounter = nullptr;
     bool foregroundApplication = false;
     bool cpuHeadroom = false;
@@ -4699,6 +4700,10 @@ public:
         auto now = steady_clock::now();
         const bool awaitingCritical = children && children->awaitingCriticalExit();
         if (auto fatal = criticalChildExit()) throw fatal->failure();
+        if (idleExit && lastIdleRequests != ports.bootRequests() && children->idroidJetsamEnabled()) {
+            lastIdleRequests = ports.bootRequests();
+            if (!idleExit->isExtension()) idleExit->noteDemand(GetTickCount64());
+        }
         if (children && children->limit() > 64 && systemIdentity && ports.selfPid > 1 &&
             !foregroundApplication && now >= idleWorkingSet.nextSample) {
             idleWorkingSet.onWait(now, ports.trace, children->limit() > 176, ports.bootRequests());

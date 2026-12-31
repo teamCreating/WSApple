@@ -2029,6 +2029,15 @@ static bool checkIdleExit() {
     if (!slot) return false;
     constexpr uint32_t flags = tracked | allowsIdleExit;
     slot->begin(path, 1000);
+    slot->noteDemand(1500);
+    if (slot->clean || !slot->recentDemand(1499, 10000) || !slot->recentDemand(11499, 10000) ||
+        slot->recentDemand(11500, 10000)) return false;
+    slot->transition(flags, 1600);
+    if (!slot->grant(1600, 12000)) return false;
+    slot->noteDemand(12001);
+    if (slot->accept(12002, 8, flags, false) || slot->clean != 1600) return false;
+    slot->begin(path, 1000);
+    if (slot->recentDemand(12003, 10000)) return false;
     slot->restartGrace(8, 2000);
     if (slot->candidate(300000, normal, flags)) return false;
     slot->transition(flags, 10000);
