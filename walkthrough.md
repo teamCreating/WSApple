@@ -5678,3 +5678,7 @@ In the reverse pair B reached 64 in 22.238 s with 47 hosts, 4,113.28 MiB private
 Merged Perf 5 (55f8953) into main (871a51d) while retaining the paired access tests, native body reuse and region recycling. The original single-region trim guard would have disabled reclamation for the four-slice cache on main. At the first idle wait after a full flush, check the allocation lists beyond the active slice before trimming. A wrapped cache can still have live translated blocks there, in which case the tail is preserved. Added a delayed idle callback after wrap to the JIT regression test.
 
 Built and linked the merged Windows x64 host with paired loads and stores enabled. All 40 runtime tests and all 11 Unicorn tests passed. Additional temporary fixtures exercised a compact reader of ordinary native bodies and 58 compact region rotations. The merged JIT fixture kept the live slices after rollover and released 33,292,288 bytes after an explicit flush and short refill. The earlier standalone Perf 5 performance figures do not measure this combined build.
+
+## 2027-01-01 02:53:47 +08:00 — Local cleanup
+
+Removed 25 isolated launcher test profiles, two Phase 3 export check directories and the release incremental cache (51,171,892 bytes total). Checked for tracked files, links and nested repositories before removal. Preserved local worktrees, release packages and built executables. Verified the selected directories were gone and the tracked tree was unchanged before logging this entry.
