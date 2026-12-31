@@ -5428,6 +5428,9 @@ public:
             if (enabled && panel->windowEnabled()) {
                 ports.kernel.panelPower = [panel, pid, version](uint32_t token) {
                     panel->panelPower(pid, version, token);
+                    if (system_process::bootMetrics())
+                        std::fprintf(stderr, "\nwindow-power pid=%u version=%u off_token=%u tick=%llu\n",
+                                     pid, version, token, (unsigned long long)GetTickCount64());
                 };
                 auto button = ports.enablePowerButton(
                     [panel, pid, version](bool enable) { return panel->setButtonSubscription(pid, version, enable); },

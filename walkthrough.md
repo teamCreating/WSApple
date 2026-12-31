@@ -5741,3 +5741,11 @@ Rebuilding both the JIT and scoped TLB patches uncovered a context collision at 
 ## 2027-01-01 03:11:10 UTC+08:00 — Integrate the tested runtime alongside launcher changes
 
 Preserved the launcher storage work in 973feeb. The boot work changes no launcher files. With 192 slots, the x64 host built from the combined JIT and TLB patch series passed the ARM64 sharedfile and three boot tests. A new 24C69 full-service cold run retained the normal clock and recorded 63 successful lsd-to-installd replies by the extension scan. First queue 29.208447 s, processing 1.938730 s and return 3.508 ms. The xpcproxy spawn at 19:07:39.678 UTC and successful installd launch at 19:07:51.032 UTC account for 11.354 s of that queue. This run cannot substantiate a cold queue improvement.
+
+## 2027-01-01 03:46:15 UTC+08:00 · Allow a real side-button wake before the first scanout
+
+The 192-slot full 24C69 cold run reached powerexperienced and published the LS store. It still took 29.208447 s to dequeue the first installer request and 1.938730 s to handle it. The first primary clear arrived with no image before power-off. Reusing that index with the GPU and a clock divisor of three also ended without a panel frame. Previously an unpainted window could never deliver a side-button press.
+
+Keep a verified compositor's initial completed clear and explicit power-off as a zero-sequence owner record. No pixel, touch epoch or paint is generated. Only its current HID subscription can receive a focused short press. Power-on, publication, unsubscribe and takeover invalidate the route. Added metrics for power transitions. Pointer, codesign with signed-probe and trust_ports tests passed, including cross-client rejection, stale generations and absence of scanout.
+
+In .local/first-wake-boot a targeted F9 down/up on the test window logged sequence 0, a drained HID queue and a successful guest panel power-on. The separate full-screen failure is reproducible in worker 58. The compositor repeatedly requests unsupported 1170x2532 b3a8 surfaces before and after wake. This diagnostic used full services without the 8-bit display preference.

@@ -1037,8 +1037,21 @@ static bool checkPanelButton() {
     frame.bgra.resize(8);
     auto route = [&] { return panel.buttonRoute(shown, GetTickCount64()); };
     if (panel.setButtonSubscription(13, 23, true) || worker.setButtonSubscription(1, 23, true) ||
-        !worker.setButtonSubscription(13, 23, true) || route() ||
-        !worker.publish(frame, stamp) || !panel.take(copy, shown) ||
+        !worker.setButtonSubscription(13, 23, true) || route()) return false;
+    // A completed power-off on a never-painted panel allows only the
+    // subscribed side button. It must not manufacture a frame or contact.
+    worker.panelPower(13, 23, 7);
+    auto initial = route();
+    other.panelPower(14, 22, 8);
+    if (!initial || route() != initial || panel.buttonRoute({}, 0) || !worker.initiallyBlank() ||
+        panel.take(copy, shown) || panel.pointerGeneration(shown) || !panel.pressButton(initial, 1, 2) ||
+        other.popButton(13, 23) || !worker.popButton(13, 23)) return false;
+    worker.panelPower(13, 23, 0);
+    if (route() || panel.pressButton(initial, 3, 4)) return false;
+    worker.panelPower(13, 23, 8);
+    initial = route();
+    if (!initial || !worker.publish(frame, stamp) || route() || panel.pressButton(initial, 5, 6) ||
+        !panel.take(copy, shown) || shown.sequence != 1 ||
         other.setButtonSubscription(13, 23, true) || panel.pointerGeneration(shown)) return false;
     auto first = route();
     if (!first || panel.pressButton(first, 0, 1) || panel.pressButton(first, 2, 1) ||

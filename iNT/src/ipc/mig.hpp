@@ -404,7 +404,8 @@ public:
         case 12: // RequestPowerChange on the guest's virtual panel
             if (!scalarOnly(1, 0) || q.scalars[0] > 1) return response(m, bad);
             if (panelPower && panelPowered != bool(q.scalars[0])) {
-                bool cleared = !q.scalars[0] && clearedSwap && blackSwap == clearedSwap &&
+                bool cleared = !q.scalars[0] && clearedSwap &&
+                    (blackSwap == clearedSwap || (!blackSwap && initiallyBlank && initiallyBlank())) &&
                     !client.pending && !client.offered &&
                     std::ranges::find(client.completed, clearedSwap) != client.completed.end();
                 panelPower(cleared ? clearedSwap : 0);
