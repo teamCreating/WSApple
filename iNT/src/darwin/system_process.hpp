@@ -248,6 +248,7 @@ public:
     }
     BootThreadPriority(const BootThreadPriority&) = delete;
     BootThreadPriority& operator=(const BootThreadPriority&) = delete;
+    bool isRaised() const { return raised; }
     ~BootThreadPriority() {
         if (raised) SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
     }

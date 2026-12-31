@@ -4741,6 +4741,7 @@ int main(int argc, char** argv) {
             require(mask() == initial.Mask);
             require(GetThreadPriority(thread) == original);
             system_process::BootThreadPriority ordinary(system_process::BootRole::ordinary, false);
+            require(!ordinary.isRaised());
             require(GetThreadPriority(thread) == original);
         }
         for (auto role : {system_process::BootRole::display, system_process::BootRole::launchd,
@@ -4753,6 +4754,7 @@ int main(int argc, char** argv) {
                 GetPriorityClass(GetCurrentProcess()) == NORMAL_PRIORITY_CLASS ?
                 THREAD_PRIORITY_ABOVE_NORMAL : original;
             require(GetThreadPriority(thread) == expected);
+            require(raised.isRaised() == (expected != original));
         }
         require(GetThreadPriority(thread) == original);
     }

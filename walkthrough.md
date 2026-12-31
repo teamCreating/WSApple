@@ -5761,3 +5761,9 @@ The x64 host built. Windows native-memory passed with new checks for slot count,
 The real GPU run repeatedly rejected 1647534392 (b3a8) at the size of the panel. The existing scanout bridge implements BGRA8. Use the same standard-depth default as the daily profile for new full-service display volumes. The direct launcher creates a separate volume with initial directory parents and the Phase 5A collector records the display default. No job filtering or Setup and lock preferences are introduced by this change. Preserve existing volumes, explicit choices and headless defaults.
 
 All 94 Phase 5A tests passed. The PowerShell wrapper parsed successfully and the direct preparation CLI created only the intended full-service settings against 24C69. Added coverage for the collector, the launcher, explicit choices, existing volumes and overlapping firmware paths.
+
+## 2027-01-01 04:02:55 UTC+08:00 · Keep proxy syscall traces intact
+
+The full GPU cold trace showed the early priority message splitting a posix_spawn line inside SETEXEC. Record the successful indexer elevation on the separate worker-exec timing line after retirement. Added checks for both a normal thread and the elevated state. This only changes observation of the transition.
+
+The run before this logging correction used a fresh 24C69 full-service volume, skip-setup, BGRA8, GPU, 192 slots, clock divisor 3 and route tracing. Request 40964 from 112 to 222 waited 12.627289 s, was handled in 1.960199 s and returned in 0.000721 s. Exec preparation, retirement and publication took 13221, 86686 and 767 microseconds. The first outbound installer request arrived after 4.467348 s. Its 103 outbound round trips before the initial dequeue summed to 4.866889 s, including 2.123807 s to usermanagerd and 1.885891 s to containermanagerd. This is a single configuration with different timing and graphics options from the earlier run. It does not establish a speedup.

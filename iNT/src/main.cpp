@@ -267,8 +267,10 @@ static int runSystemProcess(Mounts& paths, bool trace, std::span<const std::stri
             auto role = system_process::indexExecRole(target, request.credentials,
                 target.systemChildren ? target.systemChildren->limit() : 0,
                 target.bootTrust && target.bootTrust->matchesSystemLaunchProfile());
+            // posix_spawn still has an open trace line here. Report the
+            // priority with the completed exec after the proxy returns.
             if (role != system_process::BootRole::ordinary)
-                next.priority = std::make_unique<system_process::BootThreadPriority>(role, trace);
+                next.priority = std::make_unique<system_process::BootThreadPriority>(role, false);
             target.interpreter.clear();
             prepareSystem(next.image, next.bytes, target);
         } catch (const std::runtime_error&) {
@@ -346,9 +348,11 @@ static int runSystemProcess(Mounts& paths, bool trace, std::span<const std::stri
             auto us = [](ExecClock::duration d) {
                 return (unsigned long long)std::chrono::duration_cast<std::chrono::microseconds>(d).count();
             };
-            std::fprintf(stderr, "\niUWPWorkerExec pid=%u version=%u prepare_us=%llu retire_us=%llu publish_us=%llu\n",
+            std::fprintf(stderr, "\niUWPWorkerExec pid=%u version=%u prepare_us=%llu retire_us=%llu "
+                                 "publish_us=%llu index_priority=%u\n",
                 paths.systemPid, paths.systemAuditVersion, us(pending->accepted - pending->started),
-                us(retired - pending->accepted), us(ExecClock::now() - retired));
+                us(retired - pending->accepted), us(ExecClock::now() - retired),
+                unsigned(imagePriority && imagePriority->isRaised()));
         }
         pending.reset();
     }
