@@ -249,15 +249,20 @@ public:
 struct IdleWorkingSet {
     using Clock = std::chrono::steady_clock;
     Clock::time_point nextSample{}, nextTrim{};
-    uint64_t previousTicks = 0;
+    uint64_t previousTicks = 0, previousRpcActivity = 0;
     bool sampled = false, presented = false;
     BootRole role = BootRole::ordinary;
 
-    bool idle(Clock::time_point now, uint64_t ticks) {
+    bool idle(Clock::time_point now, uint64_t ticks, uint64_t rpcActivity = 0) {
+        // Index construction alternates short CPU bursts with synchronous
+        // container calls. Do not empty the translator's working set between
+        // calls. A stalled peer still permits reclamation on the next sample.
+        const bool progress = std::exchange(previousRpcActivity, rpcActivity) != rpcActivity;
+        const bool indexing = role == BootRole::launchServices || role == BootRole::installer;
         // A compositor waiting on the GPU can use little CPU even during
         // continuous interaction. Only an interval without a published
         // frame can be a candidate for an explicit working-set trim.
-        const bool quiet = !std::exchange(presented, false) && sampled &&
+        const bool quiet = !std::exchange(presented, false) && sampled && !(indexing && progress) &&
                            ticks >= previousTicks && ticks - previousTicks < 2'000'000;
         previousTicks = ticks; // kernel + user CPU in 100 ns units
         sampled = true;
@@ -284,7 +289,7 @@ struct IdleWorkingSet {
         if (role == BootRole::indexProvider || role == BootRole::ipcProvider) return requests > last;
         return role != BootRole::ordinary && role != BootRole::biome;
     }
-    void onWait(Clock::time_point now, bool trace, bool expanded, uint64_t requests) {
+    void onWait(Clock::time_point now, bool trace, bool expanded, uint64_t requests, uint64_t rpcActivity) {
         if (now < nextSample) return;
         nextSample = now + std::chrono::seconds(2);
         FILETIME birth, exit, kernel, user;
@@ -292,7 +297,7 @@ struct IdleWorkingSet {
         if (!GetProcessTimes(self, &birth, &exit, &kernel, &user)) return;
         auto ticks = [](FILETIME t) { return (uint64_t(t.dwHighDateTime) << 32) | t.dwLowDateTime; };
         const bool critical = criticalForSample(requests);
-        if (!idle(now, ticks(kernel) + ticks(user))) return;
+        if (!idle(now, ticks(kernel) + ticks(user), rpcActivity)) return;
         MEMORYSTATUSEX memory{};
         memory.dwLength = sizeof memory;
         PROCESS_MEMORY_COUNTERS usage{};

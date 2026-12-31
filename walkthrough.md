@@ -5668,3 +5668,9 @@ Rebuilt the x64 Unicorn library and host in an isolated tree. The shared-TLB reg
 ## 2027-01-01 02:38:38 UTC+08:00 — Integrate scoped virtual TLB invalidation
 
 Combined 01d99dc with the paired access build and Class C changes. Retained the default Unicorn invalidation for executable, partial and non-identity mappings. The standalone translation regression passed on the feature branch. Integrated compilation and full-service timing follow below.
+
+## 2027-01-01 02:45:18 UTC+08:00 — Keep active indexing RPCs out of idle trims
+
+In the full 24C69 capture, installd emptied a 100 MiB working set while waiting for a container reply, and lsd was trimmed repeatedly during its scan. Sample audited boot requests and replies at the existing idle interval for these two roles. Keep the incoming request counter separate so idle-exit demand accounting stays unchanged. A quiet interval with no RPC progress still allows the existing low-memory fallback.
+
+The x64 native memory suite passed with the hello fixture. It covers active and stalled indexing workers, an ordinary worker, and Class C metadata reload and rejection. The initial invocation in the isolated build lacked the hello Mach-O and was rerun with the fixture. In the Class C-only cold run lsd published the csstore and replied to SpringBoard after 435.37 s of waiting. Two chronod workers then hit unimplemented msync immediately before aborting.

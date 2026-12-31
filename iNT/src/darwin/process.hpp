@@ -4764,7 +4764,8 @@ public:
         }
         if (children && children->limit() > 64 && systemIdentity && ports.selfPid > 1 &&
             !foregroundApplication && now >= idleWorkingSet.nextSample) {
-            idleWorkingSet.onWait(now, ports.trace, children->limit() > 176, ports.bootRequests());
+            idleWorkingSet.onWait(now, ports.trace, children->limit() > 176,
+                                  ports.bootRequests(), ports.bootRpcActivity());
             now = steady_clock::now();
         }
         if (isSuspended()) return waitWhileSuspended(deadline, cancellable);

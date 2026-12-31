@@ -4912,6 +4912,14 @@ int main(int argc, char** argv) {
         require(!worker.idle(worker.nextSample, 2'000'101));
         require(worker.idle(worker.nextTrim, 2'000'102));
         using Role = system_process::BootRole;
+        for (auto role : {Role::launchServices, Role::installer, Role::ordinary}) {
+            Trim scan;
+            scan.role = role;
+            require(!scan.idle(now, 100, 0));
+            require(scan.idle(scan.nextSample, 101, 1) == (role == Role::ordinary));
+            require(scan.idle(scan.nextSample, 102, 7) == (role == Role::ordinary));
+            require(scan.idle(scan.nextSample, 103, 7));
+        }
         require(!worker.criticalForSample(10));
         worker.role = Role::indexProvider;
         require(!worker.criticalForSample(10));

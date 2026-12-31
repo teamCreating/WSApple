@@ -2530,6 +2530,7 @@ public:
         return sessionPoll == Clock::time_point::max() ? nullptr : session.wakeEvent();
     }
     uint64_t bootRequests() const { return bootRequestCount; }
+    uint64_t bootRpcActivity() const { return bootRequestCount + bootReplyCount; }
     void enableIdleBootPolling() { idleBootPolling = true; }
     bool idleBootWorker() const { return idleBootPolling && !activeCadence.enabled; }
     void enableActiveBootPolling(bool foreground = false) {
