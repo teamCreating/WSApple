@@ -862,8 +862,15 @@ std::optional<uint32_t> sendShared(Guest& guest, idroid::ipc::MsgArgs m, std::op
                 continue;
             }
             if (!ports.contains(name)) {
+                // Classify rejected rights without exposing local port names.
                 auto kind = !kernelSends.contains(name) ? "unknown" :
-                    bankViews.contains(name) ? "bank-view" : "kernel";
+                    bankViews.contains(name) ? "bank-view" :
+                    semaphores.contains(name) ? "semaphore" :
+                    ioObjects.contains(name) ? "io-object" :
+                    name == idroid::ipc::kTaskName ? "task-self" :
+                    name == idroid::ipc::kHostName ? "host" :
+                    isSelfThread(name) ? "thread-self" :
+                    kernel.serviceEndpoint(name) ? "service" : "kernel";
                 if (trace) std::fprintf(stderr, " ipc=unsupported-descriptor kind=%s disposition=%u", kind, unsigned(d[10]));
                 return rejected(kind);
             }
