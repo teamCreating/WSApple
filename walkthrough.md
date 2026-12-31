@@ -5305,6 +5305,28 @@ Repeated the P0-1 method with fresh, equal-length clones of the same stopped pro
 
 The final mean increased by 61.572 s (37.4%) over baseline. These two samples per build show a regression in observed startup time. Memory pressure and the number of extensions running before first frame varied. The measurements do not isolate the cost of any one change. P0-1 reliably removed loader open failures. The P0-2 reload improvement did not persist through the final runs. In both P0-3 runs appleaccountd remained alive until ordinary idle reclamation. Other traps remain in cryptexd, duetexpertd, sharingd, homed, siriactionsd and sirittsd. No service was suppressed or marked successful to reduce the numbers. Keep this branch separate pending further performance work and interactive validation.
 
+## 2026-12-31 11:02:24 +08:00 — System Mode shared read-only file mappings
+
+The translated host now maps complete pages of read-only MAP_SHARED requests from read-only mounts directly through the Windows file cache. Selection depends on the mapping, descriptor and backend capabilities. A handle reopened from the validated file object blocks writers while any view survives. The guest offset may be unaligned to Windows allocation granularity. The padded final guest page uses the existing tail buffer and needs no live write notifications. If the view cannot be created, ordinary reads still validate EOF before a fixed replacement. Private, executable, writable and unsupported mappings retain their previous paths. Service policy, guest limits and JIT cache sizes are unchanged.
+
+The full Windows native memory suite passed, including a new mapping probe for host backing type, offset, zero padding, protection, private mappings, failed fixed replacement, descriptor close, partial unmap and release of the write exclusion. All 39 ARM64 runtime tests passed against the optimized x64 host. Both builds retained the existing initializer warnings.
+
+Compared 1b0e572 (A) with the updated host (B) on perf/system-readonly-mmap. Both used Zig -O2 x64, the same Unicorn library, IPC and GPU bridges, 24C69 sysroot, separate offline copies of one stopped launcher volume with 9,357 live owner records rebound per copy, identical service policy bytes, idle exit, 192 slots, network off, clock divisor 3, 390×844@3 and D3D12. No other iUWP host appeared in the samples. A native test build and run overlapped part of A. Windows process counters were sampled approximately once per second. Peak values cover the whole sampled run. Post-paint means use the first 20 samples following the first completed paint in each run, excluding shutdown. Panel submission times exclude launcher preparation.
+
+| Metric | A | B |
+| --- | ---: | ---: |
+| First panel submission (s) | 186.451 | 200.132 |
+| Sampled peak private commit (MiB) | 21,144.2 | 20,023.6 |
+| Sampled peak private working set (MiB) | 8,135.3 | 7,501.6 |
+| Post-paint mean live hosts | 121.4 | 140.8 |
+| Post-paint mean private commit (MiB) | 20,975.0 | 19,789.0 |
+| Post-paint mean private working set (MiB) | 7,872.2 | 7,254.6 |
+| Post-paint mean private commit per host (MiB) | 172.78 | 140.55 |
+| Post-paint mean private working set per host (MiB) | 64.85 | 51.52 |
+| Logged idle exits | 35 | 0 |
+
+A post-paint scan found 91 private read/write regions of 35,264 KiB in A. A scan of 140 hosts in B found zero such private regions and 103 read-only file views of icudt78l.dat at that size. The aggregate private commit reduction averaged 1.16 GiB after paint with 19.4 more live hosts. Both runs painted and exited normally. Both logged five UC_ERR_WRITE_UNMAPPED child errors. B submitted 13.681 s later. One pair with different service populations and background load cannot establish a repeatable timing effect or steady-state memory use. Local evidence is in the original workspace under .local/ro-ab (a.csv, b.csv, a.log, b.log, a-regions.txt, b-paint.txt and runtime.txt).
+
 ## 2026-12-31 11:37:18 UTC+08:00 · Integrate translated iOS optimizations with upstream main
 
 Merged d43405e with 3bfe7e1. Kept both appended walkthrough histories in timestamp order. The paired jump cache, identity-page branch linking and TLB changes merged without source conflicts. Built the Windows x64 host and passed the shared TLB, budget, indirect branch, memory exit, comparison and two SVC checks.
@@ -5327,8 +5349,16 @@ Passed 19 selected boot tests and 91 Phase 5A tests. Boot w9 used a fresh clone 
 
 The first CalendarUpNextWidget request without an intent still reported CHSErrorDomain 1103. LaunchServices indexed the installed definition, chronod resolved EKUICalendarsIntent and the configured timeline request succeeded. No matching texture creation errors were found in the captured Persist segments. The final desktop showed all home icons, Wednesday 30 with No Events Today matching Calendar, and the native Weather location permission prompt. Networking was off and no location permission was granted. Live forecasts and additional cards in stacks were not tested. Local window captures are .local/p0/widget-before.jpeg and .local/p0/widget-after.jpeg. After a normal exit (0), repeating session preparation preserved the SHA-256 hashes of the installed schema, both current indexes, the single backup and the service policy.
 
+## 2026-12-31 13:07:05 +08:00 — Prepare the read-only mapping change for main
+
+Applied the mapping and regression test from 1fd12ba to 3fceedb without the separate widget and idle-exit changes on its original parent branch. Preserved both walkthrough histories in chronological order. The A/B observations above are from the original branch pair. They do not measure the newer translation and GPU changes on main.
+
 ## 2026-12-31 13:19:53 +08:00 — Merge Phase 5A startup and widget fixes into main
 
 Merged fix/phase5a-startup-p0 at f8c90d8 into 3fceedb. Retained the translator and GPU changes on main. Only the appended walkthrough histories conflicted. Kept both histories in chronological order and verified the stable patch IDs against each parent for all other files.
 
 Rebuilt the x64 iNT host and passed the registered app and widget signing checks, 19 selected boot tests and 91 Phase 5A tests. The earlier widget screenshots and startup measurements belong to the fix branch. This merge did not repeat the graphical boot or benchmark. The slower P0 startup mean remains an open performance issue.
+
+## 2026-12-31 13:21:59 +08:00 — Synchronize PR 2 with the startup and widget merge
+
+Merged b2426ee after the startup branch landed independently. Preserved all walkthrough entries in timestamp order. The source merged cleanly. The prior PR build passed the local native memory suite, 39 ARM64 runtime tests and the installed application helper case. GitHub Actions run 52906205285 failed the helper case with exit 49, matching the earlier main run 52895203128.
