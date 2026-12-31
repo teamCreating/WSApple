@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later
- * One system session, one producer. Copy only straight-line integer bodies.
+ * One system session, one producer per section. Copy only straight-line integer bodies.
  * The engine still fetches and decodes each word and emits its own entry
  * poll, direct jumps, PC updates, fault metadata and exit pointers. */
 enum { IUWP_NATIVE_BITS = 14 };
@@ -23,6 +23,17 @@ void iuwp_native_attach(uc_engine *uc, const void *reader, void *writer, uint64_
     s->native_in = reader;
     s->native_out = writer;
     s->native_stats = stats;
+    s->native_peer_stats = NULL;
+}
+
+/* Each input is a read-only mapping of a different host's section. No
+ * reader ever takes a lock, writes a counter into a slot, or waits for a producer. */
+void iuwp_native_peers(uc_engine *uc, const void *early, const void *proxy, uint64_t hits[2])
+{
+    TCGContext *s = uc->tcg_ctx;
+    s->native_peers[0] = early;
+    s->native_peers[1] = proxy;
+    s->native_peer_stats = hits;
 }
 
 static unsigned iuwp_native_index(uint64_t pc)
@@ -84,13 +95,34 @@ static void iuwp_native_publish(TCGContext *s, TranslationBlock *tb, size_t star
     s->native_stats[0]++;
 }
 
+static bool iuwp_native_match(TCGContext *s, TranslationBlock *tb, const IuwpNativeSlot *slot)
+{
+    return __atomic_load_n(&slot->ready, __ATOMIC_ACQUIRE) && slot->pc == tb->pc &&
+           slot->flags == tb->flags && slot->cflags == tb->cflags && slot->count == tb->icount &&
+           slot->length && slot->length <= sizeof(slot->body) &&
+           tb->icount == s->native_count && tb->size == tb->icount * 4 &&
+           tb->size <= sizeof(slot->words) && !memcmp(slot->words, s->native_words, tb->size);
+}
+
 static int iuwp_native_replay(TCGContext *s, TranslationBlock *tb)
 {
-    const IuwpNativeSlot *slot = &s->native_in[iuwp_native_index(tb->pc)];
-    if (!__atomic_load_n(&slot->ready, __ATOMIC_ACQUIRE) || slot->pc != tb->pc ||
-        slot->flags != tb->flags || slot->cflags != tb->cflags || slot->count != tb->icount ||
-        !slot->length || slot->length > sizeof(slot->body) || !iuwp_native_candidate(s, tb) ||
-        memcmp(slot->words, s->native_words, tb->size)) return 0;
+    unsigned index = iuwp_native_index(tb->pc);
+    const IuwpNativeSlot *slot = &s->native_in[index];
+    uint64_t *peer_hit = NULL;
+    if (!iuwp_native_match(s, tb, slot)) {
+        if (!s->native_peer_stats || !tb->icount || tb->icount > ARRAY_SIZE(s->native_words) ||
+            (s->native_words[tb->icount - 1] & 0x7c000000u) != 0x14000000u) return 0;
+        for (unsigned i = 0; i < ARRAY_SIZE(s->native_peers); ++i) {
+            if (!s->native_peers[i]) continue;
+            slot = &s->native_peers[i][index];
+            if (iuwp_native_match(s, tb, slot)) {
+                peer_hit = &s->native_peer_stats[i];
+                break;
+            }
+        }
+        if (!peer_hit) return 0;
+    }
+    if (!iuwp_native_candidate(s, tb)) return 0;
 
     s->code_buf = s->code_ptr = tb->tc.ptr;
     s->pool_labels = NULL;
@@ -121,5 +153,6 @@ static int iuwp_native_replay(TCGContext *s, TranslationBlock *tb)
     if (result < 0) return result;
     flush_icache_range((uintptr_t)s->code_buf, (uintptr_t)s->code_ptr);
     s->native_stats[1]++;
+    if (peer_hit) (*peer_hit)++;
     return tcg_current_code_size(s);
 }

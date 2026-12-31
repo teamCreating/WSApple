@@ -409,6 +409,8 @@ struct Startup {
     uint32_t entryLength = 0, entryProtection = 0;
     uint64_t instructions, bootstrapInput = 0, bootstrapOutput = 0, executable = 0, trustMapping = 0;
     uint64_t bootstrapWake = 0, firmwareMapping = 0, nativeMapping = 0;
+    std::array<uint64_t, 2> nativePeers{};
+    uint32_t nativeProducer = 0; // One-based, zero for ordinary readers.
     uint32_t restoreEntryPriority = 0, privateWorkerTrace = 0;
 };
 
@@ -1813,6 +1815,10 @@ class Table {
 public:
     std::shared_ptr<FirmwareIndex> firmware;
     Handle nativeReader;
+    // On init, nativePeers contains restricted read handles only. Each extra
+    // section has one write handle to transfer to one verified translator.
+    std::array<Handle, 2> nativePeers, nativePublishers;
+    uint32_t nativeProducer = 0;
     KinfoProc64 initInfo{};
     std::shared_ptr<BootPanel> panel;
     std::shared_ptr<gpu::Channel> graphics;
@@ -2554,6 +2560,24 @@ public:
         if (!application && state.parent == 1 && nativeReader)
             bodies = duplicate(nativeReader.get());
         state.nativeMapping = uintptr_t(bodies.get());
+        std::array<Handle, 2> peerCopies;
+        if (bodies) {
+            // The system service branch above verified allowsSystemService
+            // against the pinned image. Reserve the second section for the
+            // proxy path so early one-shot utilities cannot take both.
+            constexpr auto trusted = codesign::bootStatusPlatform | codesign::bootStatusSigned |
+                                     codesign::bootStatusValid;
+            const bool eligible = state.systemService && !state.systemApplicationMetadata &&
+                (signing.flags & trusted) == trusted && (!signing.serviceProxy || proxy);
+            for (size_t i = 0; i < nativePeers.size(); ++i) {
+                if (!nativePeers[i]) continue;
+                bool publish = eligible && i == size_t(proxy) && nativePublishers[i];
+                peerCopies[i] = duplicate(publish ? nativePublishers[i].get() : nativePeers[i].get());
+                if (!peerCopies[i]) continue;
+                if (publish) state.nativeProducer = uint32_t(i + 1);
+                state.nativePeers[i] = uintptr_t(peerCopies[i].get());
+            }
+        }
         auto trustHandle = trust ? duplicate(trust->handle()) : Handle{};
         if (!executableHandle || (trust && !trustHandle)) return {EAGAIN_, true};
         state.executable = uintptr_t(executableHandle.get());
@@ -2617,6 +2641,7 @@ public:
         if (section) inherited.push_back(section.get());
         if (index) inherited.push_back(index.get());
         if (bodies) inherited.push_back(bodies.get());
+        for (const auto& peer : peerCopies) if (peer) inherited.push_back(peer.get());
         if (trustHandle) inherited.push_back(trustHandle.get());
         if (out) inherited.push_back(out.get());
         if (err) inherited.push_back(err.get());
@@ -2731,6 +2756,9 @@ public:
         const auto configured = stamp();
         if (!CreateProcessW(host.c_str(), command.data(), nullptr, nullptr, TRUE, flags,
                             environment.data(), system, &startup.StartupInfo, &process)) return {EAGAIN_, true};
+        // Never reassign a section. A producer can die with a partially
+        // filled slot, which must remain unpublished for this session.
+        if (state.nativeProducer) nativePublishers[state.nativeProducer - 1].reset();
         const auto created = stamp();
         Handle thread(process.hThread);
         Handle worker(process.hProcess);

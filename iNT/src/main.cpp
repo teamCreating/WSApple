@@ -437,6 +437,10 @@ static int runSystemChild(int argc, wchar_t** argv) {
             ((state.posixCredentials || state.foregroundApplication || state.portHardLimit || state.systemService) &&
              (state.applicationChild || state.parent != 1 || !state.trustMapping)) ||
             length != sizeof state + fileBytes + state.textBytes) return 125;
+        if ((!state.nativeMapping && (state.nativePeers[0] || state.nativePeers[1])) ||
+            state.nativeProducer > state.nativePeers.size() ||
+            (state.nativeProducer && (!state.systemService || state.systemApplicationMetadata ||
+                !state.nativePeers[state.nativeProducer - 1]))) return 125;
         if (state.applicationChild) {
             if (state.firmwareMapping || state.nativeMapping) return 125;
             if (state.parent <= 1 || state.trustMapping || state.bootstrapName || state.pidMapping ||
@@ -495,6 +499,13 @@ static int runSystemChild(int argc, wchar_t** argv) {
             if (state.nativeMapping) {
                 if (state.parent != 1) return 125;
                 paths.systemChildren->nativeReader.reset(reinterpret_cast<HANDLE>(state.nativeMapping));
+                paths.systemChildren->nativeProducer = state.nativeProducer;
+                for (size_t i = 0; i < state.nativePeers.size(); ++i) {
+                    Handle peer(reinterpret_cast<HANDLE>(state.nativePeers[i]));
+                    // No peer capability may travel beyond this direct worker.
+                    if (peer && SetHandleInformation(peer.get(), HANDLE_FLAG_INHERIT, 0))
+                        paths.systemChildren->nativePeers[i] = std::move(peer);
+                }
             }
             Handle identity(reinterpret_cast<HANDLE>(state.identityMapping));
             identityView.reset(MapViewOfFile(identity.get(), FILE_MAP_WRITE, 0, 0, sizeof(IdentityUpdates)));

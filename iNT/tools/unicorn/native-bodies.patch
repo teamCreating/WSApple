@@ -1,9 +1,11 @@
 --- a/qemu/include/tcg/tcg.h
 +++ b/qemu/include/tcg/tcg.h
-@@ -624,4 +624,10 @@ struct TCGContext {
+@@ -624,4 +624,12 @@ struct TCGContext {
      int nb_ops;
      bool iuwp_entry_poll;
 +    const struct IuwpNativeSlot *native_in;
++    const struct IuwpNativeSlot *native_peers[2];
++    uint64_t *native_peer_stats;
 +    struct IuwpNativeSlot *native_out;
 +    uint64_t *native_stats;
 +    uint32_t native_words[16];
