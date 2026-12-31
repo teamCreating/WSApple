@@ -653,7 +653,35 @@ static bool checkSystemMetalCapabilities() {
     if (!paths.environment.empty()) return false;
     paths.signing.identifier = "com.apple.iconservicesagent";
     system_process::applySystemMetalCapabilities(paths);
-    return paths.environment == std::vector<std::string>{"RB_DISABLE_GPU=1"};
+    const std::vector<std::string> softwareDrawing{"RB_DISABLE_GPU=1"};
+    if (paths.environment != softwareDrawing) return false;
+    paths.systemService = false;
+    paths.systemApplication = true;
+    unsigned renderers = 0;
+    for (const auto& app : codesign::systemApplications) {
+        paths.environment.clear();
+        paths.executableName = app.executable;
+        paths.signing.identifier = app.identifier;
+        paths.signing.cdHash = app.hash;
+        system_process::applySystemMetalCapabilities(paths);
+        if (!app.widgetRenderer) {
+            if (!paths.environment.empty()) return false;
+            continue;
+        }
+        ++renderers;
+        system_process::applySystemMetalCapabilities(paths);
+        if (paths.environment != softwareDrawing || paths.cpuCompositor ||
+            graphicsAccess(paths.gpuMode, false, paths.executableName, paths.signing) != GraphicsAccess::metal)
+            return false;
+        paths.environment = {"RB_DISABLE_GPU=0"};
+        system_process::applySystemMetalCapabilities(paths);
+        if (paths.environment != std::vector<std::string>{"RB_DISABLE_GPU=0"}) return false;
+        paths.environment.clear();
+        paths.signing.cdHash[0] ^= 1;
+        system_process::applySystemMetalCapabilities(paths);
+        if (!paths.environment.empty()) return false;
+    }
+    return renderers != 0;
 }
 
 static bool checkServiceJetsam() {

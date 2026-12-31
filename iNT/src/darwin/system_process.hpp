@@ -441,8 +441,18 @@ inline void mergeSystemEnvironment(std::vector<std::string>& env, const std::vec
 // 24C69's two-pass luminance reduction uses serial compute. Keep render
 // fallbacks for tile shaders, blur and imageblock kernels. Honor overrides.
 inline void applySystemMetalCapabilities(Mounts& paths) {
-    if (paths.metalBundle.empty() || !paths.systemService || paths.systemParent != 1 ||
+    if (paths.metalBundle.empty() || paths.systemParent != 1 ||
         paths.signing.serviceProxy || !(paths.signing.flags & codesign::bootStatusPlatform)) return;
+    if (paths.systemApplication) {
+        // The verified scene hosts also use RenderBox offscreen textures
+        // unsupported by this bridge. Only move that drawing to software.
+        const auto* app = codesign::systemApplication(paths.executableName);
+        if (app && app->widgetRenderer && paths.signing.identifier == app->identifier &&
+            paths.signing.cdHash == app->hash)
+            mergeSystemEnvironment(paths.environment, {"RB_DISABLE_GPU=1"});
+        return;
+    }
+    if (!paths.systemService) return;
     if (paths.executableName == "/usr/libexec/backboardd") {
         mergeSystemEnvironment(paths.environment, {
             "CA_DISABLE_TILE_SHADERS=1",
