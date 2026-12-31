@@ -1,5 +1,6 @@
 """Populate a private copy of a Phase 5A boot root from its matching IPSW."""
 import argparse
+import os
 from collections import defaultdict
 from pathlib import Path, PurePosixPath
 import plistlib
@@ -342,7 +343,11 @@ def extract(args, volume, dest, paths, *, required=False):
         if not set(absent).issubset(batch):
             raise ValueError(f"Unexpected extractor output: {absent}")
         missing.extend(absent)
-        print(f"{volume}: extracted {len(batch) - len(absent)} files", flush=True)
+        extracted = len(batch) - len(absent)
+        if os.environ.get("WSUAP_INSTALL_PROGRESS") == "1":
+            print(f"WSUAP_PROGRESS ImageServices {extracted} 0", flush=True)
+        else:
+            print(f"{volume}: extracted {extracted} files", flush=True)
         paths = paths[len(batch):]
     return missing
 

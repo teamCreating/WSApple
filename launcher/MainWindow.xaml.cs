@@ -21,6 +21,8 @@ public sealed partial class MainWindow : Window
     {
         InitializeComponent();
         Closed += (_, _) => lifetime.Cancel();
+        elapsedTimer.Tick += (_, _) => Elapsed.Text = elapsed.Elapsed.ToString(elapsed.Elapsed.TotalHours >= 1
+            ? @"h\:mm\:ss" : @"mm\:ss");
         InitializeLogos();
         SystemBackdrop = new Microsoft.UI.Xaml.Media.MicaBackdrop();
         AppWindow.Closing += (_, e) => {
@@ -105,20 +107,66 @@ public sealed partial class MainWindow : Window
         Notice.IsOpen = text.Length > 0;
     }
 
-    async Task Work(Func<Task> action, bool showProgress = true,
-        [System.Runtime.CompilerServices.CallerMemberName] string operation = "")
+    readonly DispatcherTimer elapsedTimer = new() { Interval = TimeSpan.FromSeconds(1) };
+    readonly System.Diagnostics.Stopwatch elapsed = new();
+    string? progressStage;
+    int operationId;
+
+    void ShowProgress(string stage, long done = 0, long total = 0)
+    {
+        if (!elapsedTimer.IsEnabled)
+        {
+            elapsed.Restart();
+            Elapsed.Text = "00:00";
+            elapsedTimer.Start();
+        }
+        if (progressStage != stage)
+        {
+            Record($"Stage: {stage}");
+            progressStage = stage;
+        }
+        var label = resources.GetString(stage);
+        var detail = stage switch {
+            "ImageDownload" or "ImageHash" or "IpaHash" when total > 0 =>
+                $"  ·  {done / 1048576d:N1} / {total / 1048576d:N1} MiB",
+            "ImageServices" when done > 0 => string.Format(resources.GetString("Extracted"), done),
+            "UpdateDownload" => "",
+            _ when total > 0 => $"  ·  {done:N0} / {total:N0}",
+            _ => ""
+        };
+        ProgressLabel.Text = label + detail;
+        Progress.IsIndeterminate = total <= 0;
+        Progress.Value = total > 0 ? 100d * Math.Clamp(done, 0, total) / total : 0;
+        ProgressValue.Text = total > 0 ? $"{Progress.Value:F1}%" : "";
+        ProgressPanel.Visibility = Visibility.Visible;
+    }
+
+    Action<string> InstallProgress()
+    {
+        int id = operationId;
+        long extracted = 0;
+        return line => {
+            var fields = line.Split(' ');
+            if (fields.Length != 4 || !long.TryParse(fields[2], out long done) ||
+                !long.TryParse(fields[3], out long total) || done < 0 || total < 0) return;
+            DispatcherQueue.TryEnqueue(() => {
+                if (!busy || id != operationId) return;
+                if (fields[1] == "ImageServices") done = extracted += done;
+                ShowProgress(fields[1], done, total);
+            });
+        };
+    }
+
+    async Task Work(Func<Task> action,
+        bool preserveNotice = false, [System.Runtime.CompilerServices.CallerMemberName] string operation = "")
     {
         if (busy) return;
         Record($"Starting {operation}");
+        operationId++;
         busy = true;
         InstallUpdate.IsEnabled = false;
         Setup.IsHitTestVisible = Modes.IsHitTestVisible = Apps.IsHitTestVisible = Settings.IsEnabled = false;
-        if (showProgress)
-        {
-            Progress.IsIndeterminate = true;
-            Progress.Visibility = Visibility.Visible;
-        }
-        Message("");
+        if (!preserveNotice) Message("");
         try { await action(); }
         catch (OperationCanceledException) when (download?.IsCancellationRequested == true)
         { Message("下载已暂停。再次点击下载即可继续。"); }
@@ -127,11 +175,14 @@ public sealed partial class MainWindow : Window
         {
             download?.Dispose();
             download = null;
-            Cancel.Visibility = Progress.Visibility = Visibility.Collapsed;
+            Cancel.Visibility = ProgressPanel.Visibility = Visibility.Collapsed;
+            elapsedTimer.Stop();
+            progressStage = null;
             Setup.IsHitTestVisible = Modes.IsHitTestVisible = Apps.IsHitTestVisible = true;
             Settings.IsEnabled = !booting;
             busy = false;
             InstallUpdate.IsEnabled = true;
+            PromptWhenReady();
         }
     }
 
@@ -162,6 +213,8 @@ public sealed partial class MainWindow : Window
     async void LoadProfile()
     {
         await LoadSettings();
+        profileReady = true;
+        PromptWhenReady();
         if (Environment.GetEnvironmentVariable("WSUAP_UPDATE_FAILED") is string folder)
         {
             Environment.SetEnvironmentVariable("WSUAP_UPDATE_FAILED", null);
@@ -183,10 +236,11 @@ public sealed partial class MainWindow : Window
             try { await Use(current); }
             catch { ShowPage(Setup); throw; }
         }
-    }, showProgress: false);
+    });
 
     async Task Use(string path)
     {
+        ShowProgress("ImageVerify");
         await Check(path);
         var tmp = Path.Combine(State, Path.GetRandomFileName());
         File.WriteAllText(tmp, path);
@@ -256,12 +310,11 @@ public sealed partial class MainWindow : Window
     async void Download(object sender, RoutedEventArgs e) => await Work(async () => {
         download = new();
         Cancel.Visibility = Visibility.Visible;
-        Progress.IsIndeterminate = false;
-        Progress.Value = 0;
-        Message("正在连接 Apple CDN…");
-        var report = new Progress<double>(percent => {
-            Progress.Value = percent;
-            Message(percent == 100 ? "正在校验 SHA-256…" : $"已下载 {percent:F1}%", record: percent == 100);
+        ShowProgress("Connecting");
+        int id = operationId;
+        var report = new Progress<(bool Checking, long Bytes, long Total)>(value => {
+            if (busy && id == operationId)
+                ShowProgress(value.Checking ? "ImageHash" : "ImageDownload", value.Bytes, value.Total);
         });
         SelectImage(await Firmware.Download(storage, report, download.Token));
         Message("校验通过，可以开始安装。", InfoBarSeverity.Success);
@@ -274,11 +327,8 @@ public sealed partial class MainWindow : Window
             target += "-" + Guid.NewGuid().ToString("N")[..8];
             if (!await Confirm("另行安装", $"保留原有系统并安装到 {target}？", "安装")) return;
         }
-        Message("正在准备安装…");
-        int batches = 0;
-        await Shell("launcher/install.ps1", ["-Ipsw", image, "-Destination", target],
-            line => DispatcherQueue.TryEnqueue(() => Message(line.Contains(": extracted ")
-                ? $"正在补充系统服务和设备资源，已完成 {++batches} 批文件…" : line)));
+        ShowProgress("ImageCheck");
+        await Shell("launcher/install.ps1", ["-Ipsw", image, "-Destination", target], InstallProgress());
         await Use(target);
         Message("系统已验证，请选择启动模式。", InfoBarSeverity.Success);
     });
@@ -339,6 +389,7 @@ public sealed partial class MainWindow : Window
     async Task Refresh()
     {
         ShowPage(Apps);
+        ShowProgress("LibraryRead");
         var json = await Ipa(library, ["list", "--locale", "zh-CN"]);
         var catalog = JsonSerializer.Deserialize<Catalog>(json, JsonSerializerOptions.Web)!;
         Rows.Children.Clear();
@@ -367,6 +418,7 @@ public sealed partial class MainWindow : Window
             var remove = new Button { Content = "卸载" };
             remove.Click += async (_, _) => await Work(async () => {
                 if (!await Confirm("卸载 " + app.Name, app.Identifier + "\n安装目录和数据将归档到应用库。", "卸载")) return;
+                ShowProgress("Archiving");
                 var archive = await Ipa(library, ["uninstall", "--", app.Identifier]);
                 await Refresh();
                 Message("已归档到 " + JsonSerializer.Deserialize<string>(archive), InfoBarSeverity.Success);
@@ -385,6 +437,7 @@ public sealed partial class MainWindow : Window
             row.Children.Add(remove);
             Rows.Children.Add(new Border { Style = (Style)Application.Current.Resources["Card"], Child = row,
                 Tag = app.Name + " " + app.Identifier });
+            ShowProgress("LibraryIcons", Rows.Children.Count, catalog.Apps.Length);
         }
         ApplyFilter();
         if (catalog.Issues.Length > 0) Message(string.Join("\n", catalog.Issues), InfoBarSeverity.Warning);
@@ -392,13 +445,17 @@ public sealed partial class MainWindow : Window
 
     async void AddApp(object sender, RoutedEventArgs e) => await Work(async () => {
         if (await Pick(".ipa") is not string file) return;
-        var id = await Ipa(library, ["install", "--new-only", file], true);
+        ShowProgress("IpaCheck");
+        var id = await Ipa(library, ["install", "--new-only", file], true, InstallProgress());
         if (id.Length > 0)
         {
+            elapsedTimer.Stop();
             if (!await Confirm("更新已安装的应用", id + "\n使用所选 IPA 更新并保留数据？", "更新")) return;
-            await Ipa(library, ["install", "--expected-id=" + id, file]);
+            ShowProgress("IpaCheck");
+            await Ipa(library, ["install", "--expected-id=" + id, file], status: InstallProgress());
         }
         Search.Text = "";
         await Refresh();
+        if (!Notice.IsOpen) Message(resources.GetString("IpaInstalled"), InfoBarSeverity.Success);
     });
 }

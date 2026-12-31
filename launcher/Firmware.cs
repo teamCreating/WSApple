@@ -11,13 +11,13 @@ internal static class Firmware
     const string Digest = "a847a17a4acb3d44819581c376b27cbcdd4f6af8f6bb6d3eac3166145c08c048";
     static readonly HttpClient Client = new();
 
-    internal static async Task<string> Download(string storage, IProgress<double> progress, CancellationToken token)
+    internal static async Task<string> Download(string storage, IProgress<(bool Checking, long Bytes, long Total)> progress, CancellationToken token)
     {
         var path = Path.Combine(storage, Path.GetFileName(Url));
         var part = path + ".part";
         var cached = File.Exists(path);
         using (var file = new FileStream(cached ? path : part, cached ? FileMode.Open : FileMode.OpenOrCreate,
-                   cached ? FileAccess.Read : FileAccess.ReadWrite, FileShare.None, 131072, true))
+                   cached ? FileAccess.Read : FileAccess.ReadWrite, cached ? FileShare.Read : FileShare.None, 131072, true))
         {
             if (!cached && file.Length < Size)
             {
@@ -38,19 +38,31 @@ internal static class Firmware
                 using var stream = await response.Content.ReadAsStreamAsync(token);
                 var buffer = new byte[262144];
                 var clock = System.Diagnostics.Stopwatch.StartNew();
+                progress.Report((false, file.Position, Size));
                 while (file.Position < Size)
                 {
                     var count = await stream.ReadAsync(buffer, token);
                     if (count == 0 || file.Position + count > Size) throw new IOException("下载长度异常，请重试。");
                     await file.WriteAsync(buffer.AsMemory(0, count), token);
                     if (clock.ElapsedMilliseconds < 200) continue;
-                    progress.Report(100d * file.Position / Size);
+                    progress.Report((false, file.Position, Size));
                     clock.Restart();
                 }
             }
-            progress.Report(100);
             file.Position = 0;
-            var hash = await SHA256.HashDataAsync(file, token);
+            progress.Report((true, 0, Size));
+            using var sha = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+            var block = new byte[1024 * 1024];
+            var timer = System.Diagnostics.Stopwatch.StartNew();
+            int read;
+            while ((read = await file.ReadAsync(block, token).ConfigureAwait(false)) > 0)
+            {
+                sha.AppendData(block, 0, read);
+                if (timer.ElapsedMilliseconds < 200) continue;
+                progress.Report((true, file.Position, Size));
+                timer.Restart();
+            }
+            var hash = sha.GetHashAndReset();
             if (file.Length != Size || !hash.AsSpan().SequenceEqual(Convert.FromHexString(Digest)))
             {
                 if (cached) throw new IOException($"校验失败，请移走损坏的文件后重试。{path}");

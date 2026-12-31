@@ -1,6 +1,6 @@
 #requires -Version 7.4
 # Exercise the real WinUI window with an isolated profile. No downloads or boot.
-param([string]$Sysroot, [string]$Ipa, [string]$Identifier)
+param([string]$Sysroot, [string]$Ipa, [string]$Identifier, [switch]$ExpectUpdate)
 $ErrorActionPreference = 'Stop'
 $repo = (Resolve-Path "$PSScriptRoot/..").Path
 $exe = "$repo/build/Launcher/WSUAP.Launcher.exe"
@@ -11,8 +11,10 @@ $profile = Join-Path $repo "build/launcher-check-$([guid]::NewGuid().ToString('N
 $settings = Join-Path $profile 'Launcher'
 [void][IO.Directory]::CreateDirectory($settings)
 
-function Wait-LauncherElement([string]$name) {
-    $condition = [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::NameProperty, $name)
+function Wait-LauncherElement([string]$name, [switch]$ById) {
+    $property = if ($ById) { [Windows.Automation.AutomationElement]::AutomationIdProperty }
+                else { [Windows.Automation.AutomationElement]::NameProperty }
+    $condition = [Windows.Automation.PropertyCondition]::new($property, $name)
     $deadline = [DateTime]::UtcNow.AddSeconds(30)
     do {
         if ($app.HasExited) { throw "Launcher exited with $($app.ExitCode)" }
@@ -32,6 +34,21 @@ function Invoke-LauncherButton([string]$name) {
     $element.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
 }
 
+function Test-StartupPrompt {
+    if (!$ExpectUpdate) { return }
+    $primary = Wait-LauncherElement 'PrimaryButton' -ById
+    $dialog = [Windows.Automation.TreeWalker]::ControlViewWalker.GetParent($primary)
+    $condition = [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::AutomationIdProperty, 'CloseButton')
+    while ($dialog -and !($later = $dialog.FindFirst([Windows.Automation.TreeScope]::Descendants, $condition))) {
+        $dialog = [Windows.Automation.TreeWalker]::ControlViewWalker.GetParent($dialog)
+    }
+    if (!$later) { throw 'Missing update dismissal button.' }
+    $later.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
+    Start-Sleep -Milliseconds 500
+    [void](Wait-LauncherElement 'InstallUpdate' -ById)
+    Write-Output 'Startup update prompt and deferred installation OK'
+}
+
 function Start-LauncherCheck {
     Start-Process -FilePath $exe -Environment @{ INT_MANAGER_PROFILE = $profile } -PassThru -WindowStyle Hidden
 }
@@ -45,6 +62,7 @@ function Close-LauncherCheck {
 
 $app = Start-LauncherCheck
 try {
+    Test-StartupPrompt
     [void](Wait-LauncherElement '下载 IPSW')
     [void](Wait-LauncherElement '使用已有系统目录')
     Write-Output 'First run OK'
@@ -58,6 +76,7 @@ try {
     }
     Close-LauncherCheck
     $app = Start-LauncherCheck
+    Test-StartupPrompt
     [void](Wait-LauncherElement 'WSUAP · 蓝绿立方')
     Invoke-LauncherButton '更换 Logo'
     Invoke-LauncherButton '笑脸窗口'
@@ -69,14 +88,28 @@ try {
         if ($Ipa) {
             $tool = @('-B', "$repo/iNT/tools/ipa.py", '--library', "$profile/Apps")
             $python = "$repo/iNT/.venv/Scripts/python.exe"
-            & $python @tool install --new-only $Ipa
-            if ($LASTEXITCODE) { throw 'IPA install failed.' }
+            $previous = $env:WSUAP_INSTALL_PROGRESS
+            try {
+                $env:WSUAP_INSTALL_PROGRESS = '1'
+                $result = & $python @tool install --new-only $Ipa 2> "$profile/install.log"
+                if ($LASTEXITCODE -or $result -cne $Identifier) { throw 'IPA install failed.' }
+                $events = Get-Content -LiteralPath "$profile/install.log"
+                foreach ($stage in 'IpaCheck','IpaHash','IpaFiles','IpaPublish') {
+                    if (!($events -match "^WSUAP_PROGRESS $stage ")) { throw "Missing IPA progress for $stage" }
+                }
+                foreach ($stage in 'IpaHash','IpaFiles') {
+                    $last = $events -match "^WSUAP_PROGRESS $stage " | Select-Object -Last 1
+                    if ($last -notmatch "^WSUAP_PROGRESS $stage ([1-9]\d*) \1$") { throw "Incomplete progress for $stage" }
+                }
+                Write-Output 'IPA install progress OK'
+            } finally { $env:WSUAP_INSTALL_PROGRESS = $previous }
             $duplicate = & $python @tool install --new-only $Ipa
             if ($LASTEXITCODE -ne 80 -or $duplicate -cne $Identifier) { throw 'Duplicate detection failed.' }
             & $python @tool install "--expected-id=$Identifier" $Ipa
             if ($LASTEXITCODE) { throw 'IPA update failed.' }
         }
         $app = Start-LauncherCheck
+        Test-StartupPrompt
         $clock = (Wait-LauncherElement '使用兼容时钟').GetCurrentPattern([Windows.Automation.TogglePattern]::Pattern)
         if ($clock.Current.ToggleState -ne 'Off') { throw 'Unexpected default system clock' }
         $clock.Toggle()

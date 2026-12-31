@@ -45,6 +45,7 @@ internal static class Runtime
             RedirectStandardOutput = true, RedirectStandardError = true,
             StandardOutputEncoding = Encoding.UTF8, StandardErrorEncoding = Encoding.UTF8
         };
+        if (status != null) start.Environment["WSUAP_INSTALL_PROGRESS"] = "1";
         foreach (var arg in args) start.ArgumentList.Add(arg);
         using var log = logSession && Environment.GetEnvironmentVariable("INT_LAUNCHER_SESSION_LOG") == "1"
             ? new FileStream(Path.Combine(State, $"system-{DateTime.UtcNow:yyyyMMdd-HHmmssfff}Z.log"),
@@ -67,7 +68,11 @@ internal static class Runtime
                         catch (IOException) { remaining = 0; }
                     }
                 }
-                if (output && (line.StartsWith("正在") || line.Contains(": extracted "))) status?.Invoke(line);
+                if (status != null && line.StartsWith("WSUAP_PROGRESS ", StringComparison.Ordinal))
+                {
+                    status(line);
+                    continue;
+                }
                 buffer.AppendLine(line);
                 if (!(capture && output) && buffer.Length > 4096) buffer.Remove(0, buffer.Length - 4096);
             }
@@ -84,9 +89,9 @@ internal static class Runtime
         return existingAllowed ? "" : result;
     }
 
-    internal static Task<string> Ipa(string library, string[] args, bool detectUpdate = false) =>
+    internal static Task<string> Ipa(string library, string[] args, bool detectUpdate = false, Action<string>? status = null) =>
         Run(Python, ["-B", "-X", "utf8", "iNT/tools/ipa.py", "--library", library, .. args],
-            existingAllowed: detectUpdate, capture: args[0] == "list");
+            status: status, existingAllowed: detectUpdate, capture: args[0] == "list");
 
     internal static Task<string> Shell(string script, string[] args, Action<string>? status = null,
         bool logSession = false) =>

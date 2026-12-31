@@ -17,7 +17,28 @@
   <data name="Update.Content" xml:space="preserve"><value>Update and restart</value></data>
   <data name="FullUpdate" xml:space="preserve"><value>Download version {0} ({1:F1} MiB), verify it and restart? This replaces the launcher and bundled runtime files. Close other instances first.</value></data>
   <data name="LauncherUpdate" xml:space="preserve"><value>Download version {0} ({1:F1} MiB) and restart? Only the launcher in build/Launcher will be updated.</value></data>
-  <data name="Updating" xml:space="preserve"><value>Downloading update… {0}%</value></data>
+  <data name="Connecting" xml:space="preserve"><value>Connecting to Apple…</value></data>
+  <data name="ImageDownload" xml:space="preserve"><value>Downloading IPSW</value></data>
+  <data name="ImageHash" xml:space="preserve"><value>Checking IPSW · SHA-256</value></data>
+  <data name="ImageCheck" xml:space="preserve"><value>Checking the IPSW device and build…</value></data>
+  <data name="ImageFiles" xml:space="preserve"><value>Extracting system files · batches</value></data>
+  <data name="ImageTrust" xml:space="preserve"><value>Extracting the trust cache…</value></data>
+  <data name="ImageCache" xml:space="preserve"><value>Extracting shared cache and frameworks · tasks</value></data>
+  <data name="ImageServices" xml:space="preserve"><value>Adding services and device resources…</value></data>
+  <data name="Extracted" xml:space="preserve"><value>  ·  {0:N0} files extracted</value></data>
+  <data name="ImageVerify" xml:space="preserve"><value>Verifying the system directory…</value></data>
+  <data name="IpaCheck" xml:space="preserve"><value>Checking IPA compatibility…</value></data>
+  <data name="IpaHash" xml:space="preserve"><value>Computing IPA SHA-256</value></data>
+  <data name="IpaFiles" xml:space="preserve"><value>Extracting IPA · files</value></data>
+  <data name="IpaPublish" xml:space="preserve"><value>Saving the app and its icon…</value></data>
+  <data name="IpaInstalled" xml:space="preserve"><value>App installed successfully.</value></data>
+  <data name="LibraryRead" xml:space="preserve"><value>Reading the app library…</value></data>
+  <data name="LibraryIcons" xml:space="preserve"><value>Loading apps</value></data>
+  <data name="Archiving" xml:space="preserve"><value>Archiving the app and its data…</value></data>
+  <data name="Exporting" xml:space="preserve"><value>Compressing logs…</value></data>
+  <data name="NewVersion" xml:space="preserve"><value>Update available</value></data>
+  <data name="Later" xml:space="preserve"><value>Later</value></data>
+  <data name="UpdateDownload" xml:space="preserve"><value>Downloading update</value></data>
   <data name="Verifying" xml:space="preserve"><value>Verifying and unpacking update…</value></data>
   <data name="UpdateError" xml:space="preserve"><value>Update failed.</value></data>
   <data name="Rollback" xml:space="preserve"><value>Update failed. Previous files restored. Details in</value></data>

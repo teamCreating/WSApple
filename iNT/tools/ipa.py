@@ -248,6 +248,13 @@ def install(library, path, *, new_only=False, expected_id=None):
 
 
 def install_archive(library, path, *, new_only=False, expected_id=None, reuse=False):
+    report = os.environ.get("WSUAP_INSTALL_PROGRESS") == "1"
+
+    def progress(stage, completed=0, total=0):
+        if report:
+            print(f"WSUAP_PROGRESS {stage} {completed} {total}", file=sys.stderr, flush=True)
+
+    progress("IpaCheck")
     with zipfile.ZipFile(path) as archive:
         if sum(i.file_size for i in archive.infolist()) > MAX_INSTALL:
             raise ValueError("uncompressed IPA exceeds installation budget")
@@ -266,7 +273,21 @@ def install_archive(library, path, *, new_only=False, expected_id=None, reuse=Fa
             # Hash the same open file that was preflighted. Reopening an
             # unchanged IPA must not rotate the installation or its grants.
             archive.fp.seek(0)
-            digest = hashlib.file_digest(archive.fp, "sha256").hexdigest()
+            if report:
+                length = os.fstat(archive.fp.fileno()).st_size
+                hasher = hashlib.sha256()
+                progress("IpaHash", 0, length)
+                last = 0
+                while chunk := archive.fp.read(1024 * 1024):
+                    hasher.update(chunk)
+                    position = archive.fp.tell()
+                    percent = position * 100 // length
+                    if percent != last:
+                        progress("IpaHash", position, length)
+                        last = percent
+                digest = hasher.hexdigest()
+            else:
+                digest = hashlib.file_digest(archive.fp, "sha256").hexdigest()
             if reuse and os.path.lexists(current):
                 old, installed = installation(home, bundle)
                 if old.get("archive_sha256") == digest and old["executable"] == name:
@@ -280,7 +301,8 @@ def install_archive(library, path, *, new_only=False, expected_id=None, reuse=Fa
             used = set()
             helpers = {}
             total = 0
-            for key in members:
+            progress("IpaFiles", 0, len(members))
+            for index, key in enumerate(members, 1):
                 relative = key.removeprefix(root)
                 parts = [component(p) for p in relative.split("/")]
                 target = stage.joinpath(*parts)
@@ -310,6 +332,8 @@ def install_archive(library, path, *, new_only=False, expected_id=None, reuse=Fa
                         header = source.read(32)
                         dest.write(header)
                         shutil.copyfileobj(source, dest)
+                if report and index * 100 // len(members) != (index - 1) * 100 // len(members):
+                    progress("IpaFiles", index, len(members))
                 if (relative != name and item is members[key] and 32 <= item.file_size <= MAX_IMAGE and len(header) == 32
                         and struct.unpack_from("<II", header) == (upstream.MH_MAGIC_64, upstream.ARM64)
                         and struct.unpack_from("<I", header, 12)[0] == 2  # MH_EXECUTE
@@ -320,6 +344,7 @@ def install_archive(library, path, *, new_only=False, expected_id=None, reuse=Fa
                         continue
                     with target.open("rb") as staged:
                         helpers[helper] = hashlib.file_digest(staged, "sha256").hexdigest()
+            progress("IpaPublish")
             # Reject invalid private service declarations before publishing an update.
             if reuse:
                 ipa_services.private_workers(stage, checked, component, upstream.check_slice)

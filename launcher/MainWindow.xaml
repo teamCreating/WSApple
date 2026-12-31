@@ -160,7 +160,17 @@
    <ScrollViewer MaxHeight="160">
     <InfoBar x:Name="Notice" IsClosable="True" IsOpen="False" AutomationProperties.LiveSetting="Polite"/>
    </ScrollViewer>
-   <ProgressBar x:Name="Progress" Visibility="Collapsed" AutomationProperties.Name="操作进度"/>
+   <StackPanel x:Name="ProgressPanel" Spacing="7" Visibility="Collapsed">
+    <Grid ColumnSpacing="12">
+     <Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+     <TextBlock x:Name="ProgressLabel" TextWrapping="Wrap" Style="{ThemeResource BodyStrongTextBlockStyle}" AutomationProperties.LiveSetting="Polite"/>
+     <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="12" VerticalAlignment="Center">
+      <TextBlock x:Name="ProgressValue" FontWeight="SemiBold"/>
+      <TextBlock x:Name="Elapsed" Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
+     </StackPanel>
+    </Grid>
+    <ProgressBar x:Name="Progress" AutomationProperties.LabeledBy="{Binding ElementName=ProgressLabel}"/>
+   </StackPanel>
    <Button x:Name="Cancel" Visibility="Collapsed" Click="StopDownload" Content="暂停下载"/>
   </StackPanel>
  </Grid>
