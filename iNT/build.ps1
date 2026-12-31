@@ -137,6 +137,9 @@ try {
                 $nativeTest = "build/$architecture/unicorn_native.exe"
                 Invoke-BuildTool $zig cc -target $target -O2 -Wall -Wextra "-Ibuild/$architecture/include" tests/unicorn_native.c "build/$architecture/unicorn.a" -o $nativeTest
                 Invoke-BuildTool "./$nativeTest"
+                $commitTest = "build/$architecture/unicorn_jit_commit.exe"
+                Invoke-BuildTool $zig cc -target $target -O2 -Wall -Wextra "-Ibuild/$architecture/include" tests/unicorn_jit_commit.c "build/$architecture/unicorn.a" -o $commitTest
+                Invoke-BuildTool "./$commitTest"
             }
         }
     }

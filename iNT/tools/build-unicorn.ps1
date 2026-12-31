@@ -52,6 +52,8 @@ if ($Architecture -eq 'x64') {
     $key += " $((Get-FileHash -LiteralPath $revokeExec).Hash)"
     $svcRegisters = "$PSScriptRoot/unicorn/svc-registers.patch"
     $key += " $((Get-FileHash -LiteralPath $svcRegisters).Hash)"
+    $jitCache = "$PSScriptRoot/unicorn/x64-jit-cache.patch"
+    $key += " $((Get-FileHash -LiteralPath $jitCache).Hash)"
     $pairedJumpCache = "$PSScriptRoot/unicorn/paired-jump-cache.patch"
     $key += " $((Get-FileHash -LiteralPath $pairedJumpCache).Hash)"
     if ($ProfileSlots) {
@@ -201,6 +203,9 @@ try {
             git -C $repo apply --cached --whitespace=error -
         if ($LASTEXITCODE) { throw 'Cannot apply x64 native body reuse' }
         Copy-Item -LiteralPath $nativeInclude -Destination $stage
+        (Get-Content -LiteralPath $jitCache -Raw).Replace("`r`n", "`n") |
+            git -C $repo apply --cached --whitespace=error -
+        if ($LASTEXITCODE) { throw 'Cannot configure x64 daemon translation storage' }
     }
     if ($Architecture -eq 'arm64') {
         # Only modify the temporary index. Upstream emits x86 instructions
