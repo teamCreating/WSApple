@@ -106,7 +106,9 @@ public:
         if (q.length) std::memcpy(view->data, data.data(), q.length);
         if (input) for (size_t y = 0; y < q.height; ++y)
             std::memcpy(view->pixels + y * row, pixels.data() + y * stride, row);
-        status = SetEvent(requestEvent()) ? WaitForSingleObject(replyEvent(), 30000) : WAIT_FAILED;
+        // One outstanding call under the mailbox mutex. Hand off to the
+        // worker and enter the reply wait in a single kernel transition.
+        status = SignalObjectAndWait(requestEvent(), replyEvent(), 30000, FALSE);
         if (timing) *timing = {acquired - started, GetTickCount64() - acquired, status};
         if (status != WAIT_OBJECT_0) {
             InterlockedExchange(&view->dead, 1);

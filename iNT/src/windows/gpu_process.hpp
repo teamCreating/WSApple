@@ -15,12 +15,14 @@ inline int runWorker(int argc, wchar_t** argv) {
         Channel channel(handles);
         auto& box = channel.box();
         Broker broker(systemBridgePath(), box);
-        if (!SetEvent(channel.replyEvent())) return 125;
-        while (WaitForSingleObject(channel.requestEvent(), INFINITE) == WAIT_OBJECT_0) {
-            bool quit = box.request.op == stop;
-            box.reply = quit ? Reply{1} : broker.dispatch(box);
-            if (!SetEvent(channel.replyEvent())) return 125;
-            if (quit) return 0;
+        // The first signal completes startup. Subsequent signals publish
+        // the reply before waiting for the next serialized request.
+        while (SignalObjectAndWait(channel.replyEvent(), channel.requestEvent(), INFINITE, FALSE) == WAIT_OBJECT_0) {
+            if (box.request.op == stop) {
+                box.reply = {1};
+                return SetEvent(channel.replyEvent()) ? 0 : 125;
+            }
+            box.reply = broker.dispatch(box);
         }
     } catch (const std::exception& e) { std::fprintf(stderr, "gpu-host: %s\n", e.what()); }
     return 125;

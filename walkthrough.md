@@ -5191,3 +5191,25 @@ Measured the first completed D3D12 paint for each panel sequence on the same hos
 These are single trials. Host memory pressure and background icon loading varied. The final run entered Clock after more icons had loaded. A long interval can include an idle page. The results do not establish minimum FPS or faster interaction in every app. The previous long session had ended in a launchd assertion before this work began. Long-duration stability remains unverified.
 
 Opened Clock, started, stopped and reset the stopwatch, switched tabs and returned home via F8. A horizontal drag did not visibly switch stopwatch faces. No Safari navigation check in this pass. The launcher built in build/LauncherFps while another launcher was using the standard output. Ran the launcher UI test against this build with the isolated test profile. The first cleanup hit the busy guard while the empty library was already visible. Wait for settings to become enabled again. First run, logo persistence, compatibility toggle and library navigation then passed.
+
+## 2026-12-31 08:46:43 +08:00 — Reduce System Mode stalls during display updates
+
+During two long Clock frame intervals (494 and 664 ms), Clock consumed about 484 and 641 ms of CPU time respectively. Published sequences arrived in order throughout the sampled interaction windows. The pauses point to work before publication. The compositor also repeatedly polled port sets and periodically lost resident pages during steady animation.
+
+- Retain stable port map node addresses in ordered port sets and check live queue state on each probe. Remove memberships before moving receive rights or extracting nodes. Skip the failed single-port tree search when a receive-cache miss names a set.
+- Combine signaling and waiting on each side of the serialized Windows GPU mailbox with SignalObjectAndWait. Keep the existing timeout, failure handling and explicit shutdown acknowledgement.
+- Treat successful scanout as activity for the current two-second working-set sample. This avoids trimming the compositor while it waits on GPU work. Quiet intervals still allow trimming. Windows can still reclaim memory. The tradeoff is more resident memory during interaction.
+
+Rebuilt the x64 host and launched through the WinUI launcher on the existing 390 × 844 @3x profile, Intel Arc 130T D3D12, divisor 3. Counted completed host paints once per new panel sequence using QPC. Each Clock round alternated Alarms and Stopwatch six times with a running stopwatch and 3.5 seconds between taps. These windows include idle time. They measure host paint cadence, without measuring physical refresh or input latency.
+
+| Clock rounds | Paints / seconds | FPS | Median interval | P95 | P99 | Maximum | Intervals over 250 ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Before, two warm rounds | 309 / 44.305 | 6.97 | 128.8 ms | 292.0 ms | 384.5 ms | 664.4 ms | 28 / 307 (9.1%) |
+| After, four warm rounds | 662 / 88.846 | 7.45 | 119.2 ms | 286.7 ms | 407.3 ms | 592.2 ms | 45 / 658 (6.8%) |
+| After, all six rounds | 885 / 133.72 | 6.62 | 130.0 ms | 345.7 ms | 490.2 ms | 592.2 ms | 102 / 879 (11.6%) |
+
+The first two post-launch rounds reached 5.01 and 4.93 FPS with background icon processing active. There was no matching early baseline. Warm rounds reached 7.03, 7.28, 7.84 and 7.66 FPS. Warm P99 worsened and occasional long stalls remain. Separate trials of preferred CPU sets were inconclusive, so no scheduling overrides were retained.
+
+In separate 25-second steady stopwatch windows both builds painted 250 frames (10 FPS). P95 changed from 113.3 to 115.1 ms and maximum from 131.2 to 120.2 ms. Backboardd page faults (soft and hard combined) fell from 13,037 to 135. Its working set previously fell from 95.3 to 14.1 MiB and remained near 115 MiB in the new sample.
+
+Passed trust_ports, native-memory, system_gpu, system_gpu_panel, 19 boot tests and 90 Phase5A tests. Added tests for multi-set move and destruction and the activity sample reset. Verified Clock tab changes and stopwatch start, stop and reset. Restored the inactive 12-minute timer selection and left the launcher session running. Safari and long-session stability were not retested.

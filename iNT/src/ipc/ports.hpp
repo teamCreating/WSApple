@@ -260,8 +260,15 @@ class Ports {
     uint32_t listener = 0, peer = 0, answer = 0;
     std::string bundleIdentifier;
     // A receive right can belong to several run loop modes. The queues stay
-    // on the member ports, and a set names the ones eligible for a receive.
-    std::map<uint32_t, std::vector<uint32_t>> sets;
+    // on the member ports. The map nodes are stable and leaveSets runs
+    // before moving a receive right or extracting a port. Keep membership
+    // ordered, but avoid looking up every member on each scheduler probe.
+    struct SetMember {
+        uint32_t name;
+        const Port* port;
+        bool operator==(uint32_t other) const { return name == other; }
+    };
+    std::map<uint32_t, std::vector<SetMember>> sets;
     std::map<uint32_t, std::optional<uint64_t>> timers;
     std::map<uint32_t, uint32_t> sendOnce;
     std::map<uint32_t, uint32_t> deadNames;
@@ -358,7 +365,8 @@ class Ports {
         constexpr uint32_t alreadyInSet = 11, notInSet = 12;
         bool insert = number == M__kernelrpc_mach_port_insert_member_trap;
         bool move = number == M__kernelrpc_mach_port_move_member_trap;
-        if (!canReceive(member)) return insert && (sets.contains(member) || ports.contains(member))
+        auto node = ports.find(member);
+        if (node == ports.end() || node->second.transit) return insert && (sets.contains(member) || node != ports.end())
             ? invalidRight : invalidName;
         if (move && !set) return leaveSets(member) ? success : notInSet;
         auto found = sets.find(set);
@@ -367,7 +375,7 @@ class Ports {
         if (move) leaveSets(member);
         else if (!insert) return std::erase(list, member) ? success : notInSet;
         else if (std::find(list.begin(), list.end(), member) != list.end()) return alreadyInSet;
-        list.push_back(member);
+        list.push_back({member, &node->second});
         return success;
     }
     bool readyQueue(const Port& port) const {
@@ -391,9 +399,9 @@ class Ports {
         }
         return &node->second;
     }
-    uint32_t readyMember(const std::vector<uint32_t>& members) const {
-        for (auto member : members)
-            if (auto port = receivePort(member); port && readyQueue(*port)) return member;
+    uint32_t readyMember(const std::vector<SetMember>& members) const {
+        for (const auto& member : members)
+            if (readyQueue(*member.port)) return member.name;
         return 0;
     }
     uint32_t readyPort(uint32_t name) const {
@@ -404,13 +412,20 @@ class Ports {
     enum class ReceiveState { invalid, empty, ready };
     ReceiveState receiveState(uint64_t name) const {
         if (name > UINT32_MAX) return ReceiveState::invalid;
-        if (auto port = receivePort(uint32_t(name))) {
+        // Port sets never populate receiveNodes. Avoid a failed port tree
+        // lookup on every poll of a set, while preserving single-port hits.
+        auto key = uint32_t(name);
+        auto* node = receiveSlot(key);
+        if ((!node || node->first != key) && !sets.empty()) {
+            auto set = sets.find(key);
+            if (set != sets.end())
+                return readyMember(set->second) ? ReceiveState::ready : ReceiveState::empty;
+        }
+        if (auto port = receivePort(key)) {
             if (port->transit) return ReceiveState::invalid;
             return readyQueue(*port) ? ReceiveState::ready : ReceiveState::empty;
         }
-        auto set = sets.find(uint32_t(name));
-        if (set == sets.end()) return ReceiveState::invalid;
-        return readyMember(set->second) ? ReceiveState::ready : ReceiveState::empty;
+        return ReceiveState::invalid;
     }
     void fetchSharedHead(uint32_t member) {
         const auto& port = ports.at(member);

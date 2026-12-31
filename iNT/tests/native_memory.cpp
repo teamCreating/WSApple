@@ -4822,6 +4822,9 @@ int main(int argc, char** argv) {
         now = worker.nextSample;
         require(!worker.idle(now, 2'000'100));
         require(worker.idle(worker.nextSample, 2'000'101));
+        worker.presented = true;
+        require(!worker.idle(worker.nextSample, 2'000'101));
+        require(worker.idle(worker.nextSample, 2'000'101));
         worker.nextTrim = now + std::chrono::seconds(30);
         require(!worker.idle(worker.nextSample, 2'000'101));
         require(worker.idle(worker.nextTrim, 2'000'102));

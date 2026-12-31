@@ -250,11 +250,15 @@ struct IdleWorkingSet {
     using Clock = std::chrono::steady_clock;
     Clock::time_point nextSample{}, nextTrim{};
     uint64_t previousTicks = 0;
-    bool sampled = false;
+    bool sampled = false, presented = false;
     BootRole role = BootRole::ordinary;
 
     bool idle(Clock::time_point now, uint64_t ticks) {
-        const bool quiet = sampled && ticks >= previousTicks && ticks - previousTicks < 2'000'000;
+        // A compositor waiting on the GPU can use little CPU even during
+        // continuous interaction. Only an interval without a published
+        // frame can be a candidate for an explicit working-set trim.
+        const bool quiet = !std::exchange(presented, false) && sampled &&
+                           ticks >= previousTicks && ticks - previousTicks < 2'000'000;
         previousTicks = ticks; // kernel + user CPU in 100 ns units
         sampled = true;
         nextSample = now + std::chrono::seconds(2);

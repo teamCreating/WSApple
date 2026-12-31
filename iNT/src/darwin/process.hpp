@@ -5243,11 +5243,12 @@ public:
                             version = paths.systemAuditVersion](uint32_t previous, uint32_t token) {
                             return panel->clear(pid, version, previous, token);
                         };
-                        ports.kernel.scanout = [panel = children->panel, pid = ports.selfPid,
+                        ports.kernel.scanout = [this, panel = children->panel, pid = ports.selfPid,
                             version = paths.systemAuditVersion, log = ports.trace]
                             (Frame frame, uint32_t token, uint32_t surface) {
                             system_process::BootPanel::Stamp stamp{pid, version, token, surface, 0};
                             if (!panel->publish(frame, stamp)) return false;
+                            idleWorkingSet.presented = true;
                             if (log) std::fprintf(stderr, "\nsystem-scanout pid=%u version=%u token=%u surface=%u "
                                 "size=%ux%u sequence=%u\n", pid, version, token, surface,
                                 frame.width, frame.height, stamp.sequence);
