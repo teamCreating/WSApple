@@ -55,6 +55,29 @@ static void boundaries(unsigned page) {
     OK(uc_close(uc));
 }
 
+static void stack_restart(unsigned page) {
+    // All three target the first byte of an initially missing page.
+    const uint64_t next = DATA + page;
+    const struct { uint32_t insn; uint64_t before, after; } cases[] = {
+        {0xa9bf7bfd, next + 16, next},      // stp x29,x30,[sp,#-16]!
+        {0xa8817bfd, next, next + 16},      // stp x29,x30,[sp],#16
+        {0xa9017bfd, next - 16, next - 16}, // stp x29,x30,[sp,#16]
+    };
+    for (unsigned i = 0; i < sizeof cases / sizeof *cases; ++i) {
+        uc_engine *uc = open_engine(page, &cases[i].insn, sizeof cases[i].insn);
+        put(uc, UC_ARM64_REG_X29, pair[0]);
+        put(uc, UC_ARM64_REG_X30, pair[1]);
+        put(uc, UC_ARM64_REG_SP, cases[i].before);
+        REQUIRE(uc_emu_start(uc, CODE, CODE + 4, 0, 0) == UC_ERR_WRITE_UNMAPPED);
+        REQUIRE(get(uc, UC_ARM64_REG_SP) == cases[i].before && get(uc, UC_ARM64_REG_PC) == CODE);
+        OK(uc_mem_map(uc, next, page, UC_PROT_READ | UC_PROT_WRITE));
+        OK(uc_emu_start(uc, CODE, CODE + 4, 0, 0));
+        REQUIRE(get(uc, UC_ARM64_REG_SP) == cases[i].after && get(uc, UC_ARM64_REG_PC) == CODE + 4);
+        REQUIRE(word(uc, next) == pair[0] && word(uc, next + 8) == pair[1]);
+        OK(uc_close(uc));
+    }
+}
+
 static void observe(uc_engine *uc, uc_mem_type type, uint64_t addr, int size,
                     int64_t value, void *ctx) {
     (void)uc;
@@ -191,6 +214,7 @@ int main(int argc, char **argv) {
     if (!bench) {
         for (unsigned page = 4096; page <= 16384; page *= 4) {
             boundaries(page);
+            stack_restart(page);
             callbacks(page);
             rewrite(page);
         }

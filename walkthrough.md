@@ -5461,3 +5461,20 @@ Reproduce with PowerShell 7 from the repository root. A is the load-only 5c0f721
 | Stack | 6.236 | 7.060 | −7.39% | 0/12 |
 
 The stack case regressed in every pair. Keep this version experimental and evaluate retaining the scalar path for stores with SP writeback.
+
+## 2026-12-31 22:28:52 +08:00 CPU6 keep scalar stores for SP writeback
+
+The first store trial (727de74) regressed in every stack pair. Retain the original scalar translation for STP with a pre- or post-indexed SP and preserve the load selection from 5c0f721. A store using SP as an ordinary base without writeback remains eligible. No changes to the MMIO helper or host memory protections were required.
+
+Added pre-indexed, post-indexed and offset SP tests. Each starts on a missing page, checks that SP and PC were preserved, maps the page, retries, and checks both words, SP and PC. They passed on 4 and 16 KiB pages for the load-only baseline and both store builds. The candidate also passed the original store checks, including MMIO register replacement and executable page invalidation, and the load, budget, shared TLB, store exit and indirect branch regressions.
+
+Rebuild A with `-PairedLoads` and B with `-PairedStores` and repeat the PowerShell recipe above. The same 5c0f721 A archive and the new B archive (`738FD3DBE5B0D29A0F489E35549285C9CAC3E71D8C110CE78617D1D5E46F0D6B`) ran 12 alternating pairs under the shared timing mutex. [Raw measurements](docs/ios-unicorn-pair-store-sp-5c0f721.csv) use the same five-batch median and operation definitions as the first trial.
+
+| Operation | A cycles | B cycles | Median within-pair decrease | B wins |
+|---|---:|---:|---:|---:|
+| STP | 4.026 | 2.341 | 39.95% | 12/12 |
+| STNP | 3.955 | 2.473 | 39.44% | 12/12 |
+| Copy | 6.188 | 4.820 | 24.97% | 12/12 |
+| Stack | 7.367 | 7.409 | −2.03% | 5/12 |
+
+The stack case now exercises the same scalar STP and paired LDP paths on both sides. The stack control still measured a 2.03% median paired slowdown with five wins in 12 runs. Its cause remains undetermined. The benchmark does not establish a whole-application improvement.

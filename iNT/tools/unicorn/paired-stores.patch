@@ -39,7 +39,7 @@ index 3f1d884..b31721b 100644
  DEF(iuwp_ldp_le, 2, 1, 1,
      TCG_OPF_CALL_CLOBBER | TCG_OPF_SIDE_EFFECTS | TCG_OPF_64BIT)
 diff --git a/qemu/target/arm/translate-a64.c b/qemu/target/arm/translate-a64.c
-index 9abb874..f7e88e4 100644
+index 9abb874..f449188 100644
 --- a/qemu/target/arm/translate-a64.c
 +++ b/qemu/target/arm/translate-a64.c
 @@ -2995,13 +2995,19 @@ static void disas_ldst_pair(DisasContext *s, uint32_t insn)
@@ -48,10 +48,10 @@ index 9abb874..f7e88e4 100644
 -        /* Install the pair only for little-endian, ordinary GPR loads
 -         * with independent results. Keep the common writeback below. */
 -        if (is_load && size == 3 && !is_signed && !s->be_data &&
-+        /* Keep hooked, aliased writeback and special operands on the
-+         * original scalar path. Base updates still follow both accesses. */
++        /* Keep SP writeback and overlapping store writeback on the
++         * scalar path. Preserve the existing load eligibility. */
 +        if (size == 3 && !is_signed && !s->be_data &&
-+            (!wback || (rn != rt && rn != rt2)) &&
++            (is_load || !wback || (rn != 31 && rn != rt && rn != rt2)) &&
              rt != rt2 && rt != 31 && rt2 != 31 &&
              s->uc->iuwp_cache_end > s->uc->iuwp_cache_base &&
              s->uc->iuwp_local_stop && !s->uc->no_exit_request &&
