@@ -5468,11 +5468,99 @@ Built the Windows host, OpenVINO plug-in and both guest bridges with the NPU bui
 
 Added regression cases for model pairing, output order, schema mismatch and unsigned dequantization. Deferred all test runs, guest startup and hardware inference. Actual service selection, detector execution, precision and speed remain unverified. The bridge covers eligible MLModel predictions only. Direct private ANE requests, Apple HWX programs and the dynamic text recognition stage remain outside this implementation.
 
+## 2026-12-31 22:13:49 +08:00 — CPU 6, share one x64 software TLB check across A64 load pairs
+
+Added an opt-in `-PairedLoads` patch to the Windows x64 Unicorn build. Ordinary little-endian 64-bit GPR LDP and LDNP with distinct nonzero destinations can use the pair operation in the locally stopped, cache-configured iOS runner. The generated code selects the TLB entry with the starting address and compares the page of the final byte against its read tag. A hit performs two ordered 8-byte loads. A miss uses the original helper twice with the original access widths and guest restore PC. Both calls test for a local exit before publishing either register. Writeback remains in the A64 front end. Vector, signed, zero-register, hooked and cache-free cases retain the regular path. Stores are unchanged. An earlier alignment-only check made +8 loads take about 156 thread cycles per pair. It was replaced with the full 16-byte page-span check before the formal comparison.
+
+On 94d840c, build A using `./iNT/tools/build-unicorn.ps1 -Output ./build/a/unicorn.a` and B using `./iNT/tools/build-unicorn.ps1 -PairedLoads -Output ./build/b/unicorn.a`. Run `./iNT/tests/unicorn_pair_load.ps1 -Baseline ./build/a/unicorn.a -Candidate ./build/b/unicorn.a` from PowerShell 7. The measured x64 archives had SHA-256 prefixes 522CD3005F6D933C and 988FA0A24840A270. Each process checks the sums of both destinations after eight pairs per loop for 100,000 loops. After a warmup, take the median of five batches, then the median across 12 alternating AB/BA pairs. Thread cycles include the accumulator and loop instructions. The raw samples are in [the comparison CSV](docs/ios-unicorn-pair-load-94d840c.csv).
+
+| Case | A cycles/pair | B cycles/pair | Median within-pair decrease | B wins |
+|---|---:|---:|---:|---:|
+| LDP | 5.520 | 3.671 | 30.05% | 12/12 |
+| LDNP | 5.525 | 3.766 | 29.99% | 12/12 |
+| LDP at offset 8 | 5.287 | 3.687 | 31.40% | 12/12 |
+
+Both archives passed 4 and 16 KiB page checks with a virtual TLB, disjoint code and data, regular and unaligned pairs, a missing or read-protected second page, register and PC preservation on failure, recovery after restoring permissions, base aliasing, ordered hooks and an MMIO stop during the first read. The candidate also passed unicorn_budget, unicorn_shared_tlb, unicorn_store_exit and unicorn_indirect. No whole-application timing was taken.
+
+The normal permission tests follow `Engine::protect` in `engines/ios/unicorn.cpp`, which flushes the TLB with a shared cache. Run `./iNT/build/cpu6/A.exe --unflushed` and `./iNT/build/cpu6/B.exe --unflushed` separately for the physical-mapping negative control without a cache. Both returned 3 on this machine. After warming a pair across a page boundary and changing the second page from all access to write-only, both could still read the previous second word on both page sizes until a TLB flush. Both then reported UC_ERR_READ_PROT. This existing issue in the cache-free path needs a separate permission-invalidation fix. The pair optimization is disabled on that path.
+
+## 2026-12-31 22:25:31 +08:00 CPU6 paired GPR stores on Windows x64
+
+Added the optional `-PairedStores` experiment on top of `-PairedLoads`. The default build remains unchanged. For independent, nonzero 64-bit little-endian GPR sources with no writeback overlap, the local cached iOS runner can check one full write tag for the 16-byte span and issue two ordered 8-byte stores on an ordinary RAM hit. This is not an atomic 16-byte write. The existing A64 front end performs writeback after both stores. Hooks, other register classes, special operands, nonlocal runners and missing cache configuration retain scalar stores.
+
+A miss, a dirty tracking flag or a page crossing uses the original single-store helper twice with the same restore PC. Each call checks for exit before proceeding. An initial implementation saved the high source before calling the first helper, which failed when a first-word MMIO callback replaced that register. The final helper receives the guest register number and reads its value after the first write. Both A and B passed the new callback regression on 4 and 16 KiB pages. They also passed partial writes on missing or protected second pages, first-page protection, permission restoration with explicit TLB flushes, unaligned pairs, hook ordering, MMIO stop after the first word, executable-page rewriting with no manual TB invalidation, copy and stack checks. B passed unicorn_pair_load, unicorn_budget, unicorn_shared_tlb, unicorn_store_exit and unicorn_indirect. No host protection changes were made.
+
+Reproduce with PowerShell 7 from the repository root. A is the load-only 5c0f721 baseline, B adds paired stores. Archive SHA-256 values were `988FA0A24840A270ADEB8A20B8C6302857051CF415466E7CF583EA29AED8BF56` and `F9784E5BC511CA2E0DBA51122B83F0489CBCE41C95F48FE99F36205EFD3E7791`.
+
+```powershell
+./iNT/tools/build-unicorn.ps1 -Architecture x64 -PairedLoads -Output ./build/a/unicorn.a
+./iNT/tools/build-unicorn.ps1 -Architecture x64 -PairedStores -Output ./build/b/unicorn.a
+./iNT/tests/unicorn_pair_load.ps1 -Stores -Baseline ./build/a/unicorn.a -Candidate ./build/b/unicorn.a
+```
+
+[Raw store measurements](docs/ios-unicorn-pair-store-5c0f721.csv) contain 12 alternating AB/BA runs under the shared timing mutex. Each process warms up once per case and measures five batches of 100,000 loops with eight operations per loop. Values are medians of the per-process medians in thread cycles per operation. Decreases use the median of 100 × (1 − B/A) over the paired runs. Copy counts one LDP plus one STP per 16 bytes, cycling over a 128-byte working set. Stack counts one pre-indexed STP plus one post-indexed LDP on the same stack slot. These are hot-loop results only.
+
+| Operation | A cycles | B cycles | Median within-pair decrease | B wins |
+|---|---:|---:|---:|---:|
+| STP | 3.399 | 2.018 | 40.05% | 12/12 |
+| STNP | 3.209 | 1.957 | 40.05% | 12/12 |
+| Copy | 5.185 | 4.078 | 24.03% | 12/12 |
+| Stack | 6.236 | 7.060 | −7.39% | 0/12 |
+
+The stack case regressed in every pair. Keep this version experimental and evaluate retaining the scalar path for stores with SP writeback.
+
+## 2026-12-31 22:25:41 +08:00 | Phase 5A Perf 4
+
+Reserved the guest range and full guest budget up front for eligible private zero-filled read/write mmap and Mach allocations of at least 256 KiB. The translated backend with a virtual TLB maps up to four neighbouring guest pages on CPU access, syscall copies or memory-entry capture. Boundaries, holes, protections and existing backing limit each run. Zero advice skips untouched pages. Fixed, shared, permanent, purgeable and initialized mappings retain their prior handling.
+
+Compared this branch with 94d840c in separate x64 release builds on Windows. Each 24C69 run used a fresh copy of the same stopped data volume with 9,357 live owner records rebound, 192 slots, idle exit, clock divisor 3, network off and a 390x844@3 GPU window. Used the first launchd clock and the 64th metric-spawn timestamp, converted from guest ticks. Took the first host sample at or beyond that launch and closed the window about three seconds later. Both runs exited cleanly. This single pair measures early startup only. All 39 ARM64 runtime tests passed on both builds.
+
+A then B reached the marker in 24.344 and 21.639 seconds. Both samples had 64 spawns and 47 live hosts. Aggregate private commit was 4,440.66 and 3,973.24 MiB respectively. This is a 467.42 MiB reduction in this pair. Scheduling and page-touch differences can influence the result.
+
+Built tests/system/anonymous_commit.c like arenas.c with the Darwin linker and libSystem.tbd. Ran tests/anonymous_commit.py with baseline, candidate, sysroot and guest arguments in ABBA order. A 32 MiB mmap and 32 MiB Mach allocation together raised private commit by 64.91 MiB versus 0.78 MiB at reservation, about 65 versus 1.63 to 1.70 MiB at 1% touched, and 65 versus 17.26 to 17.38 MiB at 25%. Fully touched memory cost 66.18 MiB versus about 65 MiB eager. After unmapping, about 2 MiB remained above the initial sample versus 1.12 to 1.74 MiB eager. The guest verified zero fill, protection changes, written bytes, partial unmapping and fixed replacement. Dense workloads pay extra mapping overhead.
+
+## 2026-12-31 22:28:52 +08:00 CPU6 keep scalar stores for SP writeback
+
+The first store trial (727de74) regressed in every stack pair. Retain the original scalar translation for STP with a pre- or post-indexed SP and preserve the load selection from 5c0f721. A store using SP as an ordinary base without writeback remains eligible. No changes to the MMIO helper or host memory protections were required.
+
+Added pre-indexed, post-indexed and offset SP tests. Each starts on a missing page, checks that SP and PC were preserved, maps the page, retries, and checks both words, SP and PC. They passed on 4 and 16 KiB pages for the load-only baseline and both store builds. The candidate also passed the original store checks, including MMIO register replacement and executable page invalidation, and the load, budget, shared TLB, store exit and indirect branch regressions.
+
+Rebuild A with `-PairedLoads` and B with `-PairedStores` and repeat the PowerShell recipe above. The same 5c0f721 A archive and the new B archive (`738FD3DBE5B0D29A0F489E35549285C9CAC3E71D8C110CE78617D1D5E46F0D6B`) ran 12 alternating pairs under the shared timing mutex. [Raw measurements](docs/ios-unicorn-pair-store-sp-5c0f721.csv) use the same five-batch median and operation definitions as the first trial.
+
+| Operation | A cycles | B cycles | Median within-pair decrease | B wins |
+|---|---:|---:|---:|---:|
+| STP | 4.026 | 2.341 | 39.95% | 12/12 |
+| STNP | 3.955 | 2.473 | 39.44% | 12/12 |
+| Copy | 6.188 | 4.820 | 24.97% | 12/12 |
+| Stack | 7.367 | 7.409 | −2.03% | 5/12 |
+
+The stack case now exercises the same scalar STP and paired LDP paths on both sides. The stack control still measured a 2.03% median paired slowdown with five wins in 12 runs. Its cause remains undetermined. The benchmark does not establish a whole-application improvement.
+
+## 2026-12-31 22:53:53 +08:00 — Integrate the opt-in x64 pair implementation through 0d1f7e6
+
+Preserved the main branch anonymous-memory changes and appended the three CPU 6 experiment records. The retained switches are -PairedLoads and -PairedStores. Stores require the shared load infrastructure. Both are off by default, including normal host builds. SP writeback stores stay scalar. The later profiling and displacement experiments remain on their original branch.
+
 ## 2026-12-31 23:00:13 UTC+08:00 · Launcher developer mode
 
 Added an opt-in, localized developer dialog with System, Apps and Diagnostics sections. Save validated per-profile options atomically, keep edits inactive when disabled, and show both network policies on the launcher while enabled. Build fresh argument lists and child-only environment overrides for each launch. Isolate the full service volume, enforce real-time networking, and keep the normal compatibility clock and launch defaults when disabled. Record opt-in traces with bounded session logs and export the latest app and system logs separately.
 
 The x64 launcher built with zero warnings and errors. Tested settings persistence, reset, disabled defaults, malformed values, argument and environment mapping, network clock constraints, and ZIP contents. Exercised all three tabs in an isolated WinUI profile and confirmed save, restart, disable and reset. Launched TapLamp at 390x844@1 and verified the actual service trace, disabled clipboard and notifyd, and window arguments. First run, logo persistence, hardware rescan, IPA installation, update and archive checks passed. Did not cold boot the full system, connect a guest to an external network or benchmark acceleration.
+
+## 2026-12-31 23:01:00 +08:00 — Enable x64 paired accesses and bring over dispatch tests
+
+This supersedes the previous opt-in setting. Both the normal host build and the standalone Unicorn build enable paired loads and stores on x64. Use `-PairedStores:$false` for loads alone or `-PairedLoads:$false` for the scalar baseline. Both switches affect the archive cache key. Stores depend on the load patch for the page-span check. ARM64 builds keep their previous paths. The CPU 6 implementation ends at 0d1f7e6, including the scalar SP writeback guard. The normal x64 `-Test` path now runs both pair regression programs in every mode.
+
+Selected only the CPU 5 tests and diagnostics from 7104e91. The ring tests and slot accounting check the existing two-way jump cache. The optional `-ProfileSlots` archive requires a separate x64 `-Output` and the test link adapter. For coverage, link it with `iNT/tests/build-dispatch-guests.ps1 -ProfileBudget` and run `unicorn_guest_coverage.py`. Normalize CRLF on a temporary copy before applying the budget patch. No diagnostic counters were added to the production host. The cycle runner records logical CPU affinity and alternates the process order.
+
+The default build passed ten native tests covering budgets, launchd, both SVC paths, shared TLB, store exits, comparisons, indirect branches and paired loads and stores. Load-only and scalar builds passed the indirect and both pair tests. The BR/RET phase and ring checks passed. Foundation and headless TapLamp passed slot accounting, including the TapLamp pixel assertion. The cycle runner completed two pairs each on logical CPUs 10 and 6 for System and Foundation. These were functional checks only. The standard x64 engine also passed Foundation, Dispatch, System and TapLamp without the diagnostic adapter. No full system boot was measured.
+
+Only this log overlaps the Perf 2–5 worktrees by path. The production and diagnostic patch sequences both applied with the Perf 5 hotpaths patch in isolated indices. The temporary guest budget patch applied against all four engine copies. The Perf 4 changes already present in main are preserved.
+
+## 2027-01-01 02:02:13 UTC+08:00 · HomeKit metadata on first launch
+
+Seven homed workers in the local widget-logs9 capture reached the same HomeKitDaemon trap at image offset 0x124b090 after both current and built-in HAP metadata resolved to nil. The dyld cache provides the implementation. The separate plain-metadata.config resource was missing from the extracted system root. Include the original resource in the Phase 5A manifest and in full or targeted service extraction when the firmware supplies the HomeKit daemon.
+
+Verified with a temporary ARM64 guest calling HMDHAPMetadata.makeBuiltin against the original D27AP 24C69 framework in an isolated root with writable temporary storage. Without the resource it returned nil (exit 3). Adding only the original OS file returned an instance (exit 0). Running phase5a_services.py with --launch-daemon com.apple.homed against the matching IPSW restored the missing resource and the guest passed again. Existing roots need this refresh. Passed 30 firmware and 91 Phase 5A offline tests. No full boot or daemon lifetime measurement was performed.
 
 ## 2027-01-01 02:02:22 UTC+08:00 · Rotate x64 translation cache regions
 
@@ -5496,12 +5584,6 @@ The headless IPC build defines its own Input enum. It lacked the PartialEq imple
 
 The Release IPC suite passed all 55 tests both with and without default features. All 49 Phase 3 bridge tests passed with the headless dependency.
 
-## 2027-01-01 02:10:00 UTC+08:00 · Reuse generated x64 integer bodies across system workers
-
-Added an optional single-producer native body store in an anonymous Windows section. Direct boot workers inherit only a read-only handle. The engine checks the guest words, PC, flags, local exit and instrumentation after normal fetch and decode. It copies only eligible integer bodies before the direct jump, rejecting RIP-relative constants and generating the poll, branch and return locally. Immutable slots use release/acquire publication and last only for the boot session. See iNT/docs/TESTING.md for the host switch and coverage.
-
-An initial poll overflow exposed a missing constant pool for far calls. The reader now creates and finalizes its own pool. Built the pinned x64 archive. A separate Windows reader verified three first-pass hits including BL, two after changing one word, zero with a code hook, read-only access, linked execution, budget stops and execute revocation. Regions, budget, indirect, SVC, SVC result and shared TLB also passed. No full-boot hit rate or speedup inferred. The feature stays off by default.
-
 ## 2027-01-01 02:08:27 UTC+08:00 · Optional dyld startup history for translated iOS processes
 
 Added opt-in recording and precompilation to the Windows x64 host. Sample the existing startup budget polls and atomically publish up to 128 distinct offsets per executable. Check the current loader's SHA-256, executable UUID, file length, checksum, bounds, alignment and instruction sections before requesting any translation. No guest or host code is stored. Pass the two directory settings through the host worker environment only. Skip service-policy images where code hooks can be added after load.
@@ -5520,11 +5602,11 @@ Separately recorded original xpcproxy, lsd and installd from 24C69 without a sys
 
 The feature remains disabled by default. Full System Mode boot and worker propagation were not exercised.
 
-## 2027-01-01 02:02:13 UTC+08:00 · HomeKit metadata on first launch
+## 2027-01-01 02:10:00 UTC+08:00 · Reuse generated x64 integer bodies across system workers
 
-Seven homed workers in the local widget-logs9 capture reached the same HomeKitDaemon trap at image offset 0x124b090 after both current and built-in HAP metadata resolved to nil. The dyld cache provides the implementation. The separate plain-metadata.config resource was missing from the extracted system root. Include the original resource in the Phase 5A manifest and in full or targeted service extraction when the firmware supplies the HomeKit daemon.
+Added an optional single-producer native body store in an anonymous Windows section. Direct boot workers inherit only a read-only handle. The engine checks the guest words, PC, flags, local exit and instrumentation after normal fetch and decode. It copies only eligible integer bodies before the direct jump, rejecting RIP-relative constants and generating the poll, branch and return locally. Immutable slots use release/acquire publication and last only for the boot session. See iNT/docs/TESTING.md for the host switch and coverage.
 
-Verified with a temporary ARM64 guest calling HMDHAPMetadata.makeBuiltin against the original D27AP 24C69 framework in an isolated root with writable temporary storage. Without the resource it returned nil (exit 3). Adding only the original OS file returned an instance (exit 0). Running phase5a_services.py with --launch-daemon com.apple.homed against the matching IPSW restored the missing resource and the guest passed again. Existing roots need this refresh. Passed 30 firmware and 91 Phase 5A offline tests. No full boot or daemon lifetime measurement was performed.
+An initial poll overflow exposed a missing constant pool for far calls. The reader now creates and finalizes its own pool. Built the pinned x64 archive. A separate Windows reader verified three first-pass hits including BL, two after changing one word, zero with a code hook, read-only access, linked execution, budget stops and execute revocation. Regions, budget, indirect, SVC, SVC result and shared TLB also passed. No full-boot hit rate or speedup inferred. The feature stays off by default.
 
 ## 2027-01-01 02:12:05 UTC+08:00 · Protected per-thread Mach exception ports
 
@@ -5558,8 +5640,19 @@ Local evidence is in .local/dec-replay/phase5a.json and routes.json. The latter 
 
 Quick, the x64 iNT build and offline regression, 55 IPC tests, 49 bridge tests, C ABI interoperability, 93 collector tests, 23 wait analysis tests and 30 firmware tests passed. The offline suite skipped eight sysroot-dependent network checks, four external IPA checks and the clipboard check blocked by CreateWindowStationW error 183. Three additional 24C69 dyld tests passed with required precompilation, including isolated xpcproxy, lsd and installd launches. Each of those three prepared 128 blocks. The separate dispatch test prepared 500 blocks over four fresh processes.
 
+## 2027-01-01 02:31:11 UTC+08:00 · Merge npu into main
+
+- Integrated local npu (5a63030) with main (65cd488), preserving both branches' unpublished commits and the complete walkthrough history.
+- Kept NPU packaging alongside the existing paired load and store switches. Included both sets of Unicorn patches in archive invalidation and build order so changes to either branch's inputs trigger a rebuild. Kept both regression suites in the x64 test path.
+- Verified paired accesses, cache rotation, native body reuse, six Core ML tests and ARM64 inference on Intel AI Boost. The launcher build, support and developer checks and 30 Phase 5A service tests passed.
+- The broader x64 test run skipped the Win32 clipboard check after CreateWindowStationW returned 183. The in-memory adapter passed. Zig exited with code 5 during the desktop input build, which compiled and passed when the remaining checks resumed from that step.
+
 ## 2027-01-01 02:37:55 UTC+08:00 — Preserve Class C on protected boot-volume creates
 
 The 24C69 full-service trace recorded 1,080 unsupported Class C creates by lsd across 21.75 seconds. In the no-passcode guest session, C and D are both accessible. Store the requested class with the volume file identity on creation, retain it through rename and reopen, and use the same metadata for fcntl and getattrlist. This models guest metadata only. Raw access, unsupported classes and class changes still fail. The owner flag requires snapshot format 9 only when C is present. Older snapshots continue to imply D.
 
 Release x64 compiled. SystemRoot boot data, identity, and real-submission-required tests passed. The next fresh 24C69 run recorded two successful /var/mobile/tmp/ls-* creates with zero such failures through the application scan. The first installd RPC still took 11.620 s queued and 2.245 s in the receiver. Added persistence tests for the version transition and invalid legacy flags for the integrated native run.
+
+## 2027-01-01 02:38:24 UTC+08:00 — Integrate boot-volume support with main
+
+Merged the x64 paired access and demand-backed memory baseline from 871a51d. Preserved both work logs and checked the five code and test files against main before combining the pending IPC work.

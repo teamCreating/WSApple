@@ -5,9 +5,17 @@ param(
     [string]$Architecture = 'x64',
     [string]$ZigPath = "$PSScriptRoot/../.venv/Lib/site-packages/ziglang/zig.exe",
     [string]$Source = "$PSScriptRoot/../.cache/unicorn-src",
-    [string]$Output = "$PSScriptRoot/../build/$Architecture/unicorn.a"
+    [string]$Output = "$PSScriptRoot/../build/$Architecture/unicorn.a",
+    [switch]$PairedLoads = ($Architecture -eq 'x64'),
+    [switch]$PairedStores = $PairedLoads,
+    [switch]$ProfileSlots
 )
 $ErrorActionPreference = 'Stop'
+if ($ProfileSlots -and ($Architecture -ne 'x64' -or !$PSBoundParameters.ContainsKey('Output'))) {
+    throw 'Use a separate x64 -Output archive for the dispatch test adapter.'
+}
+if ($PairedStores -and !$PairedLoads) { throw 'Paired stores require paired loads for the shared TLB span check.' }
+if ($PairedLoads -and $Architecture -ne 'x64') { throw 'Paired accesses require the x64 backend' }
 $zig = (Resolve-Path -LiteralPath $ZigPath).Path
 $outputFile = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Output)
 $revision = '8028ec436f2d9376525352dd38ed9ed6b9f6be10' # Unicorn 2.1.4
@@ -44,6 +52,18 @@ if ($Architecture -eq 'x64') {
     $key += " $((Get-FileHash -LiteralPath $svcRegisters).Hash)"
     $pairedJumpCache = "$PSScriptRoot/unicorn/paired-jump-cache.patch"
     $key += " $((Get-FileHash -LiteralPath $pairedJumpCache).Hash)"
+    if ($ProfileSlots) {
+        $slotProbe = "$PSScriptRoot/../tests/dispatch-slots.patch"
+        $key += " profile-slots $((Get-FileHash -LiteralPath $slotProbe).Hash)"
+    }
+    if ($PairedLoads) {
+        $pairLoad = "$PSScriptRoot/unicorn/paired-loads.patch"
+        $key += " paired-loads $((Get-FileHash -LiteralPath $pairLoad).Hash)"
+    }
+    if ($PairedStores) {
+        $pairStore = "$PSScriptRoot/unicorn/paired-stores.patch"
+        $key += " paired-stores $((Get-FileHash -LiteralPath $pairStore).Hash)"
+    }
     $regions = "$PSScriptRoot/unicorn/cache-regions.patch"
     $key += " $((Get-FileHash -LiteralPath $regions).Hash)"
     $nativeBodies = "$PSScriptRoot/unicorn/native-bodies.patch"
@@ -154,6 +174,21 @@ try {
         (Get-Content -LiteralPath $pairedJumpCache -Raw).Replace("`r`n", "`n") |
             git -C $repo apply --cached --whitespace=error -
         if ($LASTEXITCODE) { throw 'Cannot pair the x64 A64 jump cache slots' }
+        if ($ProfileSlots) {
+            (Get-Content -LiteralPath $slotProbe -Raw).Replace("`r`n", "`n") |
+                git -C $repo apply --cached --directory=qemu/accel/tcg --whitespace=error -
+            if ($LASTEXITCODE) { throw 'Cannot instrument x64 dispatch slots' }
+        }
+        if ($PairedLoads) {
+            (Get-Content -LiteralPath $pairLoad -Raw).Replace("`r`n", "`n") |
+                git -C $repo apply --cached --whitespace=error -
+            if ($LASTEXITCODE) { throw 'Cannot install the x64 A64 load-pair experiment' }
+        }
+        if ($PairedStores) {
+            (Get-Content -LiteralPath $pairStore -Raw).Replace("`r`n", "`n") |
+                git -C $repo apply --cached --whitespace=error -
+            if ($LASTEXITCODE) { throw 'Cannot install the x64 A64 store-pair experiment' }
+        }
         (Get-Content -LiteralPath $regions -Raw).Replace("`r`n", "`n") |
             git -C $repo apply --cached --whitespace=error -
         if ($LASTEXITCODE) { throw 'Cannot partition the x64 translation cache' }

@@ -11,6 +11,7 @@
 #include <unicorn/unicorn.h>
 
 extern uint32_t *iuwp_attach_budget(uc_engine *, uint32_t, uint64_t, uint64_t, bool);
+extern void iuwp_bind_poll(uc_engine *, uc_cb_hookcode_t, void *);
 extern void iuwp_dispatch_stats(uc_engine *, uint64_t stats[15]);
 #define A UINT64_C(0x100000000)
 #define PAGE_B (A + UINT64_C(0x40000))
@@ -204,7 +205,145 @@ static void boundary(unsigned page, int contiguous, bool direct) {
     check(uc_close(uc));
 }
 
+struct charge {
+    uint32_t *current;
+    uint64_t completed;
+};
+
+static void refill(uc_engine *uc, uint64_t pc, uint32_t size, void *data)
+{
+    (void)uc;
+    (void)pc;
+    struct charge *charge = data;
+    if (size != 16 || *charge->current != 0x20008000u) exit(25);
+    charge->completed += *charge->current;
+    *charge->current = 0;
+}
+
+/* A ring exercises the same branch opcode with independent or aliasing
+ * target indices. Every block contributes a different value to X11. */
+enum phase_mode { STEADY, CHECK_SWITCH, REPORT_SWITCH };
+static void ring(unsigned count, bool alias, bool ret, bool bench, enum phase_mode phase)
+{
+    uc_engine *uc;
+    uint64_t stats[15] = {0};
+    check(uc_open(UC_ARCH_ARM64, UC_MODE_ARM, &uc));
+    const unsigned page_size = 16384;
+    check(uc_ctl_set_page_size(uc, page_size));
+    if (!bench) iuwp_dispatch_stats(uc, stats);
+    for (unsigned i = 0; i < count; ++i) {
+        const uint64_t page = A + (PAGE_B - A) * i;
+        const uint64_t pc = page + (alias ? 4u : 68u) * i;
+        if (i && (index_of(A) == index_of(pc)) != alias) exit(20);
+        const uint32_t code[] = {
+            0x9100016bu | ((i + 1) << 10), /* add x11,x11,#i+1 */
+            0xf1000400u,                   /* subs x0,x0,#1 */
+            0x9a800149u | ((i + 1) << 16), /* csel x9,x10,xNext,eq */
+            ret ? 0xd65f0120u : 0xd61f0120u, /* ret x9 or br x9 */
+        };
+        check(uc_mem_map(uc, page, page_size, UC_PROT_ALL));
+        check(uc_mem_write(uc, pc, code, sizeof code));
+        put(uc, UC_ARM64_REG_X1 + (i + count - 1) % count, pc);
+    }
+    struct charge charge = { iuwp_attach_budget(uc, 0, 0, 0, true), 0 };
+    iuwp_bind_poll(uc, refill, &charge);
+    if (phase != STEADY) {
+        /* Prime the pair with a disjoint working set. No mapping
+         * changes or flushes between this phase and the measured ring. */
+        for (unsigned i = 8; i < 12; ++i) {
+            uint64_t page = A + (PAGE_B - A) * i, pc = page + 4 * i;
+            const uint32_t branch = 0xd61f0020u;
+            if (index_of(pc) != index_of(A)) exit(27);
+            check(uc_mem_map(uc, page, page_size, UC_PROT_ALL));
+            check(uc_mem_write(uc, pc, &branch, sizeof branch));
+        }
+        for (unsigned i = 8; i < 12; ++i) {
+            uint64_t pc = A + (PAGE_B - A + 4) * i;
+            uc_tb tb = {0};
+            check(uc_ctl_request_cache(uc, pc, &tb));
+            if (tb.pc != pc || tb.size != 4) exit(28);
+        }
+    }
+    put(uc, UC_ARM64_REG_X10, STOP);
+    for (unsigned trial = 0; trial < (bench ? 8u : 2u); ++trial) {
+        const uint64_t n = trial && bench ? 600000 : 1200;
+        put(uc, UC_ARM64_REG_X0, n);
+        put(uc, UC_ARM64_REG_X11, 0);
+        memset(stats, 0, sizeof stats);
+        charge.completed = 0;
+        *charge.current = 0;
+        unsigned long long start = cycles();
+        check(uc_emu_start(uc, A, STOP, 0, 0));
+        unsigned long long elapsed = cycles() - start;
+        if (get(uc, UC_ARM64_REG_X0) || get(uc, UC_ARM64_REG_PC) != STOP ||
+            get(uc, UC_ARM64_REG_X11) != n * (count + 1) / 2) exit(21);
+        if (charge.completed + *charge.current != n * 0x10004u) exit(26);
+        if (!trial) continue;
+        if (bench) {
+            printf("op=%s targets=%u conflict=%d trial=%u thread_cycles_per_branch=%.3f\n",
+                   ret ? "ret" : "br", count, alias, trial, (double)elapsed / n);
+        } else {
+            uint64_t *kind = stats + (ret ? 9 : 3);
+            if (phase != STEADY) {
+                if (kind[0] + kind[1] + kind[2] != n || kind[2] > 1) exit(29);
+                if (phase == CHECK_SWITCH) {
+                    if ((kind[1] != 0) != (alias && count > 2)) exit(30);
+                    continue;
+                }
+                printf("%s,%u,%llu,%llu,%llu\n", ret ? "ret" : "br", count,
+                       (unsigned long long)kind[0], (unsigned long long)kind[1],
+                       (unsigned long long)kind[2]);
+                continue;
+            }
+            /* More than two colliding targets require the full table. */
+            if (kind[0] + kind[1] + kind[2] != n ||
+                (kind[1] != 0) != (alias && count > 2)) {
+                fprintf(stderr, "%u targets: hits=%llu fallbacks=%llu exits=%llu\n",
+                        count, (unsigned long long)kind[0],
+                        (unsigned long long)kind[1], (unsigned long long)kind[2]);
+                exit(22);
+            }
+        }
+    }
+    if (!bench && phase == STEADY && alias && count == 4) {
+        /* Invalidate two translations separately while the other targets
+         * are live, then verify each replacement through the same ring. */
+        for (unsigned i = 0; i < 2; ++i) {
+            uint64_t page = A + (PAGE_B - A) * i, pc = page + 4 * i;
+            check(uc_mem_protect(uc, page, page_size, UC_PROT_READ));
+            put(uc, UC_ARM64_REG_X0, 4);
+            if (uc_emu_start(uc, A, STOP, 0, 0) != UC_ERR_FETCH_PROT ||
+                get(uc, UC_ARM64_REG_PC) != pc) exit(23);
+            check(uc_mem_unmap(uc, page, page_size));
+            check(uc_mem_map(uc, page, page_size, UC_PROT_ALL));
+            const uint32_t replacement[] = {
+                0x9100296bu, /* add x11,x11,#10 */
+                0xd61f0000u | ((i + 1) << 5),
+            };
+            check(uc_mem_write(uc, pc, replacement, sizeof replacement));
+            put(uc, UC_ARM64_REG_X0, 3 - i);
+            put(uc, UC_ARM64_REG_X11, 0);
+            check(uc_emu_start(uc, A, STOP, 0, 0));
+            if (get(uc, UC_ARM64_REG_X11) != (i ? 27 : 19)) exit(24);
+        }
+    }
+    check(uc_close(uc));
+}
+
 int main(int argc, char **argv) {
+    bool ring_bench = argc == 2 && !strcmp(argv[1], "--ring-bench");
+    bool switch_phase = argc == 2 && !strcmp(argv[1], "--phase");
+    if (switch_phase) puts("op,targets,hits,fallbacks,exits");
+    for (int ret = 0; ret <= 1; ++ret) {
+        if (!switch_phase) ring(4, false, ret, ring_bench, STEADY);
+        for (unsigned n = 2; n <= 5; ++n)
+            ring(n, true, ret, ring_bench, switch_phase ? REPORT_SWITCH : STEADY);
+        if (!switch_phase && !ring_bench) {
+            ring(2, true, ret, false, CHECK_SWITCH);
+            ring(3, true, ret, false, CHECK_SWITCH);
+        }
+    }
+    if (ring_bench || switch_phase) return 0;
     for (int contiguous = 0; contiguous <= 1; ++contiguous) {
         boundary(4096, contiguous, false);
         boundary(16384, contiguous, false);

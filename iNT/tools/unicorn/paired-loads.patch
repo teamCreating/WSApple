@@ -1,0 +1,219 @@
+--- a/qemu/include/tcg/tcg-opc.h
++++ b/qemu/include/tcg/tcg-opc.h
+@@ -234,4 +234,6 @@
+     TCG_OPF_CALL_CLOBBER | TCG_OPF_SIDE_EFFECTS | TCG_OPF_64BIT)
+ #ifdef HOST_I386
++DEF(iuwp_ldp_le, 2, 1, 1,
++    TCG_OPF_CALL_CLOBBER | TCG_OPF_SIDE_EFFECTS | TCG_OPF_64BIT)
+ DEF(iuwp_stq_le, 0, TLADDR_ARGS + DATA64_ARGS, 1,
+     TCG_OPF_CALL_CLOBBER | TCG_OPF_SIDE_EFFECTS | TCG_OPF_64BIT)
+--- a/qemu/tcg/optimize.c
++++ b/qemu/tcg/optimize.c
+@@ -1533,4 +1533,5 @@
+             case INDEX_op_qemu_st_i32:
+ #ifdef HOST_I386
++            case INDEX_op_iuwp_ldp_le:
+             case INDEX_op_iuwp_stq_le:
+ #endif
+--- a/qemu/tcg/tcg.c
++++ b/qemu/tcg/tcg.c
+@@ -1170,4 +1170,5 @@
+     case INDEX_op_qemu_ld_i64:
+ #ifdef HOST_I386
++    case INDEX_op_iuwp_ldp_le:
+     case INDEX_op_iuwp_stq_le:
+ #endif
+@@ -1804,4 +1805,5 @@
+             case INDEX_op_qemu_ld_i64:
+ #ifdef HOST_I386
++            case INDEX_op_iuwp_ldp_le:
+             case INDEX_op_iuwp_stq_le:
+ #endif
+--- a/qemu/include/tcg/tcg-op.h
++++ b/qemu/include/tcg/tcg-op.h
+@@ -946,4 +946,5 @@
+ void tcg_gen_qemu_ld_i32(TCGContext *tcg_ctx, TCGv_i32, TCGv, TCGArg, MemOp);
+ void tcg_gen_qemu_st_i32(TCGContext *tcg_ctx, TCGv_i32, TCGv, TCGArg, MemOp);
++void tcg_gen_iuwp_ldp(TCGContext *, TCGv_i64, TCGv_i64, TCGv_i64, TCGArg);
+ void tcg_gen_qemu_ld_i64(TCGContext *tcg_ctx, TCGv_i64, TCGv, TCGArg, MemOp);
+ void tcg_gen_qemu_st_i64(TCGContext *tcg_ctx, TCGv_i64, TCGv, TCGArg, MemOp);
+--- a/qemu/tcg/tcg-op.c
++++ b/qemu/tcg/tcg-op.c
+@@ -2970,4 +2970,14 @@
+
+     check_exit_request(tcg_ctx);
++}
++
++/* A64 x64 local runner only. The slow path checks for a guest exit after
++ * each load. An inline RAM hit cannot call the host or request a stop. */
++void tcg_gen_iuwp_ldp(TCGContext *s, TCGv_i64 lo, TCGv_i64 hi,
++                      TCGv_i64 addr, TCGArg idx)
++{
++    tcg_gen_req_mo(s, TCG_MO_LD_LD | TCG_MO_ST_LD);
++    tcg_gen_op4i_i64(s, INDEX_op_iuwp_ldp_le, lo, hi, addr,
++                     make_memop_idx(MO_LEQ, idx));
+ }
+
+--- a/qemu/target/arm/translate-a64.c
++++ b/qemu/target/arm/translate-a64.c
+@@ -2995,5 +2995,14 @@
+         TCGv_i64 tcg_rt2 = cpu_reg(s, rt2);
+
+-        if (is_load) {
++        /* Install the pair only for little-endian, ordinary GPR loads
++         * with independent results. Keep the common writeback below. */
++        if (is_load && size == 3 && !is_signed && !s->be_data &&
++            rt != rt2 && rt != 31 && rt2 != 31 &&
++            s->uc->iuwp_cache_end > s->uc->iuwp_cache_base &&
++            s->uc->iuwp_local_stop && !s->uc->no_exit_request &&
++            !tcg_ctx->delay_slot_flag && !tcg_uc_has_hookmem(tcg_ctx)) {
++            tcg_gen_iuwp_ldp(tcg_ctx, tcg_rt, tcg_rt2, clean_addr,
++                             get_mem_index(s));
++        } else if (is_load) {
+             TCGv_i64 tmp = tcg_temp_new_i64(tcg_ctx);
+
+--- a/qemu/accel/tcg/tcg-runtime.c
++++ b/qemu/accel/tcg/tcg-runtime.c
+@@ -261,4 +261,21 @@
+ }
+
++/* Preserve the original access widths, addresses, order and restore PC.
++ * The result slot belongs to the active generated frame, including when
++ * a callback nests another emulation. A fault publishes neither result. */
++uint64_t iuwp_ldp_le_mmu(CPUArchState *env, target_ulong addr, TCGMemOpIdx oi,
++                         uintptr_t retaddr, uint64_t *high)
++{
++    uint64_t lo = helper_le_ldq_mmu(env, addr, oi, retaddr);
++    if (cpu_loop_exit_requested(env_cpu(env))) {
++        finish_exit_request(env->uc, retaddr);
++    }
++    *high = helper_le_ldq_mmu(env, addr + 8, oi, retaddr);
++    if (cpu_loop_exit_requested(env_cpu(env))) {
++        finish_exit_request(env->uc, retaddr);
++    }
++    return lo;
++}
++
+ void iuwp_stq_le_mmu(CPUArchState *env, target_ulong addr, uint64_t value,
+                      TCGMemOpIdx oi, uintptr_t retaddr)
+--- a/qemu/tcg/tcg-ldst.inc.c
++++ b/qemu/tcg/tcg-ldst.inc.c
+@@ -26,4 +26,5 @@
+     bool iuwp_check_store_exit;
+     bool iuwp_check_load_exit;
++    bool iuwp_pair;
+ #endif
+     TCGMemOpIdx oi;
+--- a/qemu/tcg/i386/tcg-target.inc.c
++++ b/qemu/tcg/i386/tcg-target.inc.c
+@@ -1670,4 +1670,5 @@
+  *                                     uintxx_t val, int mmu_idx, uintptr_t ra)
+  */
++uint64_t iuwp_ldp_le_mmu(CPUArchState *, target_ulong, TCGMemOpIdx, uintptr_t, uint64_t *);
+ void iuwp_load_exit(CPUArchState *env, uintptr_t retaddr);
+ void iuwp_stq_le_mmu(CPUArchState *env, target_ulong addr, uint64_t value,
+@@ -1707,5 +1708,5 @@
+ static inline void tcg_out_tlb_load(TCGContext *s, TCGReg addrlo, TCGReg addrhi,
+                                     int mem_index, MemOp opc,
+-                                    tcg_insn_unit **label_ptr, int which)
++                                    bool pair, tcg_insn_unit **label_ptr, int which)
+ {
+ #ifdef TARGET_ARM
+@@ -1718,5 +1719,5 @@
+     int trexw = 0, hrexw = 0, tlbrexw = 0;
+     unsigned a_bits = get_alignment_bits(opc);
+-    unsigned s_bits = opc & MO_SIZE;
++    unsigned s_bits = pair ? 4 : (opc & MO_SIZE);
+     unsigned a_mask = (1 << a_bits) - 1;
+     unsigned s_mask = (1 << s_bits) - 1;
+@@ -1797,5 +1798,5 @@
+  * for a load or store, so that we can later generate the correct helper code
+  */
+-static void add_qemu_ldst_label(TCGContext *s, bool is_ld, bool is_64,
++static TCGLabelQemuLdst *add_qemu_ldst_label(TCGContext *s, bool is_ld, bool is_64,
+                                 bool check_store_exit, TCGMemOpIdx oi,
+                                 TCGReg datalo, TCGReg datahi,
+@@ -1809,4 +1810,5 @@
+     label->iuwp_check_store_exit = check_store_exit;
+     label->iuwp_check_load_exit = false;
++    label->iuwp_pair = false;
+     label->oi = oi;
+     label->type = is_64 ? TCG_TYPE_I64 : TCG_TYPE_I32;
+@@ -1820,4 +1822,5 @@
+         label->label_ptr[1] = label_ptr[1];
+     }
++    return label;
+ }
+
+@@ -1865,4 +1868,18 @@
+     }
+
++    if (l->iuwp_pair) {
++        /* Win64 outgoing call area: shadow space, fifth argument, then
++         * one private result. The ordinary four arguments are set above. */
++        const int slot = TCG_TARGET_CALL_STACK_OFFSET + 8;
++        QEMU_BUILD_BUG_ON(TCG_TARGET_CALL_STACK_OFFSET != 32);
++        QEMU_BUILD_BUG_ON(TCG_STATIC_CALL_ARGS_SIZE < 48);
++        tcg_out_modrm_offset(s, OPC_LEA + P_REXW, TCG_REG_RAX, TCG_REG_ESP, slot);
++        tcg_out_st(s, TCG_TYPE_PTR, TCG_REG_RAX, TCG_REG_ESP, TCG_TARGET_CALL_STACK_OFFSET);
++        tcg_out_call(s, (tcg_insn_unit *)iuwp_ldp_le_mmu);
++        tcg_out_mov(s, TCG_TYPE_I64, l->datalo_reg, TCG_REG_RAX);
++        tcg_out_ld(s, TCG_TYPE_I64, l->datahi_reg, TCG_REG_ESP, slot);
++        tcg_out_jmp(s, l->raddr);
++        return true;
++    }
+     tcg_out_call(s, qemu_ld_helpers[opc & (MO_BSWAP | MO_SIZE)]);
+
+@@ -2119,5 +2136,5 @@
+     mem_index = get_mmuidx(oi);
+
+-    tcg_out_tlb_load(s, addrlo, addrhi, mem_index, opc,
++    tcg_out_tlb_load(s, addrlo, addrhi, mem_index, opc, false,
+                      label_ptr, offsetof(CPUTLBEntry, addr_read));
+
+@@ -2128,4 +2145,19 @@
+     add_qemu_ldst_label(s, true, is64, false, oi, datalo, datahi, addrlo, addrhi,
+                         s->code_ptr, label_ptr);
++}
++
++static void tcg_out_iuwp_ldp(TCGContext *s, const TCGArg *args)
++{
++    TCGReg lo = args[0], hi = args[1], addr = args[2];
++    TCGMemOpIdx oi = args[3];
++    tcg_insn_unit *labels[2];
++    /* Compare the last byte against the entry selected by the first.
++     * Both loads remain 8-byte accesses and use the original slow MemOp. */
++    tcg_out_tlb_load(s, addr, 0, get_mmuidx(oi), MO_LEQ, true,
++                     labels, offsetof(CPUTLBEntry, addr_read));
++    tcg_out_qemu_ld_direct(s, lo, 0, TCG_REG_L1, addr, 0, 0, true, MO_LEQ);
++    tcg_out_qemu_ld_direct(s, hi, 0, TCG_REG_L1, addr, 8, 0, true, MO_LEQ);
++    add_qemu_ldst_label(s, true, true, false, oi, lo, hi, addr, 0,
++                        s->code_ptr, labels)->iuwp_pair = true;
+ }
+
+@@ -2230,5 +2262,5 @@
+     mem_index = get_mmuidx(oi);
+
+-    tcg_out_tlb_load(s, addrlo, addrhi, mem_index, opc,
++    tcg_out_tlb_load(s, addrlo, addrhi, mem_index, opc, false,
+                      label_ptr, offsetof(CPUTLBEntry, addr_write));
+
+@@ -2515,4 +2547,7 @@
+     case INDEX_op_qemu_ld_i32:
+         tcg_out_qemu_ld(s, args, 0);
++        break;
++    case INDEX_op_iuwp_ldp_le:
++        tcg_out_iuwp_ldp(s, args);
+         break;
+     case INDEX_op_qemu_ld_i64:
+@@ -3177,4 +3212,10 @@
+     case INDEX_op_qemu_st_i32:
+         return TARGET_LONG_BITS <= TCG_TARGET_REG_BITS ? &L_L : &L_L_L;
++    case INDEX_op_iuwp_ldp_le: {
++        /* The first destination must leave both address registers live
++         * until the second load, including when a guest Rt aliases Rn. */
++        static const TCGTargetOpDef pair = { .args_ct_str = { "&L", "r", "L" } };
++        return &pair;
++    }
+     case INDEX_op_qemu_ld_i64:
+         return (TCG_TARGET_REG_BITS == 64 ? &r_L

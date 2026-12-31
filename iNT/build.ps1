@@ -1,6 +1,7 @@
 #requires -Version 7.0
 [CmdletBinding()]
-param([switch]$Test, [switch]$NativeArm64, [switch]$Arm64, [string]$Sysroot, [switch]$Library, [switch]$SystemGpu, [switch]$Npu, [switch]$Launcher)
+param([switch]$Test, [switch]$NativeArm64, [switch]$Arm64, [string]$Sysroot, [switch]$Library, [switch]$SystemGpu, [switch]$Npu, [switch]$Launcher,
+      [switch]$PairedLoads = $true, [switch]$PairedStores = $PairedLoads)
 $ErrorActionPreference = 'Stop'
 Push-Location $PSScriptRoot
 try {
@@ -97,7 +98,11 @@ try {
     $desktop = @('-std=c++20', '-O2', '-Wall', '-Wextra', '-municode', '-Ithird_party/idroid',
                  'src/main.cpp', 'src/windows/desktop.cpp', '-luser32', '-lgdi32', '-lbcrypt', '-lntdll', '-lole32', '-luuid', '-limm32')
     function Build-TranslatedHost($architecture, $target, $exe) {
-        ./tools/build-unicorn.ps1 -ZigPath $zig -Architecture $architecture
+        $pairOptions = @{}
+        if ($architecture -eq 'x64') {
+            $pairOptions = @{ PairedLoads = $PairedLoads; PairedStores = $PairedStores }
+        }
+        ./tools/build-unicorn.ps1 -ZigPath $zig -Architecture $architecture @pairOptions
         $engines = @('../engines/ios/unicorn.cpp')
         if ($architecture -eq 'arm64') { $engines += '../engines/ios/native.cpp' }
         Invoke-BuildTool $zig c++ -target $target @desktop "-Ibuild/$architecture/include" -Isrc @engines "build/$architecture/unicorn.a" -lws2_32 -liphlpapi -lcrypt32 -lwinmm -o $exe
@@ -121,6 +126,11 @@ try {
                 $tlbTest = "build/$architecture/unicorn_shared_tlb.exe"
                 Invoke-BuildTool $zig cc -target $target -O2 -Wall -Wextra "-Ibuild/$architecture/include" tests/unicorn_shared_tlb.c "build/$architecture/unicorn.a" -o $tlbTest
                 Invoke-BuildTool "./$tlbTest"
+                foreach ($operation in 'load', 'store') {
+                    $pairTest = "build/$architecture/unicorn_pair_$operation.exe"
+                    Invoke-BuildTool $zig cc -target $target -O2 -Wall -Wextra "-Ibuild/$architecture/include" "tests/unicorn_pair_$operation.c" "build/$architecture/unicorn.a" -o $pairTest
+                    Invoke-BuildTool "./$pairTest"
+                }
                 $regionsTest = "build/$architecture/unicorn_regions.exe"
                 Invoke-BuildTool $zig cc -target $target -O2 -Wall -Wextra "-Ibuild/$architecture/include" tests/unicorn_regions.c "build/$architecture/unicorn.a" -o $regionsTest
                 Invoke-BuildTool "./$regionsTest"
