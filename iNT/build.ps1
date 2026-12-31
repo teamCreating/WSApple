@@ -121,6 +121,9 @@ try {
                 $tlbTest = "build/$architecture/unicorn_shared_tlb.exe"
                 Invoke-BuildTool $zig cc -target $target -O2 -Wall -Wextra "-Ibuild/$architecture/include" tests/unicorn_shared_tlb.c "build/$architecture/unicorn.a" -o $tlbTest
                 Invoke-BuildTool "./$tlbTest"
+                $regionsTest = "build/$architecture/unicorn_regions.exe"
+                Invoke-BuildTool $zig cc -target $target -O2 -Wall -Wextra "-Ibuild/$architecture/include" tests/unicorn_regions.c "build/$architecture/unicorn.a" -o $regionsTest
+                Invoke-BuildTool "./$regionsTest"
             }
         }
     }

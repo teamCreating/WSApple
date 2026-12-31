@@ -44,6 +44,8 @@ if ($Architecture -eq 'x64') {
     $key += " $((Get-FileHash -LiteralPath $svcRegisters).Hash)"
     $pairedJumpCache = "$PSScriptRoot/unicorn/paired-jump-cache.patch"
     $key += " $((Get-FileHash -LiteralPath $pairedJumpCache).Hash)"
+    $regions = "$PSScriptRoot/unicorn/cache-regions.patch"
+    $key += " $((Get-FileHash -LiteralPath $regions).Hash)"
     $simd = "$PSScriptRoot/unicorn/pauth-ssse3.h"
     $key += " $((Get-FileHash -LiteralPath $simd).Hash)"
 }
@@ -149,6 +151,9 @@ try {
         (Get-Content -LiteralPath $pairedJumpCache -Raw).Replace("`r`n", "`n") |
             git -C $repo apply --cached --whitespace=error -
         if ($LASTEXITCODE) { throw 'Cannot pair the x64 A64 jump cache slots' }
+        (Get-Content -LiteralPath $regions -Raw).Replace("`r`n", "`n") |
+            git -C $repo apply --cached --whitespace=error -
+        if ($LASTEXITCODE) { throw 'Cannot partition the x64 translation cache' }
     }
     if ($Architecture -eq 'arm64') {
         # Only modify the temporary index. Upstream emits x86 instructions
