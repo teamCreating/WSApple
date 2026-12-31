@@ -3,6 +3,7 @@
 #include "darwin/process.hpp"
 #include "execution/unicorn_auth.hpp"
 #include "launchd_xpc.hpp"
+#include "dyld_startup.hpp"
 #include <exception>
 #include <chrono>
 #include <cstdlib>
@@ -110,7 +111,8 @@ class Engine final : public Memory {
         p.flush();
     }
 
-    void loadProfiled(const Image& image, Bytes file, std::span<const std::string> args, Mounts paths) {
+    void loadProfiled(const Image& image, Bytes file, std::span<const std::string> args, Mounts paths,
+                      Memory::StartupTranslation* startup) {
         frames = std::make_unique<FrameProfile>();
         if (paths.clearTexture) {
             paths.clearTexture = [this, call = std::move(paths.clearTexture)](uint32_t w, uint32_t h,
@@ -142,7 +144,7 @@ class Engine final : public Memory {
             if (frame.metalDrawable) profileFrame(frame);
             call(std::move(frame));
         };
-        process.load(image, file, args, paths);
+        process.load(image, file, args, paths, 0, startup);
     }
 
     // Sample from the existing child liveness check, without another
@@ -479,7 +481,8 @@ class Engine final : public Memory {
                      int(name.size()), name.data());
     }
 
-    template<bool profile>
+    DyldStartup* recorder = nullptr;
+    template<bool profile, bool training = false>
     static void countBlock(uc_engine* uc, uint64_t pc, uint32_t bytes, void* data) noexcept {
         auto& engine = *static_cast<Engine*>(data);
         auto instructions = std::max(1u, bytes / 4);
@@ -512,6 +515,7 @@ class Engine final : public Memory {
                 uc_emu_stop(uc);
                 return;
             }
+            if constexpr (training) engine.recorder->sample(pc);
             if constexpr (profile) {
                 if (now >= engine.nextSample) {
                     engine.nextSample = now + std::chrono::milliseconds(2);
@@ -907,6 +911,9 @@ public:
                 std::vector<uint8_t>* disposable) {
         const auto engineStart = std::chrono::steady_clock::now();
         trace = image.trace;
+        // A policy launch can add code hooks after loading. Do not generate
+        // blocks before its registration adapter has verified the image.
+        auto startup = paths.servicePolicy.empty() ? DyldStartup::open(image, file, uc, returnPC) : nullptr;
         const auto timeSetting = std::getenv("IUWP_PROFILE_TRANSLATION");
         const auto dispatchSetting = std::getenv("IUWP_PROFILE_DISPATCH");
         cpuTiming.profileDispatch = dispatchSetting && std::string_view(dispatchSetting) == "1";
@@ -961,9 +968,26 @@ public:
                               this, 1, 0));
         }
         cancelled = paths.cancelled;
+        uc_hook hook;
+        auto interrupt = timed ? onInterrupt<true> : onInterrupt<false>;
+        check(uc_hook_add(uc, &hook, UC_HOOK_INTR, reinterpret_cast<void*>(interrupt), this, 1, 0));
+        using namespace std::chrono;
+        bool system = image.viaDyld && cache;
+        // This worker owns the engine and starts it without a Unicorn timeout.
+        // External stop requests are polled at block entry.
+        counter = iuwp_attach_budget(uc, seed, cache ? cache->base() : 0, cache ? cache->end() : 0, true);
+        if (timed) iuwp_translation_stats(uc, cpuTiming.translation);
+        if (cpuTiming.profileDispatch) iuwp_dispatch_stats(uc, cpuTiming.dispatch);
+        auto setting = std::getenv("IUWP_PROFILE_GUEST");
+        bool profile = frameTiming || (setting && std::string_view(setting) == "1");
+        if (startup && startup->training()) recorder = startup.get();
+        auto callback = profile ? countBlock<true> : countBlock<false>;
+        if (recorder) callback = profile ? countBlock<true, true> : countBlock<false, true>;
+        iuwp_bind_poll(uc, callback, this);
         const auto loadStart = std::chrono::steady_clock::now();
-        if (frameTiming) loadProfiled(image, file, args, paths);
-        else process.load(image, file, args, paths);
+        auto prewarm = startup && startup->replaying() ? startup.get() : nullptr;
+        if (frameTiming) loadProfiled(image, file, args, paths, prewarm);
+        else process.load(image, file, args, paths, 0, prewarm);
         if (timed && (trace || metrics)) system_process::workerLoad.report(paths, engineStart, loadStart);
         process.profileRenames(profileProvider);
         const auto role = process.bootRole();
@@ -978,21 +1002,7 @@ public:
             file = {};
             std::vector<uint8_t>().swap(*disposable);
         }
-        uc_hook hook;
-        auto interrupt = timed ? onInterrupt<true> : onInterrupt<false>;
-        check(uc_hook_add(uc, &hook, UC_HOOK_INTR, reinterpret_cast<void*>(interrupt), this, 1, 0));
-        using namespace std::chrono;
-        bool system = image.viaDyld && cache;
-        // This worker owns the engine and starts it without a Unicorn timeout.
-        // External stop requests are polled at block entry.
-        counter = iuwp_attach_budget(uc, seed, cache ? cache->base() : 0, cache ? cache->end() : 0, true);
-        if (timed) iuwp_translation_stats(uc, cpuTiming.translation);
-        if (cpuTiming.profileDispatch) iuwp_dispatch_stats(uc, cpuTiming.dispatch);
-        auto setting = std::getenv("IUWP_PROFILE_GUEST");
-        bool profile = frameTiming || (setting && std::string_view(setting) == "1");
         if (profile && cache) imageStarts = cache->imageStarts();
-        auto callback = profile ? countBlock<true> : countBlock<false>;
-        iuwp_bind_poll(uc, callback, this);
         std::unique_ptr<LaunchdXpc<Process>> registration;
         if (process.prepareRegistration(image.header))
             registration = std::make_unique<LaunchdXpc<Process>>(uc, image.header);

@@ -5473,3 +5473,21 @@ Added regression cases for model pairing, output order, schema mismatch and unsi
 Added an opt-in, localized developer dialog with System, Apps and Diagnostics sections. Save validated per-profile options atomically, keep edits inactive when disabled, and show both network policies on the launcher while enabled. Build fresh argument lists and child-only environment overrides for each launch. Isolate the full service volume, enforce real-time networking, and keep the normal compatibility clock and launch defaults when disabled. Record opt-in traces with bounded session logs and export the latest app and system logs separately.
 
 The x64 launcher built with zero warnings and errors. Tested settings persistence, reset, disabled defaults, malformed values, argument and environment mapping, network clock constraints, and ZIP contents. Exercised all three tabs in an isolated WinUI profile and confirmed save, restart, disable and reset. Launched TapLamp at 390x844@1 and verified the actual service trace, disabled clipboard and notifyd, and window arguments. First run, logo persistence, hardware rescan, IPA installation, update and archive checks passed. Did not cold boot the full system, connect a guest to an external network or benchmark acceleration.
+
+## 2027-01-01 02:08:27 UTC+08:00 · Optional dyld startup history for translated iOS processes
+
+Added opt-in recording and precompilation to the Windows x64 host. Sample the existing startup budget polls and atomically publish up to 128 distinct offsets per executable. Check the current loader's SHA-256, executable UUID, file length, checksum, bounds, alignment and instruction sections before requesting any translation. No guest or host code is stored. Pass the two directory settings through the host worker environment only. Skip service-policy images where code hooks can be added after load.
+
+Reuse normal segment mapping, CPU configuration, interrupt hooks and budget checks. A worker reads the file during setup, then receives exclusive access to the mapped engine while the main thread prepares services, system version and sysctls. A Windows event enables immediate handoff during this short window. Cancellation and join precede any further mapping, execution or engine teardown. Startup can still wait for an outstanding read or request. See [testing instructions](iNT/docs/TESTING.md#optional-dyld-precompilation-on-windows-x64).
+
+Built the optimized x64 host with the locally rebuilt Unicorn archive. The module boundary test and standalone hello (exit 42) passed. All three startup regressions passed against the 24C69 firmware with --require-prewarm. Four fresh dispatch runs prepared 387 of 512 requested candidates in the last test. Both budget stops and normal libSystem results were preserved. The test exercised missing, truncated, oversized, corrupt, stale, duplicate, unaligned and out-of-range histories.
+
+Separately recorded original xpcproxy, lsd and installd from 24C69 without a system session, offline, stopping each after one million guest instructions. Six alternating process pairs per image produced the following observations. Times include Windows process creation and exit. The host was shared with other builds. These figures establish neither service readiness nor full boot acceleration.
+
+| Executable | Prepared blocks per replay | Median default ms | Median replay ms |
+| --- | --- | ---: | ---: |
+| xpcproxy | 128 in all six | 76.95 | 71.58 |
+| lsd | 114, 125, 128, 128, 128, 128 | 77.43 | 73.27 |
+| installd | 128 in all six | 80.41 | 77.71 |
+
+The feature remains disabled by default. Full System Mode boot and worker propagation were not exercised.

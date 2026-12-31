@@ -5031,7 +5031,7 @@ public:
     uint64_t sp = 0, argv = 0, envp = 0, apple = 0;
 
     void load(const Image& image, Bytes file, std::span<const std::string> args, const Mounts& paths = {},
-              uint64_t mainStackTop = 0) {
+              uint64_t mainStackTop = 0, Memory::StartupTranslation* startup = nullptr) {
         files.mount(paths);
         replaceImage = paths.replaceImage;
         network.canDefer = memory.supportsPthreads();
@@ -5099,6 +5099,32 @@ public:
         ports.setNameLimits(membership.portSoftLimit, paths.systemPortHardLimit ? 0 : membership.portHardLimit);
         ports.kernel = {image.allImages, bool(image.auth), ports.selfPid};
         ports.kernel.traceServices = paths.traceServices;
+        // A system application holds framework resources while allocating
+        // its own arenas. Real SwiftUI screens can exceed 256 MiB of mapped
+        // firmware alone. Keep the independent per-image and per-request caps.
+        if (image.viaDyld && cache) {
+            ports.kernel.memorySize = 1ull << 30;
+            cachePageLimit = dyldCachePages;
+            // Setup reserves ~283 MiB of read-only resources on 24C69.
+            // Bound cold mappings separately from the 256 MiB resident cap.
+            mediaPageLimit = (320ull << 20) / kPage;
+        }
+        auto mapSegments = [&] {
+            for (size_t index = 0; index < image.segments.size(); ++index) {
+                const auto& s = image.segments[index];
+                if (cache && cache->overlaps(s.base, round_up(s.size)))
+                    throw std::runtime_error("image overlaps dyld shared region");
+                auto maximum = (s.protection & 4) ? s.protection : (s.maximum & 3);
+                reserve(s.base, round_up(s.size), s.protection, image.segmentData(index, file), false,
+                        maximum, {}, {}, s.bytes != 0);
+            }
+        };
+        // Until the first commpage mapping, host setup only queries constant
+        // backend capabilities. All guest memory remains with the translator.
+        if (startup) {
+            mapSegments();
+            startup->grant();
+        }
         if (paths.notificationService) {
             if (!ports.adoptNotificationService(*paths.notificationService))
                 throw std::runtime_error("cannot attach inherited notification service");
@@ -5292,15 +5318,7 @@ public:
                         unsigned(bool(paths.signing.flags & codesign::bootStatusPlatform)), executablePath.c_str());
             }
         }
-        // A system application holds framework resources while allocating
-        // its own arenas. Real SwiftUI screens can exceed 256 MiB of mapped
-        // firmware alone. Keep the independent per-image and per-request caps.
         if (image.viaDyld && cache) {
-            ports.kernel.memorySize = 1ull << 30;
-            cachePageLimit = dyldCachePages;
-            // Setup reserves ~283 MiB of read-only resources on 24C69.
-            // Bound cold mappings separately from the 256 MiB resident cap.
-            mediaPageLimit = (320ull << 20) / kPage;
             if (!paths.init) ports.enableTrust(paths.systemTrust, paths.trustServer);
             if (!paths.init && !paths.systemPid && !paths.home.empty() && !paths.trustServer) {
                 ports.enableKeychain();
@@ -5361,17 +5379,11 @@ public:
                                   paths.systemMode() ? &files : nullptr, paths.systemMode() ? children.get() : nullptr,
                                   hardware);
                 if (!paths.sysroot.empty()) sysctls.applySystemVersion(systemVersion);
+                if (startup) startup->finish();
             }
             reserve(address, kPage, 1, data, false);
         }
-        for (size_t index = 0; index < image.segments.size(); ++index) {
-            const auto& s = image.segments[index];
-            if (cache && cache->overlaps(s.base, round_up(s.size)))
-                throw std::runtime_error("image overlaps dyld shared region");
-            auto maximum = (s.protection & 4) ? s.protection : (s.maximum & 3);
-            reserve(s.base, round_up(s.size), s.protection, image.segmentData(index, file), false,
-                    maximum, {}, {}, s.bytes != 0);
-        }
+        if (!startup) mapSegments();
         const uint64_t bottom = guest_hi() - image.stack;
         stackBottom = bottom;
         if (cache && cache->overlaps(bottom, image.stack)) throw std::runtime_error("stack overlaps cache");

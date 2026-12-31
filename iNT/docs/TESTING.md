@@ -288,3 +288,29 @@ SpringBoard 也会发出 92 字节的同步 `0x9c42`，在消息头指定一次�
 ### Phase 5A 首次 IPC 连接实验
 
 构建当前 `iuwp_phase3.dll`，在启动采集器的宿主进程环境设置 `IUWP_BOOT_IPC_RESERVE=1`。默认关闭。只在 PID 1 的本地桥保留最多 8 个已完成启动、尚未获分配的线程，每个线程最多承担一条私有管道。空位不足回退直接创建。对照时使用相同二进制、采证级别和独立新卷，关闭实验可将值设为 0。这个开关与低频计时相互独立，不能通过客体 `--system-env` 启用。
+
+## Optional dyld precompilation on Windows x64
+
+The translated iOS host can learn block entry points from an actual launch. Use an existing, private host directory outside all guest mounts. Set just one of the two directory variables in a fresh PowerShell session. Both unset is the normal launch mode. Setting both disables the feature.
+
+From `iNT`, after building the host and the `dispatch` guest, replace `$system` with a prepared iOS root and run the same executable twice.
+
+```powershell
+$history = (New-Item -ItemType Directory -Path "build/dyld-$([guid]::NewGuid())").FullName
+try {
+    $env:IUWP_DYLD_RECORD = $history
+    ./build/iuwp.exe --sysroot $system --network off ./build/dispatch
+    $env:IUWP_DYLD_RECORD = $null
+    $env:IUWP_DYLD_PREWARM = $history
+    ./build/iuwp.exe --sysroot $system --network off ./build/dispatch
+} finally {
+    $env:IUWP_DYLD_RECORD = $null
+    $env:IUWP_DYLD_PREWARM = $null
+}
+```
+
+The same variables apply to normal System Mode host launches and their translated workers. The launchd policy adapter may install hooks after loading, so the host skips images with a service policy. Recording samples the first 256 budget polls, retaining up to 128 distinct offsets into the read-only executable dyld segment. Each file contains offsets, an executable UUID, the segment digest and a checksum. A later recording replaces that executable's history. Missing, malformed and stale histories leave translation to demand.
+
+Replay uses the current process's configured engine while the host sets up services and system information. It cancels outstanding work before the first commpage mapping. A pending read or the current block can still delay the join. The diagnostic `prepared` counts completed requests. It can be zero and does not measure hits, time saved or full boot performance.
+
+Run `python -B tests/dyld_startup.py $system` for the firmware-backed regression. Add `--system-binary "$system/usr/libexec/xpcproxy"` to check a standalone, instruction-limited firmware launch. Use `--require-prewarm` when measuring whether any request completed in the available window.
