@@ -46,6 +46,7 @@
          <MenuFlyoutItem x:Name="CheckItem" x:Uid="Check" Click="CheckNow"/>
          <MenuFlyoutItem x:Uid="Releases" Click="OpenReleases"/>
          <MenuFlyoutSeparator/>
+         <MenuFlyoutItem x:Uid="StorageMenu" Click="ManageStorage"/>
          <MenuFlyoutItem x:Name="DeveloperItem" x:Uid="DeveloperItem" Click="EditDeveloperSettings"/>
          <MenuFlyoutItem x:Uid="Export" Click="ExportLogs"/>
          <MenuFlyoutItem x:Uid="Issue" Click="OpenIssue"/>
@@ -132,7 +133,10 @@
        <TextBlock Text="下载和安装位置" Style="{ThemeResource BodyStrongTextBlockStyle}"/>
        <TextBlock x:Name="Target" Style="{StaticResource Detail}" IsTextSelectionEnabled="True"/>
        <TextBlock Text="建议预留 25 GiB 可用空间。" Style="{StaticResource Detail}"/>
-       <Button Content="更改位置" Click="PickStorage" AutomationProperties.Name="更改下载和安装位置"/>
+       <StackPanel Orientation="Horizontal" Spacing="8">
+        <Button Content="更改位置" Click="PickStorage" AutomationProperties.Name="更改下载和安装位置"/>
+        <Button x:Uid="StorageButton" AutomationProperties.AutomationId="ManageStorage" Click="ManageStorage"/>
+       </StackPanel>
       </StackPanel>
      </Border>
      <HyperlinkButton Content="使用已有系统目录" Click="PickSystem"/>

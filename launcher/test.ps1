@@ -49,6 +49,29 @@ function Test-StartupPrompt {
     Write-Output 'Startup update prompt and deferred installation OK'
 }
 
+function Test-LauncherStorage {
+    $log = Join-Path $settings 'app-20260101-120000000Z.log'
+    $keep = Join-Path $settings 'other.log'
+    [IO.File]::WriteAllText($log, 'fixture')
+    [IO.File]::WriteAllText($keep, 'keep')
+    function Invoke-StorageControl([string]$id) {
+        (Wait-LauncherElement $id -ById).GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
+    }
+    Invoke-StorageControl 'ManageStorage'
+    foreach ($button in 'CloseButton','PrimaryButton') {
+        (Wait-LauncherElement 'SpaceLogs' -ById).GetCurrentPattern([Windows.Automation.TogglePattern]::Pattern).Toggle()
+        Invoke-StorageControl 'PrimaryButton'
+        [void](Wait-LauncherElement 'app-20260101-120000000Z.log')
+        if (!(Test-Path -LiteralPath $log)) { throw 'Cleanup ran before confirmation' }
+        Invoke-StorageControl $button
+    }
+    [void](Wait-LauncherElement 'SecondaryButton' -ById)
+    if ((Test-Path -LiteralPath $log) -or !(Test-Path -LiteralPath $keep)) { throw 'Unexpected cleanup result' }
+    Invoke-StorageControl 'CloseButton'
+    Start-Sleep -Milliseconds 500
+    Write-Output 'Storage preview, cancellation, selected cleanup and rescan OK'
+}
+
 function Test-LauncherCapabilities {
     $control = Wait-LauncherElement 'Capabilities' -ById
     $expander = $control.GetCurrentPattern([Windows.Automation.ExpandCollapsePattern]::Pattern)
@@ -86,6 +109,7 @@ try {
     [void](Wait-LauncherElement '下载 IPSW')
     [void](Wait-LauncherElement '使用已有系统目录')
     Write-Output 'First run OK'
+    Test-LauncherStorage
     [void](Wait-LauncherElement 'WSUAP · 笑脸窗口')
     foreach ($name in '复古电脑','活力手机','蓝绿立方') {
         # Allow the previous flyout close animation to finish before reopening.

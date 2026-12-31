@@ -5730,3 +5730,14 @@ Reconciled the concurrent local cleanup log. In the fresh 203ead1 run, route 622
 The second fresh 24C69 run received the LS replies in SpringBoard and liveactivitiesd. The latter replied to chronod 201, which flushed the relevance cache twice, renamed it into place and reopened it. The earlier chronod 122 failed before this path. No frame yet. SpringBoard then blocked on powerexperienced.resourceusage, with two queued 300-byte calls. With all 143 child slots occupied, launchd reported at least 16 trampoline failures for the provider. Stopped this isolated diagnostic after about 868 seconds. The next measurement uses the launcher's 192 process capacity.
 
 Rebuilding both the JIT and scoped TLB patches uncovered a context collision at the shared engine header. Updated the JIT hunk to retain the two identity mapping flags. All nine combined x64 translator probes passed, including JIT reclamation, TLB, pairs, native bodies and invalidation.
+
+## 2027-01-01 03:09:25 UTC+08:00 · Launcher storage management
+
+- Added a localized storage dialog in setup and the support menu. It scans in the background, shows free space by location, opens folders in Explorer and reuses the location picker for future downloads and installations.
+- Separate logical file sizes from disk availability because shared or sparse files can change the actual space recovered. List systems, persistent data, installed apps and uninstall archives separately. Skip reparse points and report partial scans.
+- Restrict cleanup to the configured firmware filename and partial download plus launcher session logs. Require explicit selection and file review, block cleanup during launcher sessions, check file metadata again, and refresh usage after deletion. No recursive cleanup of user directories.
+- Release build passed with zero warnings. The isolated storage test covered size accounting, a junction, cancellations, locks, changed files and selection boundaries. WinUI automation verified preview, cancellation, deletion and refresh with a temporary profile, plus logo persistence and device checks.
+
+## 2027-01-01 03:11:10 UTC+08:00 — Integrate the tested runtime alongside launcher changes
+
+Preserved the launcher storage work in 973feeb. The boot work changes no launcher files. With 192 slots, the x64 host built from the combined JIT and TLB patch series passed the ARM64 sharedfile and three boot tests. A new 24C69 full-service cold run retained the normal clock and recorded 63 successful lsd-to-installd replies by the extension scan. First queue 29.208447 s, processing 1.938730 s and return 3.508 ms. The xpcproxy spawn at 19:07:39.678 UTC and successful installd launch at 19:07:51.032 UTC account for 11.354 s of that queue. This run cannot substantiate a cold queue improvement.

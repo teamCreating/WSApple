@@ -120,4 +120,38 @@
   <data name="Privacy" xml:space="preserve"><value>导出本次启动器记录，以及最近一份系统和应用日志（如有）？分享前请检查路径和隐私数据。</value></data>
   <data name="DevAccess" xml:space="preserve"><value>网络 · 系统 {0}    应用 {1}</value></data>
   <data name="DevSystemNpuHint.Text" xml:space="preserve"><value>需要系统 Core ML 桥和兼容的固件模型。勾选后仍遵循 IUWP_COREML_NPU=0 的限制。</value></data>
+  <data name="StorageButton.Content" xml:space="preserve"><value>空间管理</value></data>
+  <data name="StorageMenu.Text" xml:space="preserve"><value>空间管理</value></data>
+  <data name="SpaceTitle" xml:space="preserve"><value>空间管理</value></data>
+  <data name="SpaceClose" xml:space="preserve"><value>关闭</value></data>
+  <data name="SpaceClean" xml:space="preserve"><value>检查清理项</value></data>
+  <data name="SpaceRefresh" xml:space="preserve"><value>刷新</value></data>
+  <data name="SpaceScanning" xml:space="preserve"><value>正在检查磁盘空间并统计文件大小…</value></data>
+  <data name="SpaceWarning" xml:space="preserve"><value>要永久删除 {0:N0} 个文件（{1}）吗？删除未完成的下载后需要重新下载。</value></data>
+  <data name="SpaceConfirm" xml:space="preserve"><value>确认清理</value></data>
+  <data name="SpaceDelete" xml:space="preserve"><value>永久删除</value></data>
+  <data name="SpaceCleaning" xml:space="preserve"><value>正在删除选中的文件…</value></data>
+  <data name="SpaceNoImage" xml:space="preserve"><value>等待选择固件</value></data>
+  <data name="SpaceSelectImage" xml:space="preserve"><value>请选择或下载 IPSW 后再安装。</value></data>
+  <data name="SpaceResult" xml:space="preserve"><value>已删除 {0:N0} 个文件（{1}），跳过 {2:N0} 个已更改、缺失或无法访问的文件。</value></data>
+  <data name="SpaceCapacity" xml:space="preserve"><value>可用 {0}，共 {1}</value></data>
+  <data name="SpaceSkipped" xml:space="preserve"><value>统计不完整，跳过了 {0:N0} 个链接或无法访问的项目。</value></data>
+  <data name="SpaceBusy" xml:space="preserve"><value>请结束正在运行的应用和系统，再刷新以启用清理。</value></data>
+  <data name="SpaceHint" xml:space="preserve"><value>勾选要清理的下载或日志。点击路径可在文件资源管理器中查看和管理文件。</value></data>
+  <data name="SpaceSelection" xml:space="preserve"><value>已选 {0}，可清理 {1}</value></data>
+  <data name="SpaceChoice" xml:space="preserve"><value>{0}（{1:N0}） · {2}</value></data>
+  <data name="SpaceProtected" xml:space="preserve"><value>系统与应用</value></data>
+  <data name="SpaceLogical" xml:space="preserve"><value>以下内容不参与清理。统计按文件大小计算，共享文件可能重复计入，与实际磁盘占用有差异。</value></data>
+  <data name="SpaceSystem" xml:space="preserve"><value>已安装系统</value></data>
+  <data name="SpaceData" xml:space="preserve"><value>系统数据</value></data>
+  <data name="SpaceApp" xml:space="preserve"><value>应用及数据</value></data>
+  <data name="SpaceArchive" xml:space="preserve"><value>已卸载应用归档</value></data>
+  <data name="SpaceImage" xml:space="preserve"><value>已下载的 IPSW</value></data>
+  <data name="SpacePart" xml:space="preserve"><value>未完成的 IPSW 下载</value></data>
+  <data name="SpaceLogs" xml:space="preserve"><value>应用与系统日志</value></data>
+  <data name="SpaceOpenFailed" xml:space="preserve"><value>无法打开 {0}</value></data>
+  <data name="SpaceLocation" xml:space="preserve"><value>下载和安装位置</value></data>
+  <data name="SpaceChange" xml:space="preserve"><value>更改位置…</value></data>
+  <data name="SpaceFuture" xml:space="preserve"><value>仅影响之后的下载和安装。已有文件保留在原位置。</value></data>
+  <data name="SpaceOther" xml:space="preserve"><value>其他存储位置</value></data>
 </root>
