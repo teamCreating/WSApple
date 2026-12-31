@@ -6,6 +6,8 @@
 
 [Roadmap 2.0](docs/ROADMAP.md) · [iNT 0.5 实施状态](docs/IMPLEMENTATION_STATUS.md) · [架构](docs/ARCHITECTURE.md) · [统一测试入口](docs/TESTING.md) · [双架构离线验证](#双架构离线验证)
 
+在应用窗口按 **F7** 打开或关闭性能浮窗。浮窗每秒更新一次，显示实际绘制的新帧数（FPS）、当前进程在合成显卡上的本地显存用量（MiB）、呈现后端和帧分辨率。显存不可用时显示 `--`。集成显卡的本地内存可能来自共享系统内存。
+
 ## 用真实 IPA 验证书库、设置和阅读
 
 Windows 10 x64 上已使用 iOS 27.3（24C69）和 [Aidoku v0.9-4](https://github.com/Aidoku/Aidoku/releases/tag/v0.9-4) 验证全新安装、重启后保留设置、添加本地书源、打开 CBZ、滑动翻页、直接关闭 Windows 窗口保存进度和重启续读。内置 Suwayomi 和外部 WebAssembly 书源也已通过[本机 HTTP 阅读检查](#通过本机-http-读取章节)。本机全新安装后，宿主启动到首帧的[三次测量中位数](#测量-aidoku-首帧)为 35.57 秒。公网书源、同步和长时间后台运行尚未验证。

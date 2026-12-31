@@ -10,6 +10,7 @@
 #include "document_drop.hpp"
 #include "window_compositor.hpp"
 #include "composition_layers.hpp"
+#include "performance_hud.hpp"
 #include "list_texture.hpp"
 #include <imm.h>
 #include <atomic>
@@ -70,6 +71,7 @@ struct Desktop {
     static constexpr wchar_t className[] = L"iUWP.Desktop";
     HINSTANCE instance = GetModuleHandleW(nullptr);
     HWND window = nullptr;
+    PerformanceHud hud;
     std::wstring title;
     std::optional<DocumentDropRegistration> documentDrop;
     std::wstring key;
@@ -514,6 +516,11 @@ struct Desktop {
         else if (!gpuOnly && dc && !hardware) drawn = drawClient(dc, ps.rcPaint);
         RECT painted{};
         const bool ended = EndPaint(window, &ps);
+        if (hud.pending && ended && drawn && !IsIconic(window) && IntersectRect(&painted, &bounds, &ps.rcPaint)) {
+            hud.pending = false;
+            ++hud.frames;
+            hud.backend = composed ? (composition.usingD3D12() ? L"D3D12" : L"DComp") : hardware ? L"D2D" : L"CPU";
+        }
         if (trace && firstPaint && ended && drawn && !image.empty() &&
             IntersectRect(&painted, &bounds, &ps.rcPaint) && !IsIconic(window) && IsWindowVisible(window)) {
             LARGE_INTEGER stamp{};
@@ -774,6 +781,10 @@ struct Desktop {
             switch (message) {
             case WM_ERASEBKGND: return 1;
             case WM_TIMER:
+                if (w == PerformanceHud::timer) {
+                    self->hud.sample(self->composition, self->image);
+                    return 0;
+                }
                 if (w == 4) {
                     KillTimer(hwnd, 4);
                     SetWindowTextW(hwnd, self->title.c_str());
@@ -796,10 +807,15 @@ struct Desktop {
                 if (w == IMN_OPENCANDIDATE) self->placeIme();
                 break;
             case WM_KEYDOWN:
+                if (w == VK_F7) {
+                    if (!(l & (1u << 30))) self->hud.toggle(hwnd);
+                    return 0;
+                }
                 if (!self->boot && self->shortcut(w, l)) return 0;
                 if (self->boot && (w == VK_F8 || w == VK_F9) && (l & (1u << 30))) return 0;
                 [[fallthrough]];
             case WM_KEYUP:
+                if (w == VK_F7) return 0;
                 if (self->boot && (w == VK_F8 || w == VK_F9)) {
                     auto time = self->bootMessageTime();
                     if (!time || GetKeyState(VK_CONTROL) < 0 || GetKeyState(VK_SHIFT) < 0 ||
@@ -863,7 +879,9 @@ struct Desktop {
             case WM_SETFOCUS:
                 if (self->boot) self->paintedAt = GetTickCount64();
                 break;
+            case WM_MOVE: self->hud.place(hwnd); break;
             case WM_SIZE: {
+                self->hud.place(hwnd);
                 self->bootMinimized.store(w == SIZE_MINIMIZED);
                 LARGE_INTEGER restored{};
                 if (self->trace && !self->key.empty()) {
@@ -1200,6 +1218,7 @@ struct Desktop {
                     compositor.replace(image, next);
                     composition.replace(image, next);
                     image = std::move(next);
+                    hud.pending = hud.popup != nullptr;
                     if (focusSession != focus || GetFocus() != window || GetForegroundWindow() != window)
                         image.imeCaret.reset();
                     if (image.imeCaret || imePlacement) placeIme();

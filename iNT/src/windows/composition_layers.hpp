@@ -7,7 +7,8 @@
 #include <d3d11.h>
 #include <d3d11_1.h>
 #include <dcomp.h>
-#include <dxgi1_2.h>
+#include <dxgi1_4.h>
+#include <optional>
 #include <wrl/client.h>
 #include <array>
 #include <bit>
@@ -396,6 +397,17 @@ public:
 
     bool enabled = false;
     bool usingD3D12() const { return visible && count && bool(layers[0].chain); }
+    std::optional<uint64_t> localMemoryUsage() const {
+        ComPtr<IDXGIDevice> dxgi;
+        ComPtr<IDXGIAdapter> adapter;
+        ComPtr<IDXGIAdapter3> stats;
+        DXGI_QUERY_VIDEO_MEMORY_INFO info{};
+        if (!gpu || FAILED(gpu.As(&dxgi)) || FAILED(dxgi->GetAdapter(adapter.GetAddressOf())) ||
+            FAILED(adapter.As(&stats)) ||
+            FAILED(stats->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &info)))
+            return std::nullopt;
+        return info.CurrentUsage;
+    }
     bool listAttached() const { return enabled && visible && list.texture; }
     bool canAnimateList(const Frame& frame, int targetShift) const {
         return listAttached() && !list.dirty && list.bounds == listBounds(frame, targetShift);
