@@ -1,0 +1,13 @@
+--- a/tcg-runtime.c
++++ b/tcg-runtime.c
+@@ -185,6 +185,10 @@
+         TranslationBlock *tb = iuwp_tb_probe(cpu, hash, pc, 0, flags, cf);
+         if (likely(tb)) {
+             if (counts) {
++                extern void record_guest_slot(unsigned kind, unsigned way);
++                unsigned way = cpu->tb_jmp_cache[hash] == tb ? 0 : 1;
++                record_guest_slot((counts - env->uc->iuwp_dispatch_stats) / 3,
++                                  way);
+                 counts[0]++;
+             }
+             return tb->tc.ptr;

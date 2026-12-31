@@ -5492,3 +5492,13 @@ The stack case now exercises the same scalar STP and paired LDP paths on both si
 ## 2026-12-31 22:53:53 +08:00 — Integrate the opt-in x64 pair implementation through 0d1f7e6
 
 Preserved the main branch anonymous-memory changes and appended the three CPU 6 experiment records. The retained switches are -PairedLoads and -PairedStores. Stores require the shared load infrastructure. Both are off by default, including normal host builds. SP writeback stores stay scalar. The later profiling and displacement experiments remain on their original branch.
+
+## 2026-12-31 23:01:00 +08:00 — Enable x64 paired accesses and bring over dispatch tests
+
+This supersedes the previous opt-in setting. Both the normal host build and the standalone Unicorn build enable paired loads and stores on x64. Use `-PairedStores:$false` for loads alone or `-PairedLoads:$false` for the scalar baseline. Both switches affect the archive cache key. Stores depend on the load patch for the page-span check. ARM64 builds keep their previous paths. The CPU 6 implementation ends at 0d1f7e6, including the scalar SP writeback guard. The normal x64 `-Test` path now runs both pair regression programs in every mode.
+
+Selected only the CPU 5 tests and diagnostics from 7104e91. The ring tests and slot accounting check the existing two-way jump cache. The optional `-ProfileSlots` archive requires a separate x64 `-Output` and the test link adapter. For coverage, link it with `iNT/tests/build-dispatch-guests.ps1 -ProfileBudget` and run `unicorn_guest_coverage.py`. Normalize CRLF on a temporary copy before applying the budget patch. No diagnostic counters were added to the production host. The cycle runner records logical CPU affinity and alternates the process order.
+
+The default build passed ten native tests covering budgets, launchd, both SVC paths, shared TLB, store exits, comparisons, indirect branches and paired loads and stores. Load-only and scalar builds passed the indirect and both pair tests. The BR/RET phase and ring checks passed. Foundation and headless TapLamp passed slot accounting, including the TapLamp pixel assertion. The cycle runner completed two pairs each on logical CPUs 10 and 6 for System and Foundation. These were functional checks only. The standard x64 engine also passed Foundation, Dispatch, System and TapLamp without the diagnostic adapter. No full system boot was measured.
+
+Only this log overlaps the Perf 2–5 worktrees by path. The production and diagnostic patch sequences both applied with the Perf 5 hotpaths patch in isolated indices. The temporary guest budget patch applied against all four engine copies. The Perf 4 changes already present in main are preserved.

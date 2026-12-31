@@ -6,11 +6,15 @@ param(
     [string]$ZigPath = "$PSScriptRoot/../.venv/Lib/site-packages/ziglang/zig.exe",
     [string]$Source = "$PSScriptRoot/../.cache/unicorn-src",
     [string]$Output = "$PSScriptRoot/../build/$Architecture/unicorn.a",
-    [switch]$PairedLoads,
-    [switch]$PairedStores
+    [switch]$PairedLoads = ($Architecture -eq 'x64'),
+    [switch]$PairedStores = $PairedLoads,
+    [switch]$ProfileSlots
 )
 $ErrorActionPreference = 'Stop'
-if ($PairedStores) { $PairedLoads = $true } # Reuse the 16-byte TLB span check.
+if ($ProfileSlots -and ($Architecture -ne 'x64' -or !$PSBoundParameters.ContainsKey('Output'))) {
+    throw 'Use a separate x64 -Output archive for the dispatch test adapter.'
+}
+if ($PairedStores -and !$PairedLoads) { throw 'Paired stores require paired loads for the shared TLB span check.' }
 if ($PairedLoads -and $Architecture -ne 'x64') { throw 'Paired accesses require the x64 backend' }
 $zig = (Resolve-Path -LiteralPath $ZigPath).Path
 $outputFile = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Output)
@@ -48,6 +52,10 @@ if ($Architecture -eq 'x64') {
     $key += " $((Get-FileHash -LiteralPath $svcRegisters).Hash)"
     $pairedJumpCache = "$PSScriptRoot/unicorn/paired-jump-cache.patch"
     $key += " $((Get-FileHash -LiteralPath $pairedJumpCache).Hash)"
+    if ($ProfileSlots) {
+        $slotProbe = "$PSScriptRoot/../tests/dispatch-slots.patch"
+        $key += " profile-slots $((Get-FileHash -LiteralPath $slotProbe).Hash)"
+    }
     if ($PairedLoads) {
         $pairLoad = "$PSScriptRoot/unicorn/paired-loads.patch"
         $key += " paired-loads $((Get-FileHash -LiteralPath $pairLoad).Hash)"
@@ -161,6 +169,11 @@ try {
         (Get-Content -LiteralPath $pairedJumpCache -Raw).Replace("`r`n", "`n") |
             git -C $repo apply --cached --whitespace=error -
         if ($LASTEXITCODE) { throw 'Cannot pair the x64 A64 jump cache slots' }
+        if ($ProfileSlots) {
+            (Get-Content -LiteralPath $slotProbe -Raw).Replace("`r`n", "`n") |
+                git -C $repo apply --cached --directory=qemu/accel/tcg --whitespace=error -
+            if ($LASTEXITCODE) { throw 'Cannot instrument x64 dispatch slots' }
+        }
         if ($PairedLoads) {
             (Get-Content -LiteralPath $pairLoad -Raw).Replace("`r`n", "`n") |
                 git -C $repo apply --cached --whitespace=error -
