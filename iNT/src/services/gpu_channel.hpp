@@ -11,9 +11,12 @@ struct Close { void operator()(HANDLE h) const { CloseHandle(h); } };
 using Handle = std::unique_ptr<void, Close>;
 using Handles = std::array<uintptr_t, 4>;
 enum : uint32_t { open = 100, close, clear, snapshot, acquire, upload, download, stop };
+// Three flip-chain flights, a queued frame and one producer slot.
+inline constexpr unsigned scanoutSlots = 5;
 struct Request {
     uint32_t op, a = 0, b = 0, width = 0, height = 0, length = 0;
     uint64_t key = 0, client = 0;
+    uint32_t freeSlots = 0;
     size_t bytes() const { return size_t(width) * height * 4; }
     bool valid() const {
         if (length > IUWP_GPU_LIBRARY_LIMIT || width > IUWP_GPU_MAX_DIMENSION ||
@@ -30,7 +33,7 @@ struct Request {
         }
     }
 };
-struct Reply { uint32_t result = 0; uint64_t value = 0; };
+struct Reply { uint32_t result = 0; uint64_t value = 0; uint32_t slot = 0; };
 struct Mailbox {
     LONG dead;
     char name[256];

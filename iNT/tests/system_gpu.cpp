@@ -429,6 +429,43 @@ bool runTest() {
     redeemed.height = height;
     redeemed.gpuTicket = secondTicket;
     CHECK(!worker.take(redeemed));
+
+    // Keep all display leases alive, as if the flip chain had not yet
+    // retired. Exhaustion must produce an independent one-shot frame.
+    worker.channel->box().scanout = true;
+    CHECK(takeAndCheck(worker, snapshot(firstClient, key), firstColor));
+    auto take = [&](iuwp::Frame& frame) {
+        frame.width = width;
+        frame.height = height;
+        frame.gpuTicket = snapshot(firstClient, key);
+        return worker.take(frame);
+    };
+    std::array<iuwp::Frame, gpu::scanoutSlots> held{};
+    for (auto& frame : held) {
+        CHECK(take(frame));
+        CHECK(frame.allowSharedReuse && frame.allowSharedReuse->load());
+    }
+    CHECK(clear(firstClient, firstObject, thirdColor));
+    iuwp::Frame overflow{};
+    CHECK(take(overflow) && !overflow.allowSharedReuse);
+    std::vector<uint8_t> pixels;
+    CHECK(readSharedD3D11(overflow, pixels) && pixelsMatch(pixels, thirdColor));
+    auto retired = held.front().sharedTexture.get();
+    held.front() = {};
+    // The next successful acquire advertises newly available slots.
+    CHECK(takeAndCheck(worker, snapshot(firstClient, key), thirdColor));
+    iuwp::Frame recycled{};
+    CHECK(take(recycled) && recycled.sharedTexture.get() == retired);
+    CHECK(readSharedD3D11(recycled, pixels) && pixelsMatch(pixels, thirdColor));
+    for (size_t i = 1; i < held.size(); ++i)
+        CHECK(readSharedD3D11(held[i], pixels) && pixelsMatch(pixels, firstColor));
+    // A compositor without a retirement fence permanently vetoes reuse.
+    CHECK(recycled.allowSharedReuse);
+    recycled.allowSharedReuse->store(false);
+    held = {};
+    CHECK(takeAndCheck(worker, snapshot(firstClient, key), thirdColor));
+    iuwp::Frame fallback{};
+    CHECK(take(fallback) && !fallback.allowSharedReuse);
     return true;
 }
 

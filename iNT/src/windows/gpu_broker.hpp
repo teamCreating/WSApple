@@ -52,7 +52,11 @@ class Broker {
     ComPtr<ID3D11DeviceContext4> context;
     ComPtr<ID3D11Fence> fence;
     Handle event{CreateEventW(nullptr, FALSE, FALSE, nullptr)};
-    std::map<uint64_t, Texture> surfaces, frames;
+    struct Snapshot : Texture { uint32_t slot = 0; };
+    std::map<uint64_t, Texture> surfaces;
+    std::map<uint64_t, std::shared_ptr<Snapshot>> frames;
+    std::array<std::shared_ptr<Snapshot>, scanoutSlots> pool;
+    uint32_t freeSlots = 0;
     Handle claimed;
     std::map<uint64_t, std::shared_ptr<void>> clients;
     std::shared_ptr<void> transfer = bridge.client();
@@ -62,6 +66,26 @@ class Broker {
         t.width = w;
         t.height = h;
         return makeSharedTexture(device.Get(), t.image, t.handle, w, h);
+    }
+    std::shared_ptr<Snapshot> reserveSnapshot(uint32_t w, uint32_t h) {
+        // An acquired slot needs explicit release by the window process.
+        // A pending ticket retains the second reference until acquired or
+        // evicted. All copies use this broker's ordered D3D11 context.
+        for (unsigned i = 0; i < pool.size(); ++i) {
+            if (!(freeSlots & (1u << i))) continue;
+            auto& slot = pool[i];
+            if (!slot) {
+                auto image = std::make_shared<Snapshot>();
+                if (!make(*image, w, h)) return {};
+                image->slot = i + 1;
+                slot = std::move(image);
+            }
+            if (slot.use_count() == 1 && slot->width == w && slot->height == h) return slot;
+        }
+        // Never wait for a busy display or resize a live import.
+        auto image = std::make_shared<Snapshot>();
+        if (!make(*image, w, h)) return {};
+        return image;
     }
     bool ready(uint64_t ticket) {
         if (!ticket) return true;
@@ -105,7 +129,7 @@ public:
             // Optional diagnostic snapshot of this exact immutable ticket.
             // Normal presentation never stages pixels on the CPU.
             if (q.width) {
-                const auto& frame = it->second;
+                const auto& frame = *it->second;
                 if (frame.width != q.width || frame.height != q.height) return {};
                 D3D11_TEXTURE2D_DESC desc{};
                 frame.image->GetDesc(&desc);
@@ -124,9 +148,13 @@ public:
                 context->Unmap(staging.Get(), 0);
             }
             // Only the supervisor redeems tickets, in order on its reader thread.
-            claimed = std::move(it->second.handle);
+            auto& frame = *it->second;
+            Reply reply{1, uintptr_t(frame.handle.get()), frame.slot};
+            freeSlots = q.freeSlots;
+            if (frame.slot) freeSlots &= ~(1u << (frame.slot - 1));
+            else claimed = std::move(frame.handle);
             frames.erase(it);
-            return {1, uintptr_t(claimed.get())};
+            return reply;
         }
         auto it = clients.find(q.client);
         if (it == clients.end()) return {};
@@ -164,9 +192,9 @@ public:
             if (q.op == snapshot) {
                 // Immutable snapshots let a compositor reuse its render target as soon
                 // as this copy completes. Old unclaimed tickets are dropped, never reused.
-                Texture frame{};
-                if (!make(frame, q.width, q.height)) return {};
-                context->CopyResource(frame.image.Get(), t.image.Get());
+                auto frame = reserveSnapshot(q.width, q.height);
+                if (!frame) return {};
+                context->CopyResource(frame->image.Get(), t.image.Get());
                 if (FAILED(context->Signal(fence.Get(), ++sequence))) return {};
                 context->Flush();
                 t.pending = sequence;

@@ -28,6 +28,8 @@ inline int runWorker(int argc, wchar_t** argv) {
 
 class Worker {
     Handle job{CreateJobObjectW(nullptr, nullptr)}, process;
+    std::array<std::shared_ptr<void>, scanoutSlots> imports;
+    std::shared_ptr<std::atomic_bool> reusable = std::make_shared<std::atomic_bool>(true);
     static void check(bool ok) { if (!ok) throw std::runtime_error("cannot start GPU worker"); }
 public:
     std::shared_ptr<Channel> channel = std::make_shared<Channel>();
@@ -86,11 +88,24 @@ public:
             capture->boot = frame.boot;
             capture->bgra.resize(request.bytes());
         }
-        auto h = channel->call(request, {}, capture ? std::span(capture->bgra) : std::span<uint8_t>{}).value;
-        HANDLE local = nullptr;
-        if (!h || !DuplicateHandle(process.get(), reinterpret_cast<HANDLE>(h), GetCurrentProcess(),
-                                    &local, 0, FALSE, DUPLICATE_SAME_ACCESS)) return false;
-        frame.sharedTexture.reset(local, Close{});
+        // Only the panel reader issues acquire requests. A displayed frame
+        // and each D3D12 flight hold a lease through fence retirement.
+        for (unsigned i = 0; i < imports.size(); ++i)
+            if (imports[i].use_count() <= 1) request.freeSlots |= 1u << i;
+        if (!channel->box().scanout || !reusable->load()) request.freeSlots = 0;
+        auto reply = channel->call(request, {}, capture ? std::span(capture->bgra) : std::span<uint8_t>{});
+        if (!reply.value || reply.slot > imports.size()) return false;
+        std::shared_ptr<void> transient;
+        auto& owner = reply.slot ? imports[reply.slot - 1] : transient;
+        if (owner.use_count() > 1) return false;
+        if (!owner) {
+            HANDLE local = nullptr;
+            if (!DuplicateHandle(process.get(), reinterpret_cast<HANDLE>(reply.value), GetCurrentProcess(),
+                                 &local, 0, FALSE, DUPLICATE_SAME_ACCESS)) return false;
+            owner.reset(local, Close{});
+        }
+        frame.sharedTexture = owner;
+        frame.allowSharedReuse = reply.slot ? reusable : nullptr;
         frame.adapterLuid = channel->box().luid;
         frame.gpuTicket = 0;
         return true;
