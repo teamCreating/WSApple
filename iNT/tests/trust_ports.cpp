@@ -42,8 +42,10 @@ public:
         bool hasThreadPointer() const { return true; }
         bool supportsSharedFiles() const { return false; }
     } memory;
+    size_t ownedStart = sizeof words;
     bool accessible(uint64_t at, size_t n, int, bool releasable = false) const {
-        return !releasable && at <= sizeof words && n <= sizeof words - at;
+        if (at > sizeof words || n > sizeof words - at) return false;
+        return !releasable || (at >= ownedStart && at + n <= nextMapping);
     }
     bool copyIn(uint64_t at, void* out, size_t n) {
         if (!accessible(at, n, 1)) return false;
@@ -62,7 +64,12 @@ public:
         nextMapping += n;
         return 0;
     }
-    uint32_t machChange(const iuwp::Args&, bool) { return 4; }
+    uint32_t machChange(const iuwp::Args& args, bool release) {
+        if (!release || args[0] != idroid::ipc::kTaskName || args[1] != ownedStart ||
+            ownedStart == sizeof words || args[2] != nextMapping - ownedStart) return 4;
+        ownedStart = nextMapping;
+        return 0;
+    }
     uint32_t remap(auto&&...) { return 4; }
     uint32_t capturePages(auto&&...) { return 4; }
     void promotePages(auto&&...) { std::abort(); }
@@ -2740,6 +2747,53 @@ static int bootSendWait(bool replyWatches = false) {
         CHECK(!app.messageSize(target) && completed.empty());
         CHECK(fill() && take(0x1111));
         std::puts("Delayed send-possible notification after remote listener drain passed");
+    }
+    // A nonblocking virtual copy borrows the encoder's storage for the
+    // first send only. After a timeout a retry must own its own snapshot.
+    {
+        CHECK(fill());
+        const uint32_t original[]{0x01234567, 0x89abcdef, 0xfedcba98};
+        const uint32_t body[]{0x80000013, 44, port, 0, 0, 0x2d59, 1, 2048, 0, 0x01000100, sizeof original};
+        std::memcpy(guest.words, body, sizeof body);
+        std::memcpy(guest.words + 512, original, sizeof original);
+        guest.ownedStart = guest.nextMapping = 8192;
+        CHECK(trap(M_mach_msg_trap, {0, 0x91, sizeof body}) == MACH_SEND_TIMED_OUT);
+        CHECK(guest.words[7] == 8192 && !guest.words[8] && guest.words[9] == 0x01000101);
+        CHECK(!std::memcmp(guest.words + 512, original, sizeof original));
+        std::memset(guest.words + 512, 0, sizeof original);
+        CHECK(trap(M_mach_msg_trap, {0, 0x91, sizeof body}) == MACH_SEND_TIMED_OUT);
+        CHECK(guest.nextMapping == 8192 + sizeof original && take(0x1111));
+        CHECK(!trap(M_mach_msg_trap, {0, 0x91, sizeof body}) && take(0x2d59));
+        CHECK(guest.ownedStart == guest.nextMapping && word(10) == sizeof original);
+        uint64_t address = word(7) | uint64_t(word(8)) << 32;
+        auto snapshot = supervisor.mapping(address, word(10));
+        CHECK(snapshot && !std::memcmp(snapshot.get(), original, sizeof original));
+        guest.ownedStart = guest.nextMapping = sizeof guest.words;
+
+        // A parked send uses the snapshot taken before the thread blocked.
+        // Never publish it into a descriptor another thread has replaced.
+        for (bool replace : {false, true}) {
+            CHECK(fill());
+            std::memcpy(guest.words, body, sizeof body);
+            std::memcpy(guest.words + 512, original, sizeof original);
+            guest.nextMapping = 8192;
+            guest.current = 5;
+            CHECK(!trap(M_mach_msg_trap, {0, 0x11, sizeof body, 0, 0, 40}) && app.blocking);
+            std::memset(guest.words + 512, 0, sizeof original);
+            if (replace) guest.words[7] = 4096;
+            std::this_thread::sleep_for(std::chrono::milliseconds(55));
+            poll();
+            CHECK(completed.size() == 1 && completed[0].first == 5 && take(0x1111));
+            if (replace) {
+                CHECK(completed[0].second == (MACH_SEND_TIMED_OUT | 0x1000));
+                CHECK(guest.words[7] == 4096 && guest.nextMapping == 8192);
+            } else {
+                CHECK(completed[0].second == MACH_SEND_TIMED_OUT && guest.words[7] == 8192);
+                CHECK(!std::memcmp(guest.words + 2048, original, sizeof original));
+            }
+            completed.clear();
+            guest.nextMapping = sizeof guest.words;
+        }
     }
     CHECK(fill());
     const auto moved = trap(M_mach_reply_port);

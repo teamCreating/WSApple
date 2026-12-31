@@ -5420,3 +5420,11 @@ Verified WinUI first run and logo persistence for unpackaged builds, temporarily
 
 MSIX SHA-256 2353698c4f178969a6c47a5ec95c28f97f6e1c9048c6671e3f244041351d5695
 Public certificate SHA-256 0b058bf750a28989a81f538f4d96d3ffa706c9ab6fe27e215e01d822bb247499
+
+## 2026-12-31 19:57:11 +08:00 — Keep borrowed Mach message bodies valid for Safari retries
+
+Four previous MobileSafari launches recorded the same pair of errors for a 44-byte WebKit message with one descriptor. A full destination queue timed out, then the retry failed with invalid memory. WebKit releases the encoder buffer after a timeout and expects the kernel to return an owned virtual copy. The session transport retained the snapshot only until it returned the timeout.
+
+Use the existing receive-side mapping logic to return the borrowed virtual-copy payload to the sender on both immediate and parked send timeouts. Track the original descriptor location independently of expanded transport descriptors. Leave an already owned mapping intact until enqueue and check that the sender has not replaced the descriptor before writing back. Keep the transport and right validation rules unchanged. See [WebKit MachMessage::send](https://github.com/WebKit/WebKit/blob/main/Source/WebKit/Platform/IPC/cocoa/MachMessage.cpp) and [XNU pseudo-copyout](https://github.com/apple-oss-distributions/xnu/blob/main/osfmk/ipc/ipc_kmsg.c).
+
+The new full-queue test failed against 94d840c at the unchanged descriptor. With the fix it passed two timeouts, erasure of the source, successful retry with the original bytes and release of the mapping. Also tested parked expiry and replacement of the descriptor by another thread. The native trust_ports suite and --service-bootstrap, 19 selected boot tests on the rebuilt x64 host and 91 Phase 5A tests passed. Closed the separate 192-process diagnostic boot before the desktop appeared due to low host commit headroom. Interactive Safari verification is separate.

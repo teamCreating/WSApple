@@ -345,6 +345,12 @@ struct SendWait {
     ReceivePlan plan;
     std::vector<uint8_t> bytes, aux;
     std::vector<std::shared_ptr<void>> snapshots;
+    struct BorrowedCopy {
+        uint64_t descriptor;
+        size_t snapshot;
+        std::array<uint8_t, 16> original;
+    };
+    std::vector<BorrowedCopy> borrowed;
     std::map<uint32_t, uint32_t> exports, used;
     std::map<uint32_t, uint32_t> localOnce; // name -> local receiver until enqueue
     std::vector<uint32_t> moved;
@@ -520,6 +526,35 @@ uint32_t enqueueShared(SendWait& packet, std::vector<uint8_t>& aux, uint32_t tim
     return success;
 }
 
+// XNU's ipc_kmsg_copyout_pseudo returns a virtual copy to the sender on
+// timeout. The sender can release its encoder storage before retrying.
+// A retry that already owns the mapping keeps it until enqueue succeeds.
+template<class Guest>
+static uint32_t returnBorrowedCopies(Guest& guest, const SendWait& packet) {
+    constexpr uint32_t vmSpace = 0x1000; // MACH_MSG_VM_SPACE
+    uint32_t result = idroid::ipc::MACH_SEND_TIMED_OUT;
+    for (const auto& copy : packet.borrowed) {
+        std::array<uint8_t, 16> desc;
+        // A different thread may have repurposed a parked send buffer.
+        if (!guest.copyIn(copy.descriptor, desc.data(), desc.size()) || desc != copy.original ||
+            !guest.accessible(copy.descriptor, desc.size(), 2)) {
+            result |= vmSpace;
+            continue;
+        }
+        const auto size = field<uint32_t>(desc.data() + 12);
+        auto data = static_cast<const uint8_t*>(packet.snapshots[copy.snapshot].get());
+        if (mapPayload(guest, desc.data(), {data, size})) {
+            result |= vmSpace;
+            continue;
+        }
+        if (!guest.copyOut(copy.descriptor, desc.data(), desc.size())) {
+            guest.machChange({idroid::ipc::kTaskName, field<uint64_t>(desc.data()), size}, true);
+            result |= vmSpace;
+        }
+    }
+    return result;
+}
+
 template<class Guest>
 std::optional<uint32_t> sendShared(Guest& guest, idroid::ipc::MsgArgs m, std::optional<uint32_t> count,
                                    std::vector<uint8_t>& aux, const ReceivePlan& plan) {
@@ -662,6 +697,14 @@ std::optional<uint32_t> sendShared(Guest& guest, idroid::ipc::MsgArgs m, std::op
                     if (!guest.accessible(source, length, 1, d[8] != 0)) return sendInvalidMemory;
                     auto view = session.mapping(temporary, length);
                     if (!view || !guest.copyIn(source, view.get(), length)) return sendInvalidMemory;
+                    if (!d[8] && d[9] == 1) {
+                        // Prior descriptors may have expanded on the wire.
+                        // The trailing bytes still match the original message.
+                        auto& copy = packet->borrowed.emplace_back();
+                        copy.descriptor = m.buf + m.send_size - rest.size() - copy.original.size();
+                        copy.snapshot = snapshots.size();
+                        std::memcpy(copy.original.data(), d, copy.original.size());
+                    }
                     snapshots.push_back(std::move(view));
                     total += length;
                     if (d[8]) deallocate.emplace_back(source, length);
@@ -895,6 +938,7 @@ std::optional<uint32_t> sendShared(Guest& guest, idroid::ipc::MsgArgs m, std::op
         sendPoll = std::min(sendPoll, Clock::now() + std::chrono::milliseconds(3));
         return std::nullopt;
     }
+    if (kr == MACH_SEND_TIMED_OUT) return returnBorrowedCopies(guest, *packet);
     if (kr) return kr;
     for (auto [source, length] : deallocate)
         guest.machChange({kTaskName, source, length}, true);
@@ -995,7 +1039,7 @@ void pollSenders(Guest& guest, Notify& notify) {
         // Never enqueue an expired packet, even if space became available
         // while this task was descheduled. Receive time starts at enqueue.
         bool expired = Clock::now() >= packet.deadline;
-        auto kr = expired ? idroid::ipc::MACH_SEND_TIMED_OUT : retryShared(packet);
+        auto kr = expired ? returnBorrowedCopies(guest, packet) : retryShared(packet);
         if (!expired && kr == idroid::ipc::MACH_SEND_TIMED_OUT) {
             packet.retryBy = Clock::now() + std::chrono::milliseconds(24);
             sendPoll = std::min(sendPoll, packet.deadline);
