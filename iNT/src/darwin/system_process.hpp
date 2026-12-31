@@ -250,11 +250,15 @@ struct IdleWorkingSet {
     using Clock = std::chrono::steady_clock;
     Clock::time_point nextSample{}, nextTrim{};
     uint64_t previousTicks = 0;
-    bool sampled = false;
+    bool sampled = false, presented = false;
     BootRole role = BootRole::ordinary;
 
     bool idle(Clock::time_point now, uint64_t ticks) {
-        const bool quiet = sampled && ticks >= previousTicks && ticks - previousTicks < 2'000'000;
+        // A compositor waiting on the GPU can use little CPU even during
+        // continuous interaction. Only an interval without a published
+        // frame can be a candidate for an explicit working-set trim.
+        const bool quiet = !std::exchange(presented, false) && sampled &&
+                           ticks >= previousTicks && ticks - previousTicks < 2'000'000;
         previousTicks = ticks; // kernel + user CPU in 100 ns units
         sampled = true;
         nextSample = now + std::chrono::seconds(2);
@@ -396,7 +400,7 @@ struct Startup {
     uint32_t bootstrapName = 0, trustBytes = 0;
     uint32_t secondaryBootstrap = 0;
     uint32_t applicationChild = 0, networkMode = 0, interactive = 0, supervised = 0, traceBootIpc = 0;
-    uint64_t pidMapping = 0, identityMapping = 0, panelMapping = 0;
+    uint64_t pidMapping = 0, identityMapping = 0, panelMapping = 0, panelWake = 0;
     uint64_t fileWake = 0, persistWake = 0;
     gpu::Handles graphics{};
     GpuMode gpuMode = GpuMode::full;
@@ -1686,6 +1690,68 @@ struct BootWorkers {
     }
 };
 
+// Borrow process handles only while the corresponding Child owns them.
+// Moving a Child during reap preserves the Windows handle value. Process
+// waits never consume a signal, so a failed or signalled batch can always
+// be checked again in PID order for the actual status and crash policy.
+class ChildWatches {
+    std::vector<HANDLE> processes, critical;
+    static bool allRunning(std::span<const HANDLE> handles) noexcept {
+        while (!handles.empty()) {
+            const auto count = DWORD(std::min<size_t>(handles.size(), MAXIMUM_WAIT_OBJECTS));
+            const auto result = count == 1 ? WaitForSingleObject(handles.front(), 0) :
+                WaitForMultipleObjects(count, handles.data(), FALSE, 0);
+            if (result != WAIT_TIMEOUT) return false;
+            handles = handles.subspan(count);
+        }
+        return true;
+    }
+public:
+    void reserve(size_t capacity) {
+        processes.reserve(capacity);
+        critical.reserve(capacity);
+    }
+    void add(const Child& child) {
+        processes.push_back(child.process.get());
+        if (child.crashBehavior) critical.push_back(child.process.get());
+    }
+    void remove(const Child& child) {
+        std::erase(processes, child.process.get());
+        if (child.crashBehavior) std::erase(critical, child.process.get());
+    }
+    void clear() {
+        processes.clear();
+        critical.clear();
+    }
+    bool allRunning() const noexcept { return allRunning(processes); }
+    bool criticalRunning() const noexcept { return allRunning(critical); }
+    bool awaitingCriticalExit() const noexcept {
+        return std::ranges::any_of(critical, [](HANDLE h) { return WaitForSingleObject(h, 0) == WAIT_TIMEOUT; });
+    }
+    size_t collectLive(std::span<HANDLE> slots, bool& overflow) const {
+        // Look one handle beyond the available slots to prove overflow.
+        // Exclude zombies from the blocking wait to avoid a busy loop.
+        auto prefix = std::span(processes).first(std::min(processes.size(), slots.size() + 1));
+        if (allRunning(prefix)) {
+            overflow = prefix.size() > slots.size();
+            const auto count = std::min(slots.size(), prefix.size());
+            std::copy_n(prefix.begin(), count, slots.begin());
+            return count;
+        }
+        size_t count = 0;
+        for (auto process : processes) {
+            if (WaitForSingleObject(process, 0) != WAIT_TIMEOUT) continue;
+            if (count == slots.size()) {
+                overflow = true;
+                return count;
+            }
+            slots[count++] = process;
+        }
+        overflow = false;
+        return count;
+    }
+};
+
 class Table {
     struct IdentityCounters {
         LONG pid, auditVersion;
@@ -1710,6 +1776,7 @@ class Table {
     Handle pidMapping;
     std::shared_ptr<BootState> boot;
     std::vector<Child> children;
+    ChildWatches watches;
     uint32_t processLimit;
     struct IdleManager {
         uint64_t started = GetTickCount64(), hidden = 0, next = 0;
@@ -1768,6 +1835,7 @@ public:
         if (processLimit < 2 || processLimit > maximumProcessLimit)
             throw std::runtime_error("invalid guest process limit");
         children.reserve(processLimit - 1);
+        watches.reserve(processLimit - 1);
         if (nested) return;
         boot->counters = {1, initAuditVersion, processLimit};
         boot->session = BootSession::create();
@@ -1828,6 +1896,7 @@ public:
                 break;
             Sleep(10);
         }
+        watches.clear();
         children.clear();
         job.reset();
     }
@@ -2133,6 +2202,7 @@ public:
         return {0};
     }
     std::optional<CriticalExit> criticalExit() const noexcept {
+        if (watches.criticalRunning()) return {};
         for (const auto& child : children) {
             if (!child.crashBehavior) continue;
             if (auto code = child.exitCode())
@@ -2141,9 +2211,7 @@ public:
         return {};
     }
     bool awaitingCriticalExit() const noexcept {
-        return std::ranges::any_of(children, [](const Child& child) {
-            return child.crashBehavior && WaitForSingleObject(child.process.get(), 0) == WAIT_TIMEOUT;
-        });
+        return watches.awaitingCriticalExit();
     }
     bool liveGroup(uint32_t group, uint32_t session) const {
         return std::ranges::any_of(children, [&](const Child& child) {
@@ -2151,26 +2219,31 @@ public:
                    WaitForSingleObject(child.process.get(), 0) == WAIT_TIMEOUT;
         });
     }
-    bool idleUntil(std::chrono::steady_clock::time_point when, HANDLE message) const {
+    bool idleUntil(std::chrono::steady_clock::time_point when, HANDLE message, HANDLE timer = nullptr) const {
         using namespace std::chrono;
         std::array<HANDLE, MAXIMUM_WAIT_OBJECTS> handles;
-        DWORD count = 0;
         // Reserve the message slot. For large sessions the caller polls all
         // child states on each wake, including handles beyond the Win32 limit.
         const auto slots = handles.size() - (message ? 1u : 0u);
         bool overflow = false;
-        for (auto& child : children) {
-            if (WaitForSingleObject(child.process.get(), 0) == WAIT_TIMEOUT) {
-                if (count == slots) {
-                    overflow = true;
-                    break;
-                }
-                handles[count++] = child.process.get();
-            }
-        }
+        DWORD count = DWORD(watches.collectLive(std::span(handles).first(slots), overflow));
         if (!count) return false;
         const auto messageIndex = count;
         if (message && count < handles.size()) handles[count++] = message;
+        // A millisecond timeout can cost a full Windows tick during early
+        // boot. Use the scheduler's timer only in a spare slot. Never evict
+        // a process or consume a message to make room for the deadline.
+        if (timer && count < handles.size() && when != steady_clock::time_point::max()) {
+            using Tick = duration<int64_t, std::ratio<1, 10000000>>;
+            LARGE_INTEGER due{};
+            due.QuadPart = -ceil<Tick>(when - steady_clock::now()).count();
+            if (due.QuadPart >= 0) return false;
+            if (SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE)) {
+                handles[count] = timer;
+                const auto result = WaitForMultipleObjects(count + 1, handles.data(), FALSE, INFINITE);
+                if (result != WAIT_FAILED) return message && result == WAIT_OBJECT_0 + messageIndex;
+            }
+        }
         auto remaining = ceil<milliseconds>(when - steady_clock::now()).count();
         if (remaining <= 0) return false;
         auto result = WaitForMultipleObjects(count, handles.data(), FALSE,
@@ -2183,6 +2256,10 @@ public:
         using namespace idroid::darwin;
         bool found = false;
         auto first = children.begin(), last = children.end();
+        if (selector == -1 && children.size() > 1 && watches.allRunning()) {
+            if (noHang) return Result{0};
+            return std::nullopt;
+        }
         if (selector > 0) {
             // Monotonic PIDs are unique even while a zombie awaits reap.
             auto record = child(uint32_t(selector));
@@ -2219,6 +2296,7 @@ public:
                 BootMemory::Lock lock(boot->memory, 1);
                 if (lock.owner) boot->posters.retire(pid);
             }
+            watches.remove(*it);
             children.erase(it);
             return Result{pid};
         }
@@ -2390,7 +2468,7 @@ public:
         state.textBytes = uint32_t(strings.size());
         if (!Files::validBootFiles(descriptors)) return {EINVAL_, true};
         BootAudit audit{state.pid, state.credentials.uid, state.credentials.gid, state.auditVersion};
-        Handle panelWriter;
+        Handle panelWriter, panelWake;
         std::array<gpu::Handle, 4> gpuHandles;
         if (!application) {
             state.gpuMode = gpuMode;
@@ -2406,6 +2484,14 @@ public:
             panelWriter = duplicate(panel->handle());
             if (!panelWriter) return {EAGAIN_, true};
             state.panelMapping = uintptr_t(panelWriter.get());
+            if (panel->wakeEvent()) {
+                HANDLE copy = nullptr;
+                if (DuplicateHandle(GetCurrentProcess(), panel->wakeEvent(), GetCurrentProcess(),
+                                    &copy, EVENT_MODIFY_STATE, TRUE, 0)) {
+                    panelWake.reset(copy);
+                    state.panelWake = uintptr_t(copy);
+                }
+            }
         }
         auto endpoint = wantsBootstrap ? grantBootstrap(audit, proxy) : BootstrapEndpoint{};
         const bool needsBootstrap = wantsBootstrap && !endpoint.name;
@@ -2505,6 +2591,7 @@ public:
         if (persistWake) inherited.push_back(persistWake.get());
         if (identityWriter) inherited.push_back(identityWriter.get());
         if (panelWriter) inherited.push_back(panelWriter.get());
+        if (panelWake) inherited.push_back(panelWake.get());
         for (const auto& h : gpuHandles) if (h) inherited.push_back(h.get());
         if (section) inherited.push_back(section.get());
         if (index) inherited.push_back(index.get());
@@ -2628,6 +2715,7 @@ public:
                             manager && publishWorker ? idleSlot(state.pid) : nullptr,
                             {initialImage.uuid, state.processUniqueId, state.parentUniqueId,
                              int32_t(state.auditVersion), int32_t(state.parentVersion), {}}, initialImage});
+        watches.add(children.back());
         if (trace) {
             std::fprintf(stderr, " pid=%u host-pid=%lu suspended=%d%s", state.pid, process.dwProcessId,
                          suspended, needsBootstrap ? " bootstrap-pending" : "");

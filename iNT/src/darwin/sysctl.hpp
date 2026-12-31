@@ -35,8 +35,10 @@ class Sysctls {
         if (dir.error) return;
         std::string product;
         size_t count = 0;
+        constexpr std::string_view prefix = "com.apple.jetsamproperties.", suffix = ".plist";
+        std::wstring pattern(prefix.begin(), prefix.end());
+        pattern += L'*';
         auto result = files.bulkEntries(dir.value, count, [&](std::string_view name) {
-            constexpr std::string_view prefix = "com.apple.jetsamproperties.", suffix = ".plist";
             if (!name.starts_with(prefix)) return true;
             name.remove_prefix(prefix.size());
             if (!name.ends_with(suffix)) return true;
@@ -50,7 +52,7 @@ class Sysctls {
             }
             product = name;
             return true;
-        });
+        }, pattern);
         files.close(dir.value);
         if (result.error || product.empty()) return;
         product.push_back('\0');

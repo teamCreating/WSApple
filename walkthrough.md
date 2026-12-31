@@ -5071,3 +5071,199 @@ The x64 translator can chain direct A64 branches between identity-mapped instruc
 Compared two 6f51112 runs and two optimized runs on the same Phigros route. Pooled host paints/s changed from 50.59 to 56.60 at title, 15.96 to 17.85 in chapter, 39.18 to 44.20 in selection and 83.90 to 88.74 on 光 HD 7 without note input. Chapter median fills fell from 1286.5 to 804 but P99 interval rose from 116.08 to 117.21 ms. The separate memory-only chart trial reached 79.01 paints/s. See docs/ios-frame-profile.md and the linked counters for conditions.
 
 Built x64 and passed seven Unicorn checks covering budgets, indirect and direct branches, TLB, store and load exits, comparisons and SVC arguments and results. Five firmware checks passed for UIKit activation, display links and pthread behavior.
+
+## 2026-12-31 00:45:12 +08:00 — Phase 5A Safari resources
+
+The D27AP 24C69 SystemOS overlay contains nested toolbar presets, scripts, page templates and localization tables that the fixed language list missed. Enumerate the nine Safari and WebKit framework trees from the matching IPSW, validate each path against its bundle and use the existing OS-first overlay extraction. Keep AutoFillUI on OS. This leaves signed app staging and volume reuse unchanged.
+
+Verified 28 firmware tests and 8 iDroid tests. The rebuilt extractor enumerated 1,523 overlay files on the local IPSW. A second inventory check found all 1,526 paths including AutoFillUI in the isolated system root. This checks file coverage only. Interactive app behavior requires a separate launcher session.
+
+## 2026-12-31 01:09:09 +08:00 — Launcher session diagnostics
+
+The previous system session ended with only the tail of launchd warnings visible. Added opt-in stderr logging for system boots only, with a separate UTC file per session and a 256 MiB limit. The launcher keeps draining stderr after reaching the limit. Built the x64 WinUI launcher with no warnings and verified a restart on the existing volume produced live launchd events.
+
+## 2026-12-31 01:17:01 +08:00 — First-boot stock applications on D27AP 24C69
+
+Added 30 removable apps to the existing first-boot policy. Each entry binds the firmware executable SHA-256, identifier, CodeDirectory hash and explicit signed container requirement to the matching 24C69 static trust cache. Kept the existing parent, category, DER entitlement and container checks. Bundles without an explicit supported container policy remain excluded. Existing volumes keep their installation state.
+
+Enumerated complete regular-file trees for 28 apps. Health and Reminders have Windows-incompatible wildcard credential names, so their root files, signatures, app intents and plug-ins use scoped extraction. Validated 4,408 listed files against the local root. The x64 launcher created 33 bundle containers on a fresh volume. The native codesign --staged-apps test passed for all 33, along with 29 firmware tests and 8 iDroid tests. These checks cover staging and launch authorization, not foreground rendering.
+
+## 2026-12-31 01:26:34 +08:00 — Registered app verification
+
+The native --registered-apps test stopped on an image open in a deep launcher profile with widget paths up to 277 characters. Read the verified app and widget paths through the same handle-relative mounted-image operations as the system worker. The same profile now passes all 33 registrations, including the required data container and widget checks.
+
+SpringBoard wrote two pages and four dock entries. The first foreground attempt was interrupted by repeated backboardd render-pipeline failures. The packaged bridge dated December 28 predates the December 30 GPU changes. Rebuilt wsm_reims.dll and verified the installed copy matches the new release binary before restarting through WinUI.
+
+## 2026-12-31 01:27:55 +08:00 — Refresh cached workspace graphics bridges
+
+A branch switch left a December 28 DLL in the Cargo target directory even though the checkout includes newer attachment formats. When packaging a workspace bridge with both pinned source checkouts present, run the existing incremental vGPU build first. Preserve the external WSM_REIMS_DLL override and prebuilt-only deployments. Parsed the PowerShell script and ran the packaging branch with an isolated output path. Cargo finished in 0.24 seconds and the copied file matched the release SHA-256.
+
+## 2026-12-31 01:40:09 +08:00 — Demand-paged anonymous arenas for WebContent
+
+Safari opened its start page, bookmarks and text input. The separate WebContent process trapped at JavaScriptCore+0xbce000. The matching cache identifies the fatal Gigacage allocation failure. Its private anonymous RW mmap requests 32 GiB, trims both sides around a 16 GiB boundary and advises the surviving range as reusable.
+
+On paging backends, represent large private anonymous RW allocations as cold address intervals between the heap and the commpage window. Allocate resident pages only on access or protection changes. Track replacement, region lookup and partial unmap alongside existing mappings, retaining private memory accounting and rejecting execute access. No JavaScriptCore environment overrides or binary patches.
+
+Rebuilt the host. The --jetsam and full native memory suites passed, including alignment, both trims, first access, protection checks, upper bound, reuse hints and release. The launcher reboot restored the Mercury wallpaper and the Safari dock icon.
+
+## 2026-12-31 01:45:47 +08:00 — Diagnose WebKit message failures
+
+WebContent passed the previous Gigacage failure and checked in. On address-field activation MobileSafari trapped in the WebKit IPC sendMessage failure path. Added bounded Mach send failure metadata to the existing opt-in boot metrics, with no payloads, port names or addresses. Rebuilt and confirmed the launcher records failed sends with the originating guest PID and return code.
+
+## 2026-12-31 01:56:42 +08:00 — Preserve distinct send failures
+
+The launcher restored 34 SpringBoard entries including folders' contents. Camera is installed but absent from the layout. In Safari the on-screen keyboard entered data:,ok and the page began loading. The GPU extension exited with status 1 before navigation. MobileSafari later trapped at the WebKit sendMessage error path and the page never displayed its text.
+
+Repeated queue timeouts exhausted the per-process diagnostic limit before the failure. Deduplicate by message ID, header flags and result and separately bound rejected descriptor diagnostics. The x64 host rebuilt with the existing four initializer warnings. No changes to Mach right acceptance.
+
+## $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss zzz') — Batch System Mode child process checks
+
+On every system call and scheduler pass the supervisor inspected the whole child table for critical exits. An any-child wait also queried each process individually. Keep ordered, non-owning handle lists for all children and the subset with a crash policy. Probe in batches up to the Windows wait limit. Only a timeout proves a batch is still running. On a signal or a failed query, use the original ordered status checks, crash policy and wait4 writeback. Remove handles before releasing their owners. The idle wait still reserves the IPC event slot and uses the same overflow deadline. Guest clocks, service selection, graphics settings and process limits are unchanged.
+
+Compared the 0.1.1 and updated Table methods in optimized local test builds. The fixture opened distinct Windows handles to the same live process, set a message event for idle waits and assigned every twelfth record a crash policy for the critical subset. Eight alternating pairs, with median elapsed microseconds per call below. This measures host supervision cost only. The single-child measurements were within about 3% for wait and idle.
+
+| Operation | 96 before | 96 after | 191 before | 191 after |
+| --- | ---: | ---: | ---: | ---: |
+| Nonblocking wait for any child | 16.27 | 5.64 | 34.39 | 11.08 |
+| Idle wait with a ready message | 14.30 | 7.42 | 15.82 | 7.33 |
+| Critical subset check | 1.41 | 0.72 | 2.86 | 1.07 |
+
+The native child-watch regression covers the Win32 limit, a zombie beyond the first batch, live critical handles, removal and order. A local Table fixture additionally exercised real child exits, group selection, failed writeback and retry, one-shot message wake, crash and nonzero exit handling. All 90 Phase5A tests passed. Rebuilt the x64 host and GPU bridge with the existing warnings. The registered-apps check passed for 33 apps. The launcher reopened the same 24C69 data volume at clock divisor 6 and displayed the SpringBoard wallpaper, icons and Dock. The two blank widgets persisted. Concurrent test builds and varying launch order preclude a reliable boot-time comparison.
+
+Safari displayed its start page on first launch and the tab overview on relaunch. Both attempts ended in SIGTRAP. Both the 0.1.1 session and this build logged the same two final send failures for message 0xdba1dba (0x10000004 and 0x1000000c). WebContent also trapped in both sessions. Tab navigation could not be verified. No Mach IPC or WebKit behavior was changed.
+
+Clock opened from the Home Screen and switched from World Clock to Alarms. Left the launcher session running on Alarms.
+
+## 2026-12-31 03:16:20 +08:00 — Correct the System Mode volume fixture
+
+The boot data test returned 81 on a clean build of 28bb256 and on the updated host. The volume projection already reports ATTR_CMN_FNDRINFO in validattr for both system mounts. The fixture still expected the earlier mask. Include that bit in the expected capabilities and keep all word, padding, length and nativeattr checks. Rebuilt the guest and confirmed test_boot_system_data passes on both hosts without changing volume behavior.
+
+## 2026-12-31 03:20:26 +08:00 — Reduce direct launcher preparation time
+
+Use one parsed launchd registry per direct launch for service policy and volume checks. Resolve program paths only for the labels needed by the override inventory, after grouping duplicate labels. Continue to generate the full TSV and retain the inspection JSON and binary plist for the collector. The direct launcher previously discarded those two files. No policy is reused across boots.
+
+Compared separate Python process launches on the same 24C69 firmware with two isolated, marked data volumes in skip-setup mode. One warm-up and six alternating pairs while a System Mode session was running. Median preparation was 2.118 s before and 0.922 s after. This includes Python startup and volume preparation. The TSV and all 11 volume files matched byte for byte in each pair using the same Python hash seed within each pair to stabilize dictionary ordering. Different seeds can change XML key order. The collector and daily launcher test now compares the policy bytes as well as volume files. All 90 Phase5A tests passed.
+
+## 2026-12-31 03:22:38 +08:00 — Reduce System Mode startup waits and panel latency
+
+On the launcher path each worker used to enumerate the entire LaunchDaemons directory when looking up the hardware memory profile. Start that private VFS scan with a native filename filter. Keep the same record parser, exact guest name validation and ambiguity handling. A missing query API or unsuccessful initial batch falls back to regular enumeration. The expanded fixture spans multiple directory batches and includes case variants, invalid product names and unrelated files.
+
+Reuse the scheduler's high-resolution timer for finite child waits when a spare Windows wait slot exists. The full-set fallback, message priority, process status checks and timer resolution outside the scheduler are unchanged. The panel now wakes its reader after a committed publish or withdrawal, and on accepted host contacts. Writers inherit signal-only access alongside the existing panel mapping. The reader still checks sequence and route ownership and retains the 8 ms fallback for timed gestures, unavailable notifications and subscription changes. The optional boot metrics log the first frame submitted to the desktop before presentation is confirmed.
+
+Local measurements on the same 24C69 firmware and x64 host:
+
+| Controlled operation | Previous median | New median |
+| --- | ---: | ---: |
+| Open, enumerate and close the profile directory | 242.65 µs | 73.95 µs |
+| Child wait with a requested 3 ms deadline | 12.42 ms | 3.41 ms |
+| Synthetic frame publication to reader pickup | 15.23 ms | 0.022 ms |
+
+Four alternating process pairs produced 48 groups of 50 scans per build with identical match counts. Frame pickup used 240 small shared-panel samples per path with the producer sleeping 1 ms before publishing, which tends to synchronize with Windows timer ticks. It excludes composition, guest execution and screen refresh. A separate fixture alternated 40 waits per path, including cases with no message handle, and verified message wakes at 1 through 96 children. The slower relative subcache open experiment and the inconclusive alternate memory mapping were discarded.
+
+The 19 boot tests, 90 Phase5A tests, pointer tests and native panel/registration checks passed, including 33 staged apps. The GPU build's two test groups passed (55 and 47). The first updated host submitted a frame at 158.288 s. Some icons were still loading after four minutes during concurrent tests. Clock opened and switched from World Clock to Alarms. Closing the window returned exit code zero and left no iuwp processes.
+
+With the updated launcher preparation the interval from log creation to the first launchd clock sample was 1.97 s, compared with 3.14 s on 28bb256 and 3.18 s before the launcher change on the updated host. This uses the logged 24 MHz clock with divisor six and the host performance counter. Keep this interval separate from time to an interactive Home Screen.
+
+A second boot using the same launcher profile without concurrent tests submitted its first frame at 159.527 s. Icon rendering remained slow. At 229 s after the launchd clock sample the icon service had consumed 119.48 CPU seconds and was still populating the first page. No whole-boot or guest FPS speedup is established.
+
+## 2026-12-31 03:36:39 +08:00 — Verify the retained System Mode configuration
+
+Repeated six alternating preparation pairs with the emulator closed while a host build ran. The median fell from 0.916 s to 0.578 s. The generated TSV and 11 volume files still matched within each pair.
+
+Tested a larger translated code cache for iconservicesagent (128 MiB vs 32 MiB). At approximately 256 s after the first launchd clock sample the larger cache had populated eight first-page icons versus seven with the default, with 265 MiB vs 188 MiB of private memory. The first frame was submitted at 164.893 s vs 159.527 s. One extra icon in a single comparison was insufficient evidence to justify the memory cost. Discarded the experiment and verified the restored host binary against the saved tested build by SHA-256.
+
+Launched System Mode again with the WinUI launcher and the same 24C69 profile. The first launchd clock sample came 1.98 s after log creation. The panel submitted its first frame after 159.961 s. The Home Screen appeared with icons still loading. Opened Clock during loading and switched from World Clock to Alarms. This checks the input path and application launch without establishing a frame rate or end-to-end input latency improvement.
+
+## 2026-12-31 08:00:35 +08:00 — Count real System Mode window paints
+
+Pass each published panel sequence into the existing desktop frame profiler when IUWP_BOOT_METRICS is enabled. A repaint keeps its original sequence, so the first successful paint of each sequence can be counted once. This does not capture pixels or enable tracing for normal boots. Built the x64 host and verified D3D12 paint records with the WinUI launcher. With 24C69 at 390×844@3, animations in Clock showed roughly 100 ms between new frames even though most paints took 4–8 ms. The running stopwatch settled around 200 ms. Both intervals are consistent with the launcher's sixfold guest time scaling. Measure subsequent trials by host elapsed time.
+
+## 2026-12-31 08:17:29 +08:00 — Reuse retired System Mode GPU snapshots
+
+A windowed boot was creating a shared D3D11 texture, duplicating its NT handle and importing it into D3D12 on every frame. Keep up to five stable slots in the broker, enough for the three swap-chain flights, a queued frame and a producer. The supervisor advertises unused slots with the next acquire. A pending ticket keeps its own reference. The current frame and queued GPU copies retain the supervisor lease through fence retirement. A busy or mismatched pool takes the original one-shot path. An unfenced consumer disables recycling. The ticket lifetime, capture path and three-ticket backlog remain unchanged. The pool can retain about 57 MiB of image storage at 1170×2532, including images already in flight.
+
+Extended system_gpu with held-frame pixel checks across saturation, handle reuse and the consumer veto. Both system_gpu and system_gpu_panel passed on the Intel Arc 130T, including D3D12 presentation, CPU fallback and return to GPU. Rebuilt the x64 host. All 19 selected boot and 90 Phase5A tests passed. During the 30-second stopwatch sample at clock divisor three, median desktop paint time was 3.833 ms without recycling and 0.426 ms with recycling. This measures window work only. The two runs produced 300 and 289 new paints respectively. The lower paint cost alone did not raise stopwatch throughput.
+
+## 2026-12-31 08:17:47 +08:00 — Increase interactive System Mode cadence in the WinUI launcher
+
+Use the existing offline clock divisor three by default in the launcher. Six limited a 60 Hz guest animation to around ten updates per host second. The compatibility checkbox selects the previous divisor six before launch. This affects all guest time including timers, gesture timing and watchdog deadlines. A slower machine can need the previous setting to avoid launch timeouts. Keep a single clock for the entire process tree, the 192 process limit, the original service policy, GPU composition, 390×844@3 display and the same data volume. Standalone application mode and CLI defaults are unchanged.
+
+Measured the first completed D3D12 paint for each panel sequence on the same host and 24C69 volume. The stopwatch window covers the 30 host seconds immediately before switching tabs. Then clicked Alarms and Stopwatch alternately six times with a 3.5 s pause after each click. The mixed interval includes static time, input handling and rendering. It lasted 22.28, 22.54 and 22.28 seconds respectively. Rates count new published frames, without checking individual pixels or physical monitor refresh.
+
+| Configuration | Stopwatch paints / FPS | Tab sequence paints / FPS | Tab interval P95 | Longest tab interval | Median tab paint |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Original divisor 6 | 150 / 5.00 | 112 / 5.03 | 319 ms | 599 ms | 5.619 ms |
+| Divisor 3 only | 300 / 10.00 | 91 / 4.04 | 486 ms | 832 ms | 4.492 ms |
+| Divisor 3 with pooled scanout | 289 / 9.63 | 142 / 6.37 | 256 ms | 1216 ms | 0.489 ms |
+
+These are single trials. Host memory pressure and background icon loading varied. The final run entered Clock after more icons had loaded. A long interval can include an idle page. The results do not establish minimum FPS or faster interaction in every app. The previous long session had ended in a launchd assertion before this work began. Long-duration stability remains unverified.
+
+Opened Clock, started, stopped and reset the stopwatch, switched tabs and returned home via F8. A horizontal drag did not visibly switch stopwatch faces. No Safari navigation check in this pass. The launcher built in build/LauncherFps while another launcher was using the standard output. Ran the launcher UI test against this build with the isolated test profile. The first cleanup hit the busy guard while the empty library was already visible. Wait for settings to become enabled again. First run, logo persistence, compatibility toggle and library navigation then passed.
+
+## 2026-12-31 08:46:43 +08:00 — Reduce System Mode stalls during display updates
+
+During two long Clock frame intervals (494 and 664 ms), Clock consumed about 484 and 641 ms of CPU time respectively. Published sequences arrived in order throughout the sampled interaction windows. The pauses point to work before publication. The compositor also repeatedly polled port sets and periodically lost resident pages during steady animation.
+
+- Retain stable port map node addresses in ordered port sets and check live queue state on each probe. Remove memberships before moving receive rights or extracting nodes. Skip the failed single-port tree search when a receive-cache miss names a set.
+- Combine signaling and waiting on each side of the serialized Windows GPU mailbox with SignalObjectAndWait. Keep the existing timeout, failure handling and explicit shutdown acknowledgement.
+- Treat successful scanout as activity for the current two-second working-set sample. This avoids trimming the compositor while it waits on GPU work. Quiet intervals still allow trimming. Windows can still reclaim memory. The tradeoff is more resident memory during interaction.
+
+Rebuilt the x64 host and launched through the WinUI launcher on the existing 390 × 844 @3x profile, Intel Arc 130T D3D12, divisor 3. Counted completed host paints once per new panel sequence using QPC. Each Clock round alternated Alarms and Stopwatch six times with a running stopwatch and 3.5 seconds between taps. These windows include idle time. They measure host paint cadence, without measuring physical refresh or input latency.
+
+| Clock rounds | Paints / seconds | FPS | Median interval | P95 | P99 | Maximum | Intervals over 250 ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Before, two warm rounds | 309 / 44.305 | 6.97 | 128.8 ms | 292.0 ms | 384.5 ms | 664.4 ms | 28 / 307 (9.1%) |
+| After, four warm rounds | 662 / 88.846 | 7.45 | 119.2 ms | 286.7 ms | 407.3 ms | 592.2 ms | 45 / 658 (6.8%) |
+| After, all six rounds | 885 / 133.72 | 6.62 | 130.0 ms | 345.7 ms | 490.2 ms | 592.2 ms | 102 / 879 (11.6%) |
+
+The first two post-launch rounds reached 5.01 and 4.93 FPS with background icon processing active. There was no matching early baseline. Warm rounds reached 7.03, 7.28, 7.84 and 7.66 FPS. Warm P99 worsened and occasional long stalls remain. Separate trials of preferred CPU sets were inconclusive, so no scheduling overrides were retained.
+
+In separate 25-second steady stopwatch windows both builds painted 250 frames (10 FPS). P95 changed from 113.3 to 115.1 ms and maximum from 131.2 to 120.2 ms. Backboardd page faults (soft and hard combined) fell from 13,037 to 135. Its working set previously fell from 95.3 to 14.1 MiB and remained near 115 MiB in the new sample.
+
+Passed trust_ports, native-memory, system_gpu, system_gpu_panel, 19 boot tests and 90 Phase5A tests. Added tests for multi-set move and destruction and the activity sample reset. Verified Clock tab changes and stopwatch start, stop and reset. Restored the inactive 12-minute timer selection and left the launcher session running. Safari and long-session stability were not retested.
+
+## 2026-12-31 09:55:32 +08:00 — Reduce indirect branch conflicts in the x64 ARM64 translator
+
+Profiling of the Clock interaction had identified translated code and block dispatch as CPU costs. A direct-mapped jump cache can repeatedly evict both members of an alternating branch pair. Give each target a second position in the adjacent slot, probing its natural position first. A refill moves the previous occupant to the paired slot. Hits do not write to the cache. The table keeps the same size. The tradeoff is an extra probe on a primary miss and competition with the adjacent index.
+
+The indirect helper, CPU loop and explicit translation request all use the same full-key check, including flags, trace state, cluster and invalidation bits. Single-block removal checks both positions by identity. The low-bit pairing stays inside the existing aligned page flush for 4 KiB and 16 KiB mappings. The full flush clears the entire array. The patch is part of the x64 Unicorn build signature and applies to both System and Application Mode. Guest clocks, scheduling policy, GPU behavior and the native ARM64 backend are unchanged.
+
+Extended the indirect branch test to require 8,190 cache hits after two cold exits in both layouts. Request the two different block lengths through the explicit cache API before removal, execute permission changes and remapping.
+
+Earlier candidate measurements used six alternating baseline and candidate invocations with seven samples each per layout. Median thread cycles per branch changed from 112.22 to 20.28 in the intentional collision case and from 18.42 to 18.65 without collisions under concurrent load. Full-table hits in the collision case fell from 8,190 to zero. These figures describe a synthetic loop. No Clock FPS improvement or 30 FPS result has been established. The isolated launch had not painted after 204 seconds under memory pressure when live observation stopped.
+
+Before the final helper consolidation the x64 indirect, budget, launchd and SVC checks passed, along with 90 Phase5A tests, 30 boot tests with the IPC bridge, and 16 cache tests after relinking the standalone fixtures using the ld64.py recipe. Final review was static only. Applied the patch over the pinned patched Unicorn tree, checked all probe, refill and invalidation sites, ran Clang syntax checks on cpu-exec.c, tcg-runtime.c, translate-all.c and unicorn_indirect.c, parsed the PowerShell build script and ran git diff --check. The consolidated source has not been runtime-tested.
+
+## 2026-12-31 10:13:49 +08:00 — Reduce A64 dispatch and scheduler overhead
+
+An indirect branch missing both paired jump-cache slots entered the generic lookup and probed the same slots again. On x64 the validated A64 path now passes the original hash, flags and cluster-adjusted compilation mask to an out-of-line full-table refill. A missing translation still exits through the normal epilogue. Dynamic and single-step state still use the generic CPU lookup. Keep all address, state, trace and invalidation comparisons. Retain the existing combined comparison on ARM64 hosts.
+
+Compared optimized x64 assembly with 5bf950a using the pinned sources and the same Clang target and O3 flags. Inlining the shared helper allows the normal entry to omit the optional diagnostic counters. Short-circuit key comparisons reduced saved nonvolatile registers from three to zero in the production lookup. The generated helper has no stack frame or ordinary calls and tail-transfers to the refill or dynamic path on misses. This trades additional conditional branches for lower register pressure. It establishes a code-generation change only.
+
+In the translated scheduler a blocked thread can become ready before another guest thread runs. Defer its CPU snapshot until another thread or worker is actually selected. Retain the pre-poll synchronization stamp, pending result delivery, exclusive reservation handling on switches and the existing ready queue order. Reuse the timer scan on early rotations, recompute after polling work and skip counting thread slots when an idle worker can be reused.
+
+Store pending wait4 argument banks only for blocked callers in ascending thread-slot order. This avoids scanning all 65 slots on every scheduler poll at the cost of allocating a map entry when blocking. Check the earliest finite receiver deadline once per wake probe and avoid clock reads for indefinite waits. Actual completion still checks message and semaphore state before timeouts.
+
+Added regression cases for a full-table hit after three targets contend for a pair and for independent finite and indefinite Mach receives terminated in reverse order. Verified patch application on both host architectures, parsed the build script and checked the x64 C and C++ translation units with Clang syntax-only diagnostics. Existing initializer and Winsock include-order warnings remain. Reviewed optimized assembly and ran git diff --check. Static review only. No guest, launcher, test executable or UI was run for this change. Runtime behavior, frame cadence and latency remain unverified.
+
+## 2026-12-31 10:26:25 +08:00 — Reuse Phase 5B resident pass grouping in System Mode
+
+Based on the Stage 2 CPU work at 95f0af3. The shared vGPU client already records bounded groups of resident passes and submits them on a terminal draw, readback or resource barrier. Use its existing empty drain to probe support once per System Mode queue at the first eligible private pass. This preserves lazy connection on queue creation. Unsupported bridges stay synchronous. IUWP_BATCH_PASSES=0 disables grouping and the standalone drawable pipeline keeps its previous selection policy.
+
+Track the last successful resident submission across encoder chunks. A successful terminal render submits preceding passes, so a normal grouped commit avoids the extra empty GPU request. Failed, empty and blit-only tails retain a drain if a group may be pending. Finish draws before releasing temporary stage uploads or multisample depth attachments because those releases would force submission anyway. Keep live IOSurface reads and writes out of deferred groups and reject continuation writes at the shared store before publication. Preserve the system broker fence waits, snapshot ownership and synchronous completion semantics. Each draw still travels through the existing GPU channel.
+
+Extended system_gpu_panel with shared continuation rejection, private clears, explicit drain, readback and a shared terminal draw observed by a second client. Clang syntax checks passed for the arm64e system and arm64 standalone Metal and presentation sources with warnings as errors, and for the x64 system_gpu_panel, system_gpu, trust_ports and main translation units. Existing initializer and Winsock include-order warnings remain in trust_ports. Checked the patch with git diff --check. Static validation only. No launcher, guest, window or test executable was used. Actual frame cadence and runtime compatibility are unverified.
+
+## 2026-12-31 10:41:23 +08:00 — Stage 3 GPU submission, synchronization and resource reuse
+
+Share the standalone drawable pipeline's single outstanding submission, bounded completion tickets and private resource tracking with the system GPU client. The system guest probes queued drawing on first use. It can overlap CPU work with the last eligible private render. The worker owns a copy of the command bytes and releases it at completion even when a ticket is retained. A subsequent bridge access waits for that client. Status checks and ticket retirement stay local. Keep handler delivery, unretained commands, live IOSurface access, temporary resource cleanup and pending pass groups synchronous. Explicit submission waits confirm broker completion. IUWP_PIPELINED=0 disables private asynchronous draws independently of IUWP_BATCH_PASSES.
+
+Use the broker's D3D11 copy timeline for presentation. Export a shared fence when available, duplicate its handle once per worker and enqueue the wait on the existing D3D12 flip queue. Order the D3D11 fallback copy against the same timeline. Captures, synchronous consumers and workers without a shared fence retain the blocking acquire. Consecutive snapshots use the ordered broker context. External accesses check the target's latest copy, or all views imported by that client when shader inputs may alias another surface. Skip the view scan when the timeline is complete. Keep the display lease until the consumer fence retires. Resize only available snapshot slots and give replacements a new generation to invalidate cached imports.
+
+Combine deferred client creation with the first command and combine a new surface binding with its initial upload. Publish the key only after both operations succeed. Copy contiguous pixels in one operation and preserve the row path for padded images. Retire up to 32 validated private names locally and send them with the next broker call. A full batch forces a handoff. Shared views and releases that may flush a render group remain synchronous. The internal mailbox layout changed, so the host and GPU worker must come from the same build.
+
+Extended system_gpu and system_gpu_panel coverage for failed first use, release batching and duplicate names, asynchronous status and failure, early release, client isolation, readback barriers, synchronous captures, queue waits and pool resizing with outstanding display leases. Both arm64e system and arm64 standalone guest sources passed Clang syntax checks with warnings as errors. The x64 system_gpu, system_gpu_panel, desktop, main and trust_ports translation units passed syntax checks with existing initializer and Winsock include-order warnings. Checked whitespace with git diff --check. Static verification only. No executable tests, launch, display interaction or FPS measurements were performed. Hardware fence interoperability, runtime behavior and the 30 FPS target remain unverified.
+
+## 2026-12-31 11:37:18 UTC+08:00 · Integrate translated iOS optimizations with upstream main
+
+Merged d43405e with 3bfe7e1. Kept both appended walkthrough histories in timestamp order. The paired jump cache, identity-page branch linking and TLB changes merged without source conflicts. Built the Windows x64 host and passed the shared TLB, budget, indirect branch, memory exit, comparison and two SVC checks.

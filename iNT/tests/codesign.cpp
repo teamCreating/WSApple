@@ -796,6 +796,33 @@ static bool checkBootPanel() {
            copy.boot.sequence == 2 && copy.variedBootRGB();
 }
 
+static bool checkPanelWake() {
+    using namespace iuwp;
+    using namespace iuwp::system_process;
+    Display display{2, 1, 2};
+    BootPanel panel(display, nullptr, true);
+    BootPanel writer(display, panel.handle());
+    auto event = duplicate(panel.wakeEvent());
+    if (!event) return false;
+    writer.adoptWake(event.release());
+    auto ready = [&] { return WaitForSingleObject(panel.wakeEvent(), 0) == WAIT_OBJECT_0; };
+    BootPanel::Stamp stamp{13, 23, 1, 42, 0}, shown{};
+    Frame frame{}, copy{};
+    frame.width = 4;
+    frame.height = 2;
+    if (ready() || writer.publish(frame, stamp) || ready()) return false;
+    frame.bgra.resize(32);
+    if (!writer.publish(frame, stamp)) return false;
+    ++stamp.token;
+    frame.bgra[0] = 23;
+    if (!writer.publish(frame, stamp) || !ready() || ready() || !panel.take(copy, shown) ||
+        shown.sequence != 2 || copy.bgra != frame.bgra || panel.take(copy, shown)) return false;
+    if (writer.clear(13, 23, 1, 3) || ready() || !writer.clear(13, 23, 2, 3) ||
+        !ready() || !panel.take(copy, shown) || shown.surface || shown.sequence != 3) return false;
+    panel.notifyReader();
+    return ready() && !panel.take(copy, shown) && !ready();
+}
+
 static bool checkPanelPointers() {
     using namespace iuwp;
     using namespace iuwp::system_process;
@@ -2094,6 +2121,56 @@ static bool checkChildLookup() {
     return check();
 }
 
+static bool checkChildWatches(HANDLE exited) {
+    using namespace iuwp::system_process;
+    std::vector<Child> records(MAXIMUM_WAIT_OBJECTS + 1);
+    ChildWatches watches;
+    watches.reserve(records.size());
+    std::array<HANDLE, MAXIMUM_WAIT_OBJECTS> slots{};
+    bool overflow = true;
+    if (!watches.allRunning() || !watches.criticalRunning() || watches.awaitingCriticalExit() ||
+        watches.collectLive(slots, overflow) || overflow) return false;
+    for (auto& child : records) {
+        child.process.reset(OpenProcess(SYNCHRONIZE, FALSE, GetCurrentProcessId()));
+        if (!child.process) return false;
+        child.crashBehavior = 0;
+    }
+    auto& tail = records.back();
+    tail.process = duplicate(exited);
+    if (!tail.process) return false;
+    tail.crashBehavior = iuwp::spawn_abi::panicOnCrash;
+    for (auto& child : records) watches.add(child);
+    // A zombie just beyond a full wait set must be seen by wait4, but
+    // must not count as an extra live process for the idle timer.
+    if (watches.allRunning() || watches.criticalRunning() || watches.awaitingCriticalExit() ||
+        watches.collectLive(slots, overflow) != slots.size() || overflow) return false;
+    auto withMessage = std::span(slots).first(slots.size() - 1);
+    if (watches.collectLive(withMessage, overflow) != withMessage.size() || !overflow) return false;
+    watches.remove(tail);
+    records.pop_back();
+    if (!watches.allRunning() || !watches.criticalRunning() || watches.awaitingCriticalExit()) return false;
+
+    // Reaping moves Child objects. Their process handles and the relative
+    // order of all surviving watches must remain stable.
+    watches.clear();
+    records.front().process = duplicate(exited);
+    if (!records.front().process) return false;
+    records[1].crashBehavior = iuwp::spawn_abi::panicOnCrash;
+    records.back().crashBehavior = iuwp::spawn_abi::panicOnNonzeroExit;
+    for (const auto& child : records) watches.add(child);
+    if (watches.allRunning() || !watches.criticalRunning() || !watches.awaitingCriticalExit() ||
+        watches.collectLive(withMessage, overflow) != withMessage.size() || overflow) return false;
+    watches.remove(records.front());
+    records.erase(records.begin());
+    if (!watches.allRunning() || !watches.awaitingCriticalExit()) return false;
+    for (size_t i = 0; i < records.size(); ++i)
+        if (slots[i] != records[i].process.get()) return false;
+    watches.remove(records.front());
+    if (!watches.awaitingCriticalExit()) return false;
+    watches.remove(records.back());
+    return !watches.awaitingCriticalExit() && watches.criticalRunning();
+}
+
 // Two lookups for one guest process must remain bound to the same
 // Windows process object even when launchd reaps and reuses the slot.
 static bool checkBootWorkers() {
@@ -2169,6 +2246,7 @@ static bool checkBootWorkers() {
     }
     if (WaitForSingleObject(first.get(), 10000) != WAIT_OBJECT_0 || workers.open(16) ||
         !GetExitCodeProcess(child.get(), &code) || code != 41) return false;
+    if (!checkChildWatches(child.get())) return false;
     if (record.describe(identity, false, brief, &after).value != idroid::darwin::ESRCH_ ||
         record.describe(identity, true, brief, &after).error || after.bsd.status != 5 ||
         after.unique.version != 5 || after.unique.unique != before.unique.unique) return false;
@@ -2381,7 +2459,11 @@ static int verifyStagedApps(std::filesystem::path root, std::filesystem::path da
             std::filesystem::path target;
             if (!system_process::systemExecutable(root, data, guest, false, target).error ||
                 system_process::systemExecutable(root, data, guest, true, target).error) return 44;
-            auto bytes = readImage(target);
+            // Use the worker's handle-relative lookup for installed images.
+            // Deeply nested widgets can exceed Win32 MAX_PATH.
+            inbox::Entry program;
+            if (!openMountedImage(target, program)) return 44;
+            auto bytes = readMountedImage(program);
             auto image = parse(bytes, LoadMode::dynamic);
             auto checked = codesign::bootSigning(image, bytes, cache.get());
             constexpr std::string_view container =
@@ -2425,7 +2507,9 @@ static int verifyStagedApps(std::filesystem::path root, std::filesystem::path da
                         !system_process::systemExecutable(root, data, id, true, target).error ||
                         !system_process::systemExecutable(root, data, id + ".copy", false, target, true).error ||
                         system_process::systemExecutable(root, data, id, false, target, true).error) return 57;
-                    auto file = readImage(target);
+                    inbox::Entry extension;
+                    if (!openMountedImage(target, extension)) return 57;
+                    auto file = readMountedImage(extension);
                     auto signedWidget = codesign::bootSigning(parse(file, LoadMode::dynamic), file, cache.get());
                     auto plugin = request;
                     plugin.proxyApplication = false;
@@ -2503,7 +2587,7 @@ int wmain(int argc, wchar_t** argv) {
     if (!checkPeerRequirement()) return 14;
     if (!checkFixedProxyRoles() || !checkDataMigratorProxy()) return 15;
     if (!checkEmptyMarkers()) return 16;
-    if (!checkBootPanel()) return 17;
+    if (!checkBootPanel() || !checkPanelWake()) return 17;
     if (!checkPanelPointers()) return 18;
     if (!checkPanelTestInput()) return 27;
     if (!checkInheritedServiceIdentity()) return 19;

@@ -17,6 +17,7 @@ class MetalSwapChain {
     struct Flight {
         Ptr<ID3D12CommandAllocator> allocator;
         Ptr<ID3D12Resource> source;
+        Ptr<ID3D12Fence> producer;
         std::shared_ptr<void> lease;
         UINT64 value = 0;
     };
@@ -25,6 +26,8 @@ class MetalSwapChain {
     Ptr<IDXGISwapChain3> chain;
     Ptr<ID3D12GraphicsCommandList> list;
     Ptr<ID3D12Fence> fence;
+    std::shared_ptr<void> timelineHandle;
+    Ptr<ID3D12Fence> timeline;
     std::array<Flight, 3> flights;
     UINT64 serial = 0;
     // Cache only pooled imports. A weak owner distinguishes a recycled NT
@@ -34,6 +37,26 @@ class MetalSwapChain {
         Ptr<ID3D12Resource> resource;
     };
     std::vector<Import> imports;
+
+    bool waitProducer(const Frame& image, Flight& flight) {
+        if (image.sharedFenceHandle) {
+            if (timelineHandle != image.sharedFenceHandle) {
+                Ptr<ID3D12Fence> imported;
+                if (FAILED(device->OpenSharedHandle(image.sharedFenceHandle.get(),
+                                                     IID_PPV_ARGS(imported.GetAddressOf())))) return false;
+                timelineHandle = image.sharedFenceHandle;
+                timeline = std::move(imported);
+            }
+            flight.producer = timeline;
+        } else if (image.signalQueued.valid() && image.signalQueued.get()) {
+            flight.producer = static_cast<ID3D12Fence*>(image.producerFence.get());
+        } else return true;
+        if (!flight.producer || !image.producerValue) return false;
+        const auto done = flight.producer->GetCompletedValue();
+        if (done == UINT64_MAX) return false;
+        return done >= image.producerValue ||
+               SUCCEEDED(queue->Wait(flight.producer.Get(), image.producerValue));
+    }
 
     bool open(const Frame& frame, Ptr<ID3D12Resource>& resource) {
         if (frame.allowSharedReuse) {
@@ -58,6 +81,7 @@ class MetalSwapChain {
             FAILED(fence->SetEventOnCompletion(f.value, nullptr))) return false;
         if (FAILED(device->GetDeviceRemovedReason())) return false;
         f.source.Reset();
+        f.producer.Reset();
         f.lease.reset();
         f.value = 0;
         return true;
@@ -133,9 +157,7 @@ public:
         if (FAILED(list->Close())) return false;
         f.lease = image.sharedTexture;
         ID3D12CommandList* commands[]{list.Get()};
-        if (image.signalQueued.valid() && image.signalQueued.get() &&
-            FAILED(queue->Wait(static_cast<ID3D12Fence*>(image.producerFence.get()), image.producerValue)))
-            return false;
+        if (!waitProducer(image, f)) return false;
         queue->ExecuteCommandLists(1, commands);
         if (FAILED(queue->Signal(fence.Get(), ++serial))) return false;
         f.value = serial;

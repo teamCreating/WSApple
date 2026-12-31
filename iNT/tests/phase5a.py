@@ -886,16 +886,22 @@ def prepare_initial_directories(root, data, *, logs, users):
     return log_dirs, user_dirs
 
 
-def daemon_inventory(sysroot):
-    """Group unambiguous firmware labels by executable availability."""
+def daemon_definitions(sysroot):
     with (sysroot / "System/Library/xpc/launchd.plist").open("rb") as source:
         config = plistlib.load(source)
     if not isinstance(config, dict) or not isinstance(config.get("LaunchDaemons"), dict):
         raise ValueError("Missing LaunchDaemons dictionary in launchd.plist")
+    return config["LaunchDaemons"]
+
+
+def daemon_inventory(sysroot, *, definitions=None, labels=None):
+    """Group unambiguous firmware labels by executable availability."""
+    if definitions is None:
+        definitions = daemon_definitions(sysroot)
     # Some firmware versions contain several entries for the same Label.
     # A label-wide override is safe only when all entries agree on a path.
     programs = {}
-    for job in config["LaunchDaemons"].values():
+    for job in definitions.values():
         if not isinstance(job, dict):
             continue
         label, args = job.get("Label"), job.get("ProgramArguments")
@@ -906,7 +912,7 @@ def daemon_inventory(sysroot):
             programs[label] = None
     installed, missing = {}, {}
     for label, program in programs.items():
-        if not program:
+        if not program or (labels is not None and label not in labels):
             continue
         path = PurePosixPath(program)
         if path.root != "/" or ".." in path.parts or any(c in program for c in "\\:\0"):
@@ -931,7 +937,7 @@ def disable_missing_jobs(sysroot, data):
     return dict(sorted(missing.items()))
 
 
-def configure_services(root, data, profile, reuse, *, sync_overrides=False):
+def configure_services(root, data, profile, reuse, *, sync_overrides=False, definitions=None):
     """The daily launcher may reconcile an existing, marked iDroid volume."""
     marker = data / "iUWP/ios-service-profile"
     if reuse and os.path.lexists(marker) != (profile == "idroid"):
@@ -940,7 +946,7 @@ def configure_services(root, data, profile, reuse, *, sync_overrides=False):
         return {}
     import idroid_services
     labels = idroid_services.DISABLED
-    installed, missing = daemon_inventory(root)
+    installed, missing = daemon_inventory(root, definitions=definitions, labels=labels)
     inventory = installed | missing
     jobs = {label: inventory[label] for label in sorted(labels & inventory.keys())}
     if not jobs:

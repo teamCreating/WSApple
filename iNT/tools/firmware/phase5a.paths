@@ -422,3 +422,5 @@ private/var/staged_system_apps/Photos.app/PlugIns/PhotosReliveWidget.appex/_Code
 private/var/staged_system_apps/Photos.app/PlugIns/com.apple.social.StreamShareService.appex
 private/var/staged_system_apps/Photos.app/PlugIns/com.apple.social.StreamShareService.appex/_CodeSignature
 private/var/staged_system_apps/Photos.app/_CodeSignature
+private/var/staged_system_apps/Health.app
+private/var/staged_system_apps/Reminders.app

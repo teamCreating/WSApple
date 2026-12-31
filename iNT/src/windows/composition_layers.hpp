@@ -185,6 +185,8 @@ class CompositionLayers {
 
     bool copyShared(IDCompositionSurface* targetSurface, const Frame& frame) {
         if (!gpu1 || !frame.sharedTexture || frame.adapterLuid != adapterLuid) return false;
+        if (!waitSharedProducer(gpu.Get(), context.Get(), frame.sharedFenceHandle.get(), frame.producerValue))
+            return false;
         RECT area{0, 0, LONG(width), LONG(height)};
         POINT offset{};
         ComPtr<IDXGISurface> surface;

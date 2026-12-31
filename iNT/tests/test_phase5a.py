@@ -1930,6 +1930,8 @@ class BootEvidence(unittest.TestCase):
         self.assertEqual(plistlib.loads(icons.read_bytes()), {"EnhancedGlass": {"Enabled": False}})
         direct = self.folder / "daily"
         idroid_services.prepare_session(self.root, direct, self.folder / "daily.tsv")
+        self.assertEqual((self.folder / "daily.tsv").read_bytes(),
+                         (self.evidence / "idroid-services.tsv").read_bytes())
         self.assertTrue(report["preparedPersona"])
         self.assertEqual(report["serviceRegistration"], {"status": "unobserved"})
         self.assertEqual(report["idroidVolumeMode"], "skip-setup")

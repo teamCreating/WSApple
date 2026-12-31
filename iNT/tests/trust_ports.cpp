@@ -1961,6 +1961,39 @@ static int serviceThrottleAttributes() {
     return 0;
 }
 
+static int localReceiveWakeups() {
+    using namespace idroid::ipc;
+    using Clock = std::chrono::steady_clock;
+    Guest guest;
+    iuwp::Ports app(123);
+    auto trap = [&](int number, iuwp::Args args = {}) { return app.trap(guest, number, args); };
+    auto task = trap(M_task_self_trap);
+    auto first = trap(M_mach_reply_port), second = trap(M_mach_reply_port);
+    guest.current = 1;
+    CHECK(!trap(M_mach_msg_trap, {0, 2, 0, sizeof guest.words, first}) && app.blocking);
+    app.blocking = false;
+    CHECK(!app.receiverReady());
+    guest.current = 2;
+    CHECK(!trap(M_mach_msg_trap, {0, 0x102, 0, sizeof guest.words, second, 60000}) && app.blocking);
+    app.blocking = false;
+    guest.current = 0;
+    std::vector<std::pair<size_t, uint32_t>> woke;
+    auto poll = [&] {
+        return app.pollReceivers(guest, [&](size_t thread, uint32_t code) { woke.emplace_back(thread, code); });
+    };
+    CHECK(!app.receiverReady() && poll() != Clock::time_point::max() && woke.empty());
+    // A later waiter can wake without consuming the indefinite first wait.
+    CHECK(!trap(M__kernelrpc_mach_port_mod_refs_trap, {task, second, 1, UINT32_MAX}));
+    CHECK(app.receiverReady() && poll() == Clock::time_point::max());
+    CHECK(woke.size() == 1 && woke[0].first == 2 && woke[0].second == MACH_RCV_PORT_DIED);
+    CHECK(!app.receiverReady());
+    CHECK(!trap(M__kernelrpc_mach_port_mod_refs_trap, {task, first, 1, UINT32_MAX}));
+    CHECK(app.receiverReady() && poll() == Clock::time_point::max());
+    CHECK(woke.size() == 2 && woke[1].first == 1 && woke[1].second == MACH_RCV_PORT_DIED);
+    CHECK(!app.receiverReady());
+    return 0;
+}
+
 static int localPortReferences() {
     Guest guest;
     iuwp::Ports app(123);
@@ -1993,12 +2026,20 @@ static int localPortReferences() {
     CHECK(!trap(M_mach_msg_trap, {0, 1, sizeof packet}));
     CHECK(refs(port, 0, 2) && refs(reply, 2, 0));
     CHECK(app.messageReady(port) && app.messageReady(set));
+    CHECK(!trap(M__kernelrpc_mach_port_allocate_trap, {task, 3, 0}));
+    const auto otherSet = guest.words[0];
+    CHECK(!trap(M__kernelrpc_mach_port_insert_member_trap, {task, port, otherSet}));
+    CHECK(app.messageReady(set) && app.messageReady(otherSet));
+    CHECK(!trap(M__kernelrpc_mach_port_move_member_trap, {task, port, set}));
+    CHECK(app.messageReady(set) && !app.messageReady(otherSet, true));
+    CHECK(!trap(M__kernelrpc_mach_port_insert_member_trap, {task, port, otherSet}));
     CHECK(!trap(M_mach_msg_trap, {0, 0x102, 0, sizeof guest.words, port}) && !app.blocking);
     const auto once = guest.words[2];
     CHECK(once && refs(once, 2, 1) && refs(once, 0, 0));
     CHECK(!trap(M__kernelrpc_mach_port_mod_refs_trap, {task, port, 1, UINT32_MAX}));
     CHECK(refs(port, 4, 2) && refs(port, 0, 0) && refs(port, 1, 0));
     CHECK(!app.messageReady(port) && app.messageReady(port, true) && !app.messageReady(set, true));
+    CHECK(!app.messageReady(otherSet, true));
     CHECK(!trap(M__kernelrpc_mach_port_deallocate_trap, {task, port}) && refs(port, 4, 1));
     CHECK(!trap(M__kernelrpc_mach_port_deallocate_trap, {task, port}) && refs(port, 4, 0, 15));
     return 0;
@@ -4803,6 +4844,7 @@ int main(int argc, char **argv) {
     CHECK(!bootWorkerLifecycle());
     CHECK(!suspensionEvents());
     CHECK(!serviceThrottleAttributes());
+    CHECK(!localReceiveWakeups());
     CHECK(!localPortReferences());
     CHECK(!localSendOnceDescriptors());
     CHECK(!sameNameCopySend());

@@ -4,7 +4,6 @@
 #include <d3d12.h>
 #include <array>
 #include <mutex>
-#include <set>
 #include <utility>
 
 namespace iuwp::gpu {
@@ -45,28 +44,22 @@ class DrawablePool {
     Frame prepared{};
     Bridge::CopyShared copy = bridge.copyShared();
 
-    std::shared_future<bool> flight;
-    std::map<uint32_t, std::shared_future<bool>> results;
-    uint32_t token = 1;
+    DrawFlights draws;
 
-    // Handles for successfully created resources, never guest-provided
-    // guesses. A release can retire one immediately from this namespace.
-    std::set<uint32_t> resources;
+    PrivateResources resources;
     // A layer can have several writes before its final pass. Retain the
     // validated allocation dimensions independently of the last snapshot.
     std::map<uint32_t, std::array<uint32_t, 2>> colorSizes;
-    std::vector<uint32_t> deferred;
     void drain(void* client) {
-        if (!flight.valid()) return;
-        flight.wait();
-        flight = {};
-        for (auto id : deferred)
+        if (!draws.active()) return;
+        draws.drain();
+        for (auto id : resources.pending())
             bridge.submit(client, IuwpRelease, id, 0, nullptr, 0, 0, 0, nullptr);
-        deferred.clear();
+        resources.drained();
     }
 
 public:
-    ~DrawablePool() { if (flight.valid()) flight.wait(); }
+    ~DrawablePool() { draws.drain(); }
     DrawablePool(const std::filesystem::path& path, bool log) : bridge(path), trace(log) {
         ComPtr<ID3D11DeviceContext> context;
         if (!owner || !copy ||
@@ -87,22 +80,16 @@ public:
                      uint32_t w, uint32_t h, std::span<uint8_t> out) {
         std::lock_guard lock(mutex);
         void* client = source.get();
-        if (op == IuwpDrawRetire) return results.erase(a);
-        if (op == IuwpDrawStatus) {
-            auto it = results.find(a);
-            if (it == results.end()) return 0;
-            if (!b && it->second.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return 2;
-            return it->second.get();
-        }
+        if (op == IuwpDrawRetire) return draws.retire(a);
+        if (op == IuwpDrawStatus) return draws.status(a, b != 0);
         // Defer physical destruction until the next bridge access. The client
         // owns any remaining resources at shutdown. Limit idle retention.
         if (op == IuwpRelease) colorSizes.erase(a);
-        if (op == IuwpRelease && resources.erase(a) && flight.valid() && deferred.size() < 32) {
+        if (op == IuwpRelease && resources.release(a, draws.active())) {
             if (a == drawable) {
                 prepared = {};
                 drawable = 0;
             }
-            deferred.push_back(a);
             return 1;
         }
         // Bridge state and staging buffers are mutable. Serialize every
@@ -124,8 +111,7 @@ public:
                 if (auto slot = reserve(prepared.width, prepared.height)) {
                     // The final render and shared copy use one Vulkan submission.
                     // Never replay the draw if it failed after submission.
-                    if (queue && results.size() < 256 && token < UINT32_MAX) {
-                        const auto id = ++token;
+                    if (const auto id = draws.next(); queue && id) {
                         const char* setting = std::getenv("IUWP_PROFILE_FRAMES");
                         const bool profile = setting && std::string_view(setting) == "1";
                         auto signal = std::make_shared<Submission>();
@@ -144,14 +130,8 @@ public:
                             if (profile) std::fprintf(stderr, "\niNTGpuEnd %u\n", id);
                             return ok;
                         };
-                        try {
-                            flight = std::async(std::launch::async, std::move(work)).share();
-                        } catch (const std::system_error&) {
-                            // No worker was started. Use the synchronous path.
-                        }
-                        if (flight.valid()) {
-                            results.emplace(id, flight);
-                            prepared.renderReady = flight;
+                        if (draws.start(std::move(work))) {
+                            prepared.renderReady = draws.current();
                             if (slot->fence) {
                                 prepared.signalQueued = scheduled;
                                 prepared.producerFence = std::shared_ptr<void>(slot, slot->fence.Get());
@@ -173,8 +153,7 @@ public:
         }
         const bool hint = enabled() && op == IuwpAttachment && a == 80 && b == 1 && data.size() == 8;
         auto result = bridge.submit(client, op, a, hint ? 0 : b, data.data(), uint32_t(data.size()), w, h, out.data());
-        if (result && (op == IuwpAttachment || op == IuwpStageBuffer || op == IuwpSampleTexture))
-            resources.insert(result);
+        resources.remember(op, result);
         if (result && op == IuwpAttachment && a == 80 && data.size() == 8) {
             auto& size = colorSizes[result];
             std::memcpy(size.data(), data.data(), 8);

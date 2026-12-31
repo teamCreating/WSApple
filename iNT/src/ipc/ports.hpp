@@ -260,8 +260,15 @@ class Ports {
     uint32_t listener = 0, peer = 0, answer = 0;
     std::string bundleIdentifier;
     // A receive right can belong to several run loop modes. The queues stay
-    // on the member ports, and a set names the ones eligible for a receive.
-    std::map<uint32_t, std::vector<uint32_t>> sets;
+    // on the member ports. The map nodes are stable and leaveSets runs
+    // before moving a receive right or extracting a port. Keep membership
+    // ordered, but avoid looking up every member on each scheduler probe.
+    struct SetMember {
+        uint32_t name;
+        const Port* port;
+        bool operator==(uint32_t other) const { return name == other; }
+    };
+    std::map<uint32_t, std::vector<SetMember>> sets;
     std::map<uint32_t, std::optional<uint64_t>> timers;
     std::map<uint32_t, uint32_t> sendOnce;
     std::map<uint32_t, uint32_t> deadNames;
@@ -358,7 +365,8 @@ class Ports {
         constexpr uint32_t alreadyInSet = 11, notInSet = 12;
         bool insert = number == M__kernelrpc_mach_port_insert_member_trap;
         bool move = number == M__kernelrpc_mach_port_move_member_trap;
-        if (!canReceive(member)) return insert && (sets.contains(member) || ports.contains(member))
+        auto node = ports.find(member);
+        if (node == ports.end() || node->second.transit) return insert && (sets.contains(member) || node != ports.end())
             ? invalidRight : invalidName;
         if (move && !set) return leaveSets(member) ? success : notInSet;
         auto found = sets.find(set);
@@ -367,7 +375,7 @@ class Ports {
         if (move) leaveSets(member);
         else if (!insert) return std::erase(list, member) ? success : notInSet;
         else if (std::find(list.begin(), list.end(), member) != list.end()) return alreadyInSet;
-        list.push_back(member);
+        list.push_back({member, &node->second});
         return success;
     }
     bool readyQueue(const Port& port) const {
@@ -391,9 +399,9 @@ class Ports {
         }
         return &node->second;
     }
-    uint32_t readyMember(const std::vector<uint32_t>& members) const {
-        for (auto member : members)
-            if (auto port = receivePort(member); port && readyQueue(*port)) return member;
+    uint32_t readyMember(const std::vector<SetMember>& members) const {
+        for (const auto& member : members)
+            if (readyQueue(*member.port)) return member.name;
         return 0;
     }
     uint32_t readyPort(uint32_t name) const {
@@ -404,13 +412,20 @@ class Ports {
     enum class ReceiveState { invalid, empty, ready };
     ReceiveState receiveState(uint64_t name) const {
         if (name > UINT32_MAX) return ReceiveState::invalid;
-        if (auto port = receivePort(uint32_t(name))) {
+        // Port sets never populate receiveNodes. Avoid a failed port tree
+        // lookup on every poll of a set, while preserving single-port hits.
+        auto key = uint32_t(name);
+        auto* node = receiveSlot(key);
+        if ((!node || node->first != key) && !sets.empty()) {
+            auto set = sets.find(key);
+            if (set != sets.end())
+                return readyMember(set->second) ? ReceiveState::ready : ReceiveState::empty;
+        }
+        if (auto port = receivePort(key)) {
             if (port->transit) return ReceiveState::invalid;
             return readyQueue(*port) ? ReceiveState::ready : ReceiveState::empty;
         }
-        auto set = sets.find(uint32_t(name));
-        if (set == sets.end()) return ReceiveState::invalid;
-        return readyMember(set->second) ? ReceiveState::ready : ReceiveState::empty;
+        return ReceiveState::invalid;
     }
     void fetchSharedHead(uint32_t member) {
         const auto& port = ports.at(member);
@@ -2432,6 +2447,13 @@ class Ports {
                 return success;
             }
             if (*code) {
+                // Keep failed send metadata available without full IPC tracing.
+                // Do not record payloads, guest pointers or port names.
+                if (measureSendFailures && failedSendReports.size() < 64 &&
+                    failedSendReports.emplace(std::array<uint32_t, 3>{uint32_t(m.id), m.bits, *code}).second) {
+                    std::fprintf(stderr, "mach-send-failure pid=%u id=%x bits=%x size=%u descriptors=%u kr=%x\n",
+                                 selfPid, unsigned(m.id), m.bits, m.send_size, count.value_or(0), *code);
+                }
                 armOnTimeout(m, *code);
                 return *code;
             }
@@ -2513,15 +2535,23 @@ public:
         }
     }
     bool receiverReady() const {
-        if (!senders.empty() && (sessionDisconnected || sendPoll <= Clock::now())) return true;
-        for (auto& w : semaphoreWaiters)
-            if (w.signalled || !semaphores.contains(w.name) || w.deadline <= Clock::now()) return true;
+        // This is only a wake hint. Sample time once after scanning for
+        // ready messages, and skip the clock entirely for indefinite waits.
+        auto earliest = Clock::time_point::max();
+        if (!senders.empty()) {
+            if (sessionDisconnected) return true;
+            earliest = sendPoll;
+        }
+        for (auto& w : semaphoreWaiters) {
+            if (w.signalled || !semaphores.contains(w.name)) return true;
+            earliest = std::min(earliest, w.deadline);
+        }
         for (auto& w : receivers) {
             auto name = w.message.rcv_name;
-            if (receiveState(name) != ReceiveState::empty || (w.sharedReply && sessionDisconnected) ||
-                w.deadline <= Clock::now()) return true;
+            if (receiveState(name) != ReceiveState::empty || (w.sharedReply && sessionDisconnected)) return true;
+            earliest = std::min(earliest, w.deadline);
         }
-        return false;
+        return earliest != Clock::time_point::max() && earliest <= Clock::now();
     }
     template<class Guest, class Notify>
     Clock::time_point pollReceivers(Guest& guest, Notify notify) {
@@ -2532,7 +2562,7 @@ public:
             uint32_t result;
             if (it->signalled) result = success;
             else if (!semaphores.contains(it->name)) result = terminated;
-            else if (it->deadline <= Clock::now()) result = timedOut;
+            else if (it->deadline != Clock::time_point::max() && it->deadline <= Clock::now()) result = timedOut;
             else {
                 next = std::min(next, it->deadline);
                 ++it;
@@ -2554,7 +2584,7 @@ public:
                 if (trace) std::fprintf(stderr, " ipc=reply-abandoned port=%x ", name);
                 result = this->notify(name, notifySendOnce, 0)
                     ? receive(guest, it->message, it->auxBuffer, it->auxCapacity) : MACH_RCV_PORT_DIED;
-            } else if (it->deadline <= Clock::now()) result = MACH_RCV_TIMED_OUT;
+            } else if (it->deadline != Clock::time_point::max() && it->deadline <= Clock::now()) result = MACH_RCV_TIMED_OUT;
             else {
                 next = std::min(next, it->deadline);
                 ++it;
@@ -2628,6 +2658,9 @@ public:
         e.ext[3] = aux;
     }
     uint32_t selfPid;
+    bool measureSendFailures = false;
+    std::set<std::array<uint32_t, 3>> failedSendReports;
+    unsigned failedTransfers = 0;
     Clock::time_point executionDeadline = Clock::time_point::max();
     bool trace = false;
     bool traceBootIpc = false;

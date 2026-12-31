@@ -100,6 +100,28 @@ static void checkMemoryLimits(const Image& image, Bytes bytes, bool pageIn, bool
     if (idroid) require(paths.systemChildren->publishManagedWorker(2, GetCurrentProcessId(), false, limits));
     Process process(memory);
     process.load(image, bytes, {}, paths);
+    if (pageIn && !dual && !softActive) {
+        using namespace idroid::gen;
+        constexpr uint64_t alignment = 16ull << 30, length = alignment * 2;
+        auto arena = process.syscall(B_mmap, {0, length, 3, 0x1002, 0x3f000000});
+        require(!arena.error);
+        auto aligned = (arena.value + alignment - 1) & ~(alignment - 1);
+        auto end = aligned + alignment;
+        require(!process.pageProtection(aligned) && !process.pageIn(aligned, 4));
+        if (aligned != arena.value)
+            require(!process.syscall(B_munmap, {arena.value, aligned - arena.value}).error);
+        if (end < arena.value + length)
+            require(!process.syscall(B_munmap, {end, arena.value + length - end}).error);
+        require(!process.pageIn(end, 1) && !process.pageIn(aligned - kPage, 1));
+        require(!process.syscall(B_madvise, {aligned, alignment, 7}).error);
+        require(process.pageProtection(aligned, false, true) == 3);
+        require(process.pageIn(end - kPage, 1));
+        require(process.syscall(B_mprotect, {aligned + kPage, kPage, 5}).error);
+        require(!process.syscall(B_mprotect, {aligned + kPage, kPage, 1}).error);
+        require(process.pageProtection(aligned + kPage) == 1);
+        require(!process.syscall(B_munmap, {aligned, alignment}).error);
+        require(!process.pageIn(aligned, 1) && !process.pageIn(end - kPage, 1));
+    }
     auto check = [&](bool fits) {
         constexpr uint64_t size = 4ull << 20;
         auto allocation = process.syscall(idroid::gen::B_mmap, {0, size, 3, 0x1002, UINT64_MAX});
@@ -3910,8 +3932,11 @@ static void checkLargeReservation(const wchar_t* cacheFile, Bytes program) {
     constexpr uint64_t arena = 384ull << 20, remaining = (1ull << 30) - arena;
     constexpr unsigned flags = MAP_PRIVATE_ | MAP_ANON_;
     auto expectError = [](Result r, uint64_t error) { require(r.error && r.value == error); };
-    for (unsigned prot : {1u, 3u})
-        expectError(process.syscall(B_mmap, {0, maxMapped + kPage, prot, flags, UINT64_MAX}), EINVAL_);
+    expectError(process.syscall(B_mmap, {0, maxMapped + kPage, 1, flags, UINT64_MAX}), EINVAL_);
+    auto sparse = process.syscall(B_mmap, {0, maxMapped + kPage, 3, flags, UINT64_MAX});
+    require(!sparse.error && !memory.mapped);
+    require(!process.syscall(B_munmap, {sparse.value, maxMapped + kPage}).error && !memory.unmapped);
+    expectError(process.syscall(B_mmap, {0, kNestingStart - kHeapRangeHi + kPage, 3, flags, UINT64_MAX}), EINVAL_);
     expectError(process.syscall(B_mmap, {0, arena, 0, MAP_SHARED_ | MAP_ANON_, UINT64_MAX}), EINVAL_);
     expectError(process.syscall(B_mmap, {0, arena, 0, flags, UINT64_MAX, kPage}), EINVAL_);
     auto reserve = [&](uint64_t size) { return process.syscall(B_mmap, {0, size, 0, flags, UINT64_MAX}); };
@@ -4796,6 +4821,9 @@ int main(int argc, char** argv) {
         require(!worker.idle(now, 100));
         now = worker.nextSample;
         require(!worker.idle(now, 2'000'100));
+        require(worker.idle(worker.nextSample, 2'000'101));
+        worker.presented = true;
+        require(!worker.idle(worker.nextSample, 2'000'101));
         require(worker.idle(worker.nextSample, 2'000'101));
         worker.nextTrim = now + std::chrono::seconds(30);
         require(!worker.idle(worker.nextSample, 2'000'101));

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 #include <windows.h>
-#include <d3d11.h>
+#include <d3d11_4.h>
 #include <dxgi.h>
 #include <wrl/client.h>
 #include <bit>
@@ -9,6 +9,20 @@
 #include <iterator>
 
 namespace iuwp {
+// A fallback from the flip chain can occur after an asynchronous acquire.
+// Order the D3D11 copy against the very same producer timeline in that case.
+inline bool waitSharedProducer(ID3D11Device* device, ID3D11DeviceContext* context,
+                               HANDLE handle, uint64_t value) {
+    if (!handle) return true;
+    Microsoft::WRL::ComPtr<ID3D11Device5> d5;
+    Microsoft::WRL::ComPtr<ID3D11DeviceContext4> c4;
+    Microsoft::WRL::ComPtr<ID3D11Fence> fence;
+    return value && SUCCEEDED(device->QueryInterface(IID_PPV_ARGS(d5.GetAddressOf()))) &&
+           SUCCEEDED(context->QueryInterface(IID_PPV_ARGS(c4.GetAddressOf()))) &&
+           SUCCEEDED(d5->OpenSharedFence(handle, IID_PPV_ARGS(fence.GetAddressOf()))) &&
+           fence->GetCompletedValue() != UINT64_MAX && SUCCEEDED(c4->Wait(fence.Get(), value));
+}
+
 
 // Create a BGRA-capable D3D11 device on one exact DXGI adapter. The returned
 // context is the device's immediate context and is owned by the caller.

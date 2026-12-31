@@ -2,6 +2,7 @@
 // text, callbacks or guest mappings cross the section.
 #pragma once
 #include "../runtime/display.hpp"
+#include <memory>
 #include <stdexcept>
 #include <utility>
 #include <windows.h>
@@ -52,9 +53,13 @@ private:
                 if (attempts) Sleep(1);
             }
         }
-        ~Lock() { if (owner) InterlockedExchange(&owner->busy, 0); }
+        void release() {
+            if (auto* h = std::exchange(owner, nullptr)) InterlockedExchange(&h->busy, 0);
+        }
+        ~Lock() { release(); }
     };
     HANDLE section = nullptr;
+    std::unique_ptr<void, decltype(&CloseHandle)> wake{nullptr, CloseHandle};
     Header* shared = nullptr;
     uint32_t width, height, bytes;
     Stamp consumed{};
@@ -104,7 +109,10 @@ public:
             if (section) CloseHandle(section);
             throw std::runtime_error("cannot map boot panel");
         }
-        if (section) shared->input = LONG(input);
+        if (section) {
+            shared->input = LONG(input);
+            if (input == Input::window) wake.reset(CreateEventW(nullptr, FALSE, FALSE, nullptr));
+        }
     }
     BootPanel(const BootPanel&) = delete;
     BootPanel& operator=(const BootPanel&) = delete;
@@ -118,6 +126,14 @@ public:
         if (section) CloseHandle(section);
     }
     HANDLE handle() const { return section; }
+    // The auto-reset event is only a hint. The committed sequence and
+    // contact generation remain authoritative even when wakes coalesce.
+    HANDLE wakeEvent() const { return wake.get(); }
+    void adoptWake(HANDLE event) { wake.reset(event); }
+    void notifyReader() const { if (wake) SetEvent(wake.get()); }
+    void waitForUpdate(DWORD timeout) const {
+        if (!wake || WaitForSingleObject(wake.get(), timeout) == WAIT_FAILED) Sleep(timeout);
+    }
     bool windowEnabled() const { return inputMode() == Input::window; }
     bool touchEnabled() const {
         auto mode = inputMode();
@@ -299,6 +315,8 @@ public:
         shared->stamp = {pid, audit, token, 0, shared->stamp.sequence + 1};
         shared->offToken = 0;
         resetButton();
+        lock.release();
+        notifyReader();
         return true;
     }
 
@@ -329,6 +347,8 @@ public:
             shared->offToken = 0;
             resetButton();
         }
+        lock.release();
+        notifyReader();
         return true;
     }
 
