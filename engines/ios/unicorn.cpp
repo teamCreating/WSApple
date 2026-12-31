@@ -14,6 +14,8 @@ extern "C" void iuwp_clrex(uc_engine*);
 extern "C" void iuwp_rearm_write(uc_engine*, uint64_t, uint64_t);
 #if defined(__x86_64__) || defined(_M_X64)
 extern "C" int32_t iuwp_svc_registers(uc_engine*, uint64_t[8]);
+extern "C" void iuwp_enable_identity_ram(uc_engine*);
+extern "C" uc_err iuwp_paged_unmap(uc_engine*, uint64_t, uint64_t);
 extern "C" size_t iuwp_native_bytes();
 extern "C" void iuwp_native_attach(uc_engine*, const void*, void*, uint64_t[2]);
 extern "C" void iuwp_svc_result(uc_engine*, uint64_t, bool, bool, uint32_t);
@@ -930,6 +932,9 @@ public:
         if (!data.empty()) write(base, data.data(), data.size());
     }
     void unmap(uint64_t base, uint64_t length) override {
+#if defined(__x86_64__) || defined(_M_X64)
+        if (cache) return check(iuwp_paged_unmap(uc, base, length));
+#endif
         check(uc_mem_unmap(uc, base, length));
         if (cache) check(uc_ctl_flush_tlb(uc));
     }
@@ -1032,6 +1037,9 @@ public:
         // External stop requests are polled at block entry.
         counter = iuwp_attach_budget(uc, seed, cache ? cache->base() : 0, cache ? cache->end() : 0, true);
 #if defined(__x86_64__) || defined(_M_X64)
+        // onFill maps all non-dyld addresses to RAM at the same address,
+        // stripping TBI0 tags for data. MMIO engines cannot opt into this.
+        if (cache) iuwp_enable_identity_ram(uc);
         attachBodies(paths);
 #endif
         if (timed) iuwp_translation_stats(uc, cpuTiming.translation);

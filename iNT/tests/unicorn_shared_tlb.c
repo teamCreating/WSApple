@@ -6,6 +6,8 @@
 
 extern uint32_t *iuwp_attach_budget(uc_engine *, uint32_t, uint64_t, uint64_t, bool);
 extern void iuwp_rearm_write(uc_engine *, uint64_t, uint64_t);
+extern void iuwp_enable_identity_ram(uc_engine *);
+extern uc_err iuwp_paged_unmap(uc_engine *, uint64_t, uint64_t);
 
 enum { CODE = 0x100000, DATA = 0x200000, PAGE = 16384, PAGES = 1024 };
 
@@ -109,7 +111,84 @@ static void verify_writes(void) {
     puts("virtual TLB stores, conflicting slots, flush, write protection and remap passed");
 }
 
+static unsigned fills;
+enum { SCRATCH = DATA + PAGE, CACHE = 0x10000000 };
+static bool identity_fill(uc_engine *uc, uint64_t address, uc_mem_type access,
+                          uc_tlb_entry *entry, void *context) {
+    (void)uc;
+    (void)context;
+    if (access == UC_MEM_READ) ++fills;
+    address &= UINT64_C(0x00ffffffffffffff);
+    entry->paddr = address == CACHE ? CACHE + PAGE : address;
+    entry->perms = address == CODE ? UC_PROT_EXEC : UC_PROT_READ | UC_PROT_WRITE;
+    return true;
+}
+
+static uc_err load(uc_engine *uc, uint64_t address, uint64_t expected) {
+    uint64_t got;
+    check(uc_reg_write(uc, UC_ARM64_REG_X0, &address));
+    uc_err result = uc_emu_start(uc, CODE + 4, CODE + 8, 0, 0);
+    if (!result) {
+        check(uc_reg_read(uc, UC_ARM64_REG_X1, &got));
+        if (got != expected) exit(15);
+    }
+    return result;
+}
+
+static void verify_identity_data(void) {
+    uc_engine *uc;
+    uc_hook hook;
+    const uint32_t code[] = {0xf9000001, 0xf9400001}; /* str, ldr x1, [x0] */
+    const unsigned rw = UC_PROT_READ | UC_PROT_WRITE;
+    const uint64_t tagged = SCRATCH | UINT64_C(0xab00000000000000);
+    uint64_t *backing = calloc(2, PAGE);
+    if (!backing) exit(16);
+    check(uc_open(UC_ARCH_ARM64, UC_MODE_ARM, &uc));
+    check(uc_ctl_set_page_size(uc, PAGE));
+    check(uc_ctl_tlb_mode(uc, UC_TLB_VIRTUAL));
+    check(uc_hook_add(uc, &hook, UC_HOOK_TLB_FILL, identity_fill, NULL, 1, 0));
+    check(uc_mem_map(uc, CODE, PAGE, UC_PROT_ALL));
+    check(uc_mem_write(uc, CODE, code, sizeof code));
+    check(uc_mem_map(uc, DATA, PAGE, rw));
+    iuwp_attach_budget(uc, 0, CACHE, CACHE + 2 * PAGE, true);
+    iuwp_enable_identity_ram(uc);
+    check(load(uc, DATA, 0));
+    check(uc_mem_map_ptr(uc, SCRATCH, 2 * PAGE, rw, backing));
+    check(load(uc, DATA, 0));
+    if (fills != 1) exit(17);
+    check(store(uc, tagged, 1));
+    check(store(uc, SCRATCH, 2));
+    check(store(uc, tagged + PAGE, 3));
+    check(load(uc, SCRATCH + PAGE, 3));
+    check(iuwp_paged_unmap(uc, SCRATCH, 2 * PAGE));
+    unsigned before = fills;
+    check(load(uc, DATA, 0));
+    if (fills != before) exit(18);
+    if (load(uc, tagged, 2) != UC_ERR_READ_UNMAPPED) exit(19);
+    if (store(uc, tagged + PAGE, 4) != UC_ERR_WRITE_UNMAPPED) exit(20);
+    check(uc_mem_map(uc, SCRATCH, 2 * PAGE, UC_PROT_READ));
+    check(load(uc, tagged, 0));
+    if (store(uc, SCRATCH, 5) != UC_ERR_WRITE_PROT) exit(21);
+    if (backing[0] != 2 || backing[PAGE / sizeof *backing] != 3) exit(22);
+    free(backing);
+    /* A split can relocate the untouched half. Recheck tagged aliases. */
+    check(load(uc, tagged + PAGE, 0));
+    check(iuwp_paged_unmap(uc, SCRATCH, PAGE));
+    check(load(uc, tagged + PAGE, 0));
+    check(iuwp_paged_unmap(uc, SCRATCH + PAGE, PAGE));
+    /* Non-identity data lives in the dyld interval. Its virtual index is
+     * different from the physical page being retired. */
+    check(uc_mem_map(uc, CACHE + PAGE, PAGE, rw));
+    check(store(uc, CACHE, 7));
+    check(load(uc, CACHE, 7));
+    check(iuwp_paged_unmap(uc, CACHE + PAGE, PAGE));
+    if (load(uc, CACHE, 7) != UC_ERR_READ_UNMAPPED) exit(23);
+    check(uc_close(uc));
+    puts("identity data TLB retention, alias invalidation, split and dyld fallback passed");
+}
+
 int main(void) {
+    verify_identity_data();
     verify_writes();
     uc_engine *uc;
     uc_hook hook;

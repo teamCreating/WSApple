@@ -5656,3 +5656,15 @@ Release x64 compiled. SystemRoot boot data, identity, and real-submission-requir
 ## 2027-01-01 02:38:24 UTC+08:00 — Integrate boot-volume support with main
 
 Merged the x64 paired access and demand-backed memory baseline from 871a51d. Preserved both work logs and checked the five code and test files against main before combining the pending IPC work.
+
+## 2027-01-01 02:36:40 UTC+08:00 | Preserve unrelated TLB entries during small data mapping churn
+
+The replay of lsd PID 106 to installd PID 237 (serial 43102) spent 10.579 s queued and 2.402 s in service. Before receiving that first request, the new worker scanned 102 application Info.plist paths and exchanged repeated 32 KiB out-of-line messages. Mapping and unmapping even a single 16 KiB file page used to flush all software translations through both the RAM operation and the memory listener.
+
+Opt the x64 iOS virtual-TLB engine into invalidating only the affected physical pages for whole, non-executable one- or two-page identity RAM mappings. Check both main and victim entries to cover top-byte aliases. Keep normal memory-dispatch rebuilding and code retirement. Preserve broad invalidation for split regions, permissions changes, dyld slots, snapshots, large pages, busy tables needing growth and other engines. This leaves guest IPC and service ordering intact.
+
+Rebuilt the x64 Unicorn library and host in an isolated tree. The shared-TLB regression passed, including unrelated fill retention, two-page tagged and plain reads and writes, pointer-backed unmap, read-only remap, split mappings and a non-identity dyld alias. A separate ARM64 probe read and parsed the 102 logged application plists in order three times against 24C69. This verifies the workload locally. End-to-end queue timing remains unmeasured on the changed engine.
+
+## 2027-01-01 02:38:38 UTC+08:00 — Integrate scoped virtual TLB invalidation
+
+Combined 01d99dc with the paired access build and Class C changes. Retained the default Unicorn invalidation for executable, partial and non-identity mappings. The standalone translation regression passed on the feature branch. Integrated compilation and full-service timing follow below.

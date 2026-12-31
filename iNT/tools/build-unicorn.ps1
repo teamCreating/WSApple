@@ -42,6 +42,8 @@ if ($Architecture -eq 'x64') {
     $key += " $((Get-FileHash -LiteralPath $localLoadExit).Hash)"
     $sharedTlb = "$PSScriptRoot/unicorn/shared-tlb.patch"
     $key += " $((Get-FileHash -LiteralPath $sharedTlb).Hash)"
+    $identityTlb = "$PSScriptRoot/unicorn/identity-tlb.patch"
+    $key += " $((Get-FileHash -LiteralPath $identityTlb).Hash)"
     $compareRegister = "$PSScriptRoot/unicorn/compare-register.patch"
     $key += " $((Get-FileHash -LiteralPath $compareRegister).Hash)"
     $entryPoll = "$PSScriptRoot/unicorn/x64-entry-poll.patch"
@@ -159,6 +161,9 @@ try {
         (Get-Content -LiteralPath $sharedTlb -Raw).Replace("`r`n", "`n") |
             git -C $repo apply --cached --whitespace=error -
         if ($LASTEXITCODE) { throw 'Cannot adapt Unicorn shared-cache TLB sizing' }
+        (Get-Content -LiteralPath $identityTlb -Raw).Replace("`r`n", "`n") |
+            git -C $repo apply --cached --whitespace=error -
+        if ($LASTEXITCODE) { throw 'Cannot adapt Unicorn identity RAM invalidation' }
         (Get-Content -LiteralPath $compareRegister -Raw).Replace("`r`n", "`n") |
             git -C $repo apply --cached --whitespace=error -
         if ($LASTEXITCODE) { throw 'Cannot adapt Unicorn A64 register comparisons' }
