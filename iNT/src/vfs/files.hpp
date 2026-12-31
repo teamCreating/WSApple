@@ -345,7 +345,9 @@ public:
     bool hasRuntime() const { return !mounts.runtime.empty(); }
 
     FileId remember(const std::filesystem::path& file, const std::string& guest) {
-        auto info = identity(file);
+        return remember(identity(file), guest);
+    }
+    FileId remember(const FILE_ID_INFO& info, const std::string& guest) {
         FileId id{guestDevice(uint32_t(info.VolumeSerialNumber), guest), 0};
         std::memcpy(&id.second, info.FileId.Identifier, sizeof id.second);
         if (guest.starts_with('/')) known[id] = guest;

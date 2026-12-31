@@ -5222,6 +5222,22 @@ In separate 25-second steady stopwatch windows both builds painted 250 frames (1
 
 Passed trust_ports, native-memory, system_gpu, system_gpu_panel, 19 boot tests and 90 Phase5A tests. Added tests for multi-set move and destruction and the activity sample reset. Verified Clock tab changes and stopwatch start, stop and reset. Restored the inactive 12-minute timer selection and left the launcher session running. Safari and long-session stability were not retested.
 
+## 2026-12-31 09:51:54 +08:00 — Phase 5A P0-1, signed widget launches and long paths
+
+Extracted WidgetKit executable paths, bundle owners, signing identifiers and CodeDirectory hashes from the installed 24C69 app set. Added the 32 missing pins to the existing three. Untrusted volume metadata cannot authorize an executable. Each real image still has to match the firmware trust cache, launch constraint, plugin profile, credentials, parent and independent MCM records. Carry the file identity from the verified SETEXEC handle into dyld to avoid reopening deep paths and accidentally identifying a different file. Added registry, malformed-path and handle-to-inode checks. Verified 35 real widgets and 33 real apps with codesign --registered-apps. All 19 selected boot tests and 90 Phase 5A tests passed.
+
+Compared 82ac04a and this change using separate offline copies of the same stopped launcher data volume. Rebound the live owner records to the new NTFS file IDs and creation times in the test copies. Kept the profile path length fixed after a short-path pilot did not reproduce the Notes failure. Used x64 Release, 24C69, direct iDroid preparation, identical policy TSV, idle exit, 192 slots, GPU, 390×844@3, clock divisor 3 and boot metrics. No other emulator during the timed intervals. Local evidence in .local/p0/a1.log and b1.log. Times below start at the host panel timer, end at the first desktop submission and exclude launcher preparation. Both produced completed D3D12 paints and closed normally.
+
+| Before first submission | Base | P0-1 |
+| --- | ---: | ---: |
+| Submission time in seconds | 180.926 | 182.100 |
+| Recorded spawns | 264 | 223 |
+| xpcproxy + 4864 initialization failures | 50 | 5 |
+| Loader metadata open failures | 7 | 0 |
+| Distinct extension check-ins with a session UUID | 12 | 22 |
+
+Maps, News, Calendar, Tips, Stocks, Weather and Notes all checked in. A check-in does not prove a rendered timeline. Five other proxy failures remain. Actual extension execution adds work. The first comparison was 1.174 s slower and does not establish a whole-boot speedup.
+
 ## 2026-12-31 09:55:32 +08:00 — Reduce indirect branch conflicts in the x64 ARM64 translator
 
 Profiling of the Clock interaction had identified translated code and block dispatch as CPU costs. A direct-mapped jump cache can repeatedly evict both members of an alternating branch pair. Give each target a second position in the adjacent slot, probing its natural position first. A refill moves the previous occupant to the paired slot. Hits do not write to the cache. The table keeps the same size. The tradeoff is an extra probe on a primary miss and competition with the adjacent index.
@@ -5246,6 +5262,14 @@ Store pending wait4 argument banks only for blocked callers in ascending thread-
 
 Added regression cases for a full-table hit after three targets contend for a pair and for independent finite and indefinite Mach receives terminated in reverse order. Verified patch application on both host architectures, parsed the build script and checked the x64 C and C++ translation units with Clang syntax-only diagnostics. Existing initializer and Winsock include-order warnings remain. Reviewed optimized assembly and ran git diff --check. Static review only. No guest, launcher, test executable or UI was run for this change. Runtime behavior, frame cadence and latency remain unverified.
 
+## 2026-12-31 10:16:03 +08:00 — Phase 5A P0-2, account for recent XPC demand during reclamation
+
+Discarded a proportional exit-budget experiment. Its two submissions took 198.532 s and 224.273 s (c1 and c2). A local file search overlapped the first. Smaller batches did not reduce reloading and the original budgets are restored.
+
+Instead the worker notes newly received synchronous XPC requests at a scheduler wait. A new request invalidates a pending idle grant without marking the daemon clean. In iDroid mode the manager skips recently used daemons for the existing policy interval while host memory permits. At less than 3% physical availability or at most 600 MiB physical or commit headroom the manager retains all originally eligible candidates. Suspended extensions, clean/dirty semantics, existing restart history and the guest clock remain unchanged. The timestamp resets on exec and slot reuse.
+
+Added coverage for a grant racing a request, unchanged clean state, elapsed intervals, clock ordering and reset. Passed the native codesign suite including 35 installed widgets and 33 apps, 19 boot tests and 90 Phase 5A tests. Same isolated-volume procedure and policy bytes as P0-1. First submission fell from 182.100 s (b1) to 158.955 s (c3), 23.145 s faster in this pair. Both painted and exited normally. Spawns fell from 223 to 215 and idle exits from 41 to 39. Reloads before submission increased from 15 to 16. There is no demonstrated overall reduction in restart count or repeatable time gain from a single pair.
+
 ## 2026-12-31 10:26:25 +08:00 — Reuse Phase 5B resident pass grouping in System Mode
 
 Based on the Stage 2 CPU work at 95f0af3. The shared vGPU client already records bounded groups of resident passes and submits them on a terminal draw, readback or resource barrier. Use its existing empty drain to probe support once per System Mode queue at the first eligible private pass. This preserves lazy connection on queue creation. Unsupported bridges stay synchronous. IUWP_BATCH_PASSES=0 disables grouping and the standalone drawable pipeline keeps its previous selection policy.
@@ -5264,6 +5288,47 @@ Combine deferred client creation with the first command and combine a new surfac
 
 Extended system_gpu and system_gpu_panel coverage for failed first use, release batching and duplicate names, asynchronous status and failure, early release, client isolation, readback barriers, synchronous captures, queue waits and pool resizing with outstanding display leases. Both arm64e system and arm64 standalone guest sources passed Clang syntax checks with warnings as errors. The x64 system_gpu, system_gpu_panel, desktop, main and trust_ports translation units passed syntax checks with existing initializer and Winsock include-order warnings. Checked whitespace with git diff --check. Static verification only. No executable tests, launch, display interaction or FPS measurements were performed. Hardware fence interoperability, runtime behavior and the 30 FPS target remain unverified.
 
+## 2026-12-31 11:00:17 +08:00 — Phase 5A P0-3, verified XPC peer queries and repeat timings
+
+Worker traces linked the appleaccountd Swift fatal error to an unsupported LWCR v1 XPC peer predicate. Support a single $or and a flat $or-array of dictionary lookups followed by a canonical boolean true comparison. Resolve only the exact live audit token and use the verified DER entitlement slot. Preserve the original existence query. Reject unsupported branches, duplicate queried keys, malformed values and trailing data, even if a different branch matched. No service names or entitlement names select the result. The new native cases include both branch positions, mixed true and false grants, truncation, unsupported predicates and duplicate keys.
+
+Dropped an experimental IODeviceTree expansion. The two builds with the extra nodes reached first submission in 240.707 s and 220.776 s but cryptexd still trapped 8 and 7 times. Those experiments are excluded from the retained builds below. The final change passed the native codesign suite with the 33 installed apps and 35 widgets, 19 selected boot tests and 90 Phase 5A tests.
+
+Repeated the P0-1 method with fresh, equal-length clones of the same stopped profile and byte-identical service policy. Retained runs used the order a1, b1, c3, c4, b2, a2, e1, e2 with separate experimental builds in between. Each boot reached D3D12 paint and closed normally. Measurements cover the host panel timer to first frame submission, excluding launcher preparation. They do not measure time to first interaction. Each pair of counts is in run order and stops at first submission.
+
+| Cumulative version | Local log IDs | First submission (s) | Mean (s) | Proxy init failures | Loader open failures | Distinct extension check-ins | Idle exits | Reloads | appleaccountd SIGTRAP | All SIGTRAP |
+| --- | --- | --- | ---: | --- | --- | --- | --- | --- | --- | --- |
+| 82ac04a | a1 / a2 | 180.926 / 147.946 | 164.436 | 50 / 59 | 7 / 8 | 12 / 10 | 34 / 10 | 15 / 2 | 3 / 3 | 26 / 21 |
+| P0-1 db4354f | b1 / b2 | 182.100 / 179.238 | 180.669 | 5 / 6 | 0 / 0 | 22 / 21 | 41 / 39 | 15 / 15 | 3 / 3 | 24 / 25 |
+| P0-2 1b0e572 | c3 / c4 | 158.955 / 239.005 | 198.980 | 8 / 10 | 0 / 0 | 20 / 29 | 39 / 16 | 16 / 0 | 3 / 3 | 21 / 31 |
+| P0-3 | e1 / e2 | 246.218 / 205.797 | 226.008 | 11 / 10 | 0 / 0 | 28 / 29 | 44 / 44 | 12 / 18 | 0 / 0 | 30 / 24 |
+
+The final mean increased by 61.572 s (37.4%) over baseline. These two samples per build show a regression in observed startup time. Memory pressure and the number of extensions running before first frame varied. The measurements do not isolate the cost of any one change. P0-1 reliably removed loader open failures. The P0-2 reload improvement did not persist through the final runs. In both P0-3 runs appleaccountd remained alive until ordinary idle reclamation. Other traps remain in cryptexd, duetexpertd, sharingd, homed, siriactionsd and sirittsd. No service was suppressed or marked successful to reduce the numbers. Keep this branch separate pending further performance work and interactive validation.
+
 ## 2026-12-31 11:37:18 UTC+08:00 · Integrate translated iOS optimizations with upstream main
 
 Merged d43405e with 3bfe7e1. Kept both appended walkthrough histories in timestamp order. The paired jump cache, identity-page branch linking and TLB changes merged without source conflicts. Built the Windows x64 host and passed the shared TLB, budget, indirect branch, memory exit, comparison and two SVC checks.
+
+## 2026-12-31 12:03:21 +08:00 — Phase 5A, draw the real WidgetKit scenes
+
+On 24C69 with the stock launcher profile, both the Weather and Calendar cards remained black after application icons finished loading. Decoded the local system logs by image generation. WidgetRenderer_Default reported 2,225,595 texture creation errors (mostly 128×96) in the captured Persist segments. A diagnostic run with CPU desktop compositing still showed both black cards and 2,137,663 errors. The guest RenderBox path was the common failure.
+
+Use the existing RenderBox software drawing option for the two verified renderer roles only. Match the system application profile, signing ID and CDHash and preserve explicit overrides. The renderer retains Metal access, other apps retain their defaults, and the desktop still uses GPU scanout. No replacement images, timelines or changes to the home layout.
+
+Passed native codesign and installed app checks, including the new role, mismatched hash, override and idempotence tests. All 19 boot and 90 Phase 5A tests passed after isolating the per-boot trace directory from unit tests (reused guest PIDs conflicted with exclusive log creation on the first run). Three actual boots used fresh copies of the same profile and identical service policy. The patched run w3 submitted at 197.128 s and closed normally. No matching texture creation errors in the collected logs. Weather drew its location access prompt. Calendar drew its real placeholder but still lacked EKUICalendarsIntent and returned CHSErrorDomain 1103. Local screenshots are .local/p0/widget-before.jpeg, widget-cpu-control.jpeg and widget-drawing.jpeg. Calendar data requires a separate firmware resource fix.
+
+## 2026-12-31 12:53:27 +08:00 — Phase 5A, restore the Calendar widget configuration
+
+On 24C69 the staged Calendar widget declares an external Intents provider. The extracted CalendarWidget framework lacked its intent definitions. Restoring the firmware resources alone initialized the extension, but chronod still could not find the default configuration in the installed widget's LaunchServices record. The card remained a placeholder. Tests with just the installed resource or just an index rebuild failed separately. Registration with both present succeeded.
+
+Include the Calendar framework resources and app intent metadata in firmware extraction. For new or reused skip-setup volumes, check the provider ID, extension roles, supported intents, container owner and installed widget manifest. Publish the original provider definition in the installed widget only when the Base.lproj directory is absent. Back up the derived per-user application index in the lsd container on this transition so LaunchServices can rediscover it. Preserve the system-only index and existing resources. Older extracted roots need the added files from the matching IPSW. Added the ten absent files to the local apps-24C69 extraction. Left the original launcher data volume untouched.
+
+Passed 19 selected boot tests and 91 Phase 5A tests. Boot w9 used a fresh clone of the old profile with ordinary session preparation, the same service policy and a binary identical to iNT/build/iuwp.exe. D3D12 first submission took 310.826 s during migration, before the widgets and icons finished drawing. This single run includes application reindexing and is not a steady-state timing comparison.
+
+The first CalendarUpNextWidget request without an intent still reported CHSErrorDomain 1103. LaunchServices indexed the installed definition, chronod resolved EKUICalendarsIntent and the configured timeline request succeeded. No matching texture creation errors were found in the captured Persist segments. The final desktop showed all home icons, Wednesday 30 with No Events Today matching Calendar, and the native Weather location permission prompt. Networking was off and no location permission was granted. Live forecasts and additional cards in stacks were not tested. Local window captures are .local/p0/widget-before.jpeg and .local/p0/widget-after.jpeg. After a normal exit (0), repeating session preparation preserved the SHA-256 hashes of the installed schema, both current indexes, the single backup and the service policy.
+
+## 2026-12-31 13:19:53 +08:00 — Merge Phase 5A startup and widget fixes into main
+
+Merged fix/phase5a-startup-p0 at f8c90d8 into 3fceedb. Retained the translator and GPU changes on main. Only the appended walkthrough histories conflicted. Kept both histories in chronological order and verified the stable patch IDs against each parent for all other files.
+
+Rebuilt the x64 iNT host and passed the registered app and widget signing checks, 19 selected boot tests and 91 Phase 5A tests. The earlier widget screenshots and startup measurements belong to the fix branch. This merge did not repeat the graphical boot or benchmark. The slower P0 startup mean remains an open performance issue.

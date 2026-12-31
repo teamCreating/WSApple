@@ -158,6 +158,8 @@ static int runSystemProcess(Mounts& paths, bool trace, std::span<const std::stri
         if (resolved.error) return resolved;
         inbox::Entry input;
         if (!openMountedImage(target.executable, input)) return {ENOENT_, true};
+        if (!GetFileInformationByHandleEx(input.handle, FileIdInfo, &target.executableIdentity.emplace(),
+                                          sizeof(FILE_ID_INFO))) return {EIO_, true};
         try {
             next.bytes = readMountedImage(input);
             next.image = parse(next.bytes, LoadMode::dynamic);

@@ -112,7 +112,7 @@ inline bool onDemandExtension(std::string_view path) {
 // A new dirty transition or exec invalidates all outstanding requests.
 struct IdleExitSlot {
     uint64_t image, started, clean, request, granted, accepted;
-    uint64_t heldSince, idleSince;
+    uint64_t heldSince, idleSince, lastDemand;
     // PID in the high half prevents a late RunningBoard operation from
     // affecting a new process that reused this slot after wait4.
     uint64_t controller;
@@ -201,6 +201,7 @@ struct IdleExitSlot {
     void reset() {
         std::atomic_ref(controller).fetch_and(~uint64_t(extension | onDemand));
         store(clean, 0);
+        store(lastDemand, 0);
         store(request, 0);
         store(granted, 0);
         store(accepted, 0);
@@ -220,6 +221,16 @@ struct IdleExitSlot {
     static bool cleanDaemon(uint32_t flags) {
         using namespace proc_dirty;
         return (flags & visible) == (tracked | allowsIdleExit);
+    }
+    // Clean describes the guest's outstanding transactions. A service may
+    // still be receiving new requests without ever changing its dirty bit.
+    void noteDemand(uint64_t now) {
+        store(lastDemand, now);
+        store(request, 0);
+    }
+    bool recentDemand(uint64_t now, uint64_t interval) {
+        const auto last = load(lastDemand);
+        return last && (last > now || now - last < interval);
     }
     void transition(uint32_t flags, uint64_t now) {
         store(request, 0);
