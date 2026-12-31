@@ -5483,3 +5483,9 @@ Record monotonic host times inside opt-in WSM route snapshots. The offline repor
 Verified the x64 Release bridge and native port tests including service bootstrap, hybrid notification and status batches. Passed 49 bridge, 55 standard IPC, 93 collector and 23 wait analysis tests. The optional no-default-features IPC unit-test build failed on missing PartialEq for the existing HID Input type. The bridge itself built with that feature selection.
 
 In six alternating pairs of the expanded_boot_rpc_queued_before_service_start fixture, each arm queued 384 requests before creating the receiving task, transferred the listener and verified each reply over real private pipes. With host route tracing, median kernel enqueue to reply dequeue was 547 microseconds with the reserve disabled and 467 enabled. P95 was 1342 and 619 microseconds respectively, with request queue P95 at 754 and 455 microseconds. This controlled sample excludes guest initialization. No full-system boot was run here, and the historical 99.86-second lsd request and impact on first frame remain unverified.
+
+## 2027-01-01 02:05:55 UTC+08:00 · Match HID event equality across IPC feature sets
+
+The headless IPC build defines its own Input enum. It lacked the PartialEq implementation already derived by the desktop equivalent, preventing the pending-key queue assertions from compiling. Derive the same trait on the fallback type. The queue, event fields and tests are unchanged.
+
+The Release IPC suite passed all 55 tests both with and without default features. All 49 Phase 3 bridge tests passed with the headless dependency.
