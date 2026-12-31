@@ -31,7 +31,9 @@ extern long write(int, const void *, size_t);
 typedef enum { passesSeparate, passesProbe, passesGrouped } PassGrouping;
 static PassGrouping defaultGrouping;
 static _Bool tracing, compressedTextures;
-#ifndef IUWP_SYSTEM_GPU
+#ifdef IUWP_SYSTEM_GPU
+static _Bool pipelinePrivate;
+#else
 static _Bool pipelineDrawables;
 #endif
 // Bound each event independently so texture traffic cannot hide presentation.
@@ -964,11 +966,13 @@ extern int usleep(unsigned);
 @public
     uint32_t lock;
     PassGrouping grouping;
+#ifdef IUWP_SYSTEM_GPU
+    _Bool checkedQueueing, supportsQueueing;
+#endif
 }
 @property(nonatomic, retain) id device, label;
 #ifdef IUWP_SYSTEM_GPU
-// QuartzCore configures these before the first commit. Submission itself
-// stays synchronous because the transport waits for GPU readback.
+// QuartzCore configures these before the first commit.
 @property(nonatomic, retain) id submissionQueue;
 // Retain QuartzCore's scheduling hints. The worker has one serial GPU queue.
 @property(nonatomic, getter=getGPUPriority) UInt GPUPriority;
@@ -1925,7 +1929,22 @@ static void writeDrawItems(uint8_t *out, DrawItem *first, DrawItem *stop, const 
     if (!payload) goto done;
     if (load == loadClear && !zeroLoad) memcpy(payload, &color, sizeof color);
     writeDrawItems(payload + sizeof color, first, stop, ds ? r : 0);
+#ifdef IUWP_SYSTEM_GPU
+    _Bool queued = queueLast && !stop && !target->surface && !samplesSurface &&
+                   !temporaryStages && !(ds && sampleCount > 1);
+    if (queued) {
+        // Query the host once under the queue lock. A legacy host rejects
+        // status without a ticket, before any real draw is submitted.
+        if (!executingQueue->checkedQueueing) {
+            executingQueue->supportsQueueing =
+                iuwp_gpu_command((IuwpGpuRequest){.op=IuwpDrawStatus}) == 1;
+            executingQueue->checkedQueueing = 1;
+        }
+        queued = executingQueue->supportsQueueing;
+    }
+#else
     _Bool queued = queueLast && !stop && target->layerDrawable;
+#endif
     // Other tasks can change a live IOSurface between commands. Finish its
     // reads as well as its writes before returning from the GPU service.
     // Releasing transient uploads or multisample depth also forces a flush.
@@ -2583,7 +2602,12 @@ TRACE_MISSING_SELECTOR
     uint64_t epoch = __atomic_add_fetch(&stageEpochCounter, 1, __ATOMIC_RELAXED);
     for (UInt i = 0; state != failed && i < count; ++i) {
         IUWPGPUEncoder *encoder = [encoders objectAtIndex:i];
-#ifndef IUWP_SYSTEM_GPU
+#ifdef IUWP_SYSTEM_GPU
+        // Preserve synchronous handler delivery and resource ownership for
+        // unretained commands. Only the final private pass may run ahead.
+        encoder->queueLast = pipelinePrivate && i + 1 == count && !handlers && !scheduledHandlers &&
+                             _retainedReferences;
+#else
         encoder->queueLast = pipelineDrawables && i + 1 == count && (!handlers || _commandQueue.completionQueue);
         if (drawable && i + 1 == count) encoder->presentTarget = drawable.texture;
 #endif
@@ -2606,7 +2630,7 @@ TRACE_MISSING_SELECTOR
     // A queued final pass already owns the group until its ticket resolves.
     if (grouped && !completionToken && !drainResidentPasses()) state = failed;
 #ifdef IUWP_SYSTEM_GPU
-    if (state != failed) state = completed;
+    if (state != failed) state = completionToken ? scheduledState : completed;
     GPU_TRACE(12, "commit encoders=%lu drawable=0 status=%lu\n", count, state);
 #else
     if (state != failed) state = [drawable submit] ? failed : (completionToken ? scheduledState : completed);
@@ -2647,7 +2671,14 @@ TRACE_MISSING_SELECTOR
 - (UInt)status { return [self drawStatusWaiting:0]; }
 - (void)waitUntilCompleted { (void)[self drawStatusWaiting:1]; }
 - (void)waitUntilScheduled { (void)[self status]; }
-- (void)commitAndWaitUntilSubmitted { [self commit]; }
+- (void)commitAndWaitUntilSubmitted {
+    [self commit];
+#ifdef IUWP_SYSTEM_GPU
+    // A local worker ticket precedes broker submission. The synchronous
+    // bridge reports completion as the first confirmed submission boundary.
+    if (completionToken) [self waitUntilCompleted];
+#endif
+}
 - (void)dealloc {
     if (completionToken) iuwp_gpu_command((IuwpGpuRequest){.op=IuwpDrawRetire, .a=completionToken});
     [encoders release];
@@ -2724,10 +2755,11 @@ TRACE_MISSING_SELECTOR
     return sampler;
 }
 + (void)load {
+    const char *mode = getenv("IUWP_PIPELINED");
 #ifdef IUWP_SYSTEM_GPU
+    pipelinePrivate = !mode || (mode[0] == '1' && !mode[1]);
     const char *value = getenv("IUWP_GPU_TRACE");
 #else
-    const char *mode = getenv("IUWP_PIPELINED");
     pipelineDrawables = mode && mode[0] == '1' && !mode[1];
     const char *value = getenv("IUWP_TRACE");
 #endif

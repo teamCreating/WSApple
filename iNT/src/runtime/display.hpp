@@ -47,6 +47,9 @@ struct Frame {
     // requires the ordinary completion wait, including failed submissions.
     std::shared_future<bool> signalQueued{};
     std::shared_ptr<void> producerFence{};
+    // System snapshots carry a duplicated NT timeline handle. The producer
+    // has already submitted its signal before publishing the ticket.
+    std::shared_ptr<void> sharedFenceHandle{};
     uint64_t producerValue = 0;
     std::shared_future<bool> renderReady{};
     uint32_t renderToken = 0;

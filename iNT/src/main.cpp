@@ -766,7 +766,9 @@ static int runBootPanel(iuwp::Mounts paths, bool trace, const wchar_t* capture, 
                     if (panel->take(frame, stamp)) {
                         const auto ticket = frame.gpuTicket;
                         iuwp::Frame readback{};
-                        if (ticket && (!graphics || !graphics->take(frame, (capture && !captured) || !extra.empty() ? &readback : nullptr))) {
+                        if (ticket && (!graphics || !graphics->take(frame,
+                                (capture && !captured) || !extra.empty() ? &readback : nullptr,
+                                iuwp::gpu::Worker::Consumer::presentation))) {
                             if (trace) std::fprintf(stderr, "system-gpu dropped ticket=%llu\n",
                                                    static_cast<unsigned long long>(frame.gpuTicket));
                             if (last) break;
