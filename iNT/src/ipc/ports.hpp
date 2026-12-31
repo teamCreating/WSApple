@@ -482,8 +482,12 @@ class Ports {
         // QuartzCore also shares read-only data inside the first page.
         // IconServices masks read access with the source protection. All
         // share the containing pages live, including the final page's tail.
-        const bool dataShare = permission == (vmShare | useDataAddress | 1u) ||
-                               permission == (vmShare | useDataAddress | 3u) ||
+        // WebCore stream buffers combine MAP_MEM_USE_DATA_ADDR with
+        // VM_PROT_IS_MASK. The mask constrains access in capturePages,
+        // independently of the requested data-address layout.
+        const auto layout = permission & ~isMask;
+        const bool dataShare = layout == (vmShare | useDataAddress | 1u) ||
+                               layout == (vmShare | useDataAddress | 3u) ||
                                permission == (vmShare | isMask | 1u);
         auto mode = dataShare ? vmShare : permission & ~(isMask | 3u);
         if (mode != vmCopy && mode != vmShare && mode != namedPurgable) return unsupported;
@@ -497,7 +501,7 @@ class Ports {
         } else if (mode == vmShare) {
             // MAP_MEM_USE_DATA_ADDR retains the byte displacement, while
             // protection and accounting apply to all containing pages.
-            if (permission == (vmShare | useDataAddress | 1u)) {
+            if (layout == (vmShare | useDataAddress | 1u)) {
                 entry.dataOffset = uint32_t(source % kPage);
                 source -= entry.dataOffset;
             }
