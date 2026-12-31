@@ -9,6 +9,9 @@
 #include <thread>
 #include <memory>
 
+#if defined(__x86_64__) || defined(_M_X64)
+extern "C" size_t iuwp_trim_jit(uc_engine*, unsigned*);
+#endif
 extern "C" void iuwp_clrex(uc_engine*);
 extern "C" void iuwp_rearm_write(uc_engine*, uint64_t, uint64_t);
 #if defined(__x86_64__) || defined(_M_X64)
@@ -25,6 +28,10 @@ namespace {
 class Engine final : public Memory {
     uc_engine* uc;
     Process process{*this};
+#if defined(__x86_64__) || defined(_M_X64)
+    bool smallDaemonCache = false;
+    unsigned trimmedGeneration = 0;
+#endif
     std::exception_ptr failure;
     bool trace = false;
     struct CpuTiming {
@@ -364,6 +371,9 @@ class Engine final : public Memory {
                 return resume(next, it, live && *it == current);
             }
             if (closing()) return 0;
+#if defined(__x86_64__) || defined(_M_X64)
+            if (smallDaemonCache) iuwp_trim_jit(uc, &trimmedGeneration);
+#endif
             const auto waitStart = cpuTiming.start ? ns() : 0;
             Clock::time_point requested{};
             if (system_process::bufferedWorkerTrace) std::fflush(stderr);
@@ -941,6 +951,9 @@ public:
             // through the bundle parsers without growing every daemon.
             const unsigned mib = paths.signing.identifier == "com.apple.lsd" ? 128 : 32;
             check(uc_ctl_set_tcg_buffer_size(uc, mib << 20));
+#if defined(__x86_64__) || defined(_M_X64)
+            smallDaemonCache = true;
+#endif
             if (trace) std::fprintf(stderr, "boot-daemon-tcg pid=%u limit_mib=%u\n", paths.systemPid, mib);
         }
         // Set the translation granule before Unicorn initializes its CPU.

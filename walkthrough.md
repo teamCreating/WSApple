@@ -5420,3 +5420,13 @@ Verified WinUI first run and logo persistence for unpackaged builds, temporarily
 
 MSIX SHA-256 2353698c4f178969a6c47a5ec95c28f97f6e1c9048c6671e3f244041351d5695
 Public certificate SHA-256 0b058bf750a28989a81f538f4d96d3ffa706c9ab6fe27e215e01d822bb247499
+
+## 2026-12-31 22:31:04 +08:00 | Phase 5A Perf 5
+
+Reduced the Windows x64 Unicorn code buffer fault batch from 4 MiB to 1 MiB. The change in batch size also applies to other x64 translators. Idle reclamation is limited to the existing bounded System Mode daemon caches. After an actual flush the owning thread checks the single-region cursor at its next idle wait outside uc_emu_start. It decommits only the private executable tail in the same reservation beyond the live code batch. It never forces a flush, changes the cache size or shares translated code across processes.
+
+Compared this branch with 94d840c in separate x64 release builds on Windows. Each 24C69 run used a fresh copy of the same stopped data volume with 9,357 live owner records rebound, 192 slots, idle exit, clock divisor 3, network off and a 390x844@3 GPU window. Used the first launchd clock and the 64th metric-spawn timestamp, converted from guest ticks. Took the first host sample at or beyond that launch and closed the window about three seconds later. Both runs exited cleanly. This single pair measures early startup only. All 39 ARM64 runtime tests passed on both builds.
+
+Ran B then A. A took 25.851 seconds and B took 25.115 seconds. Both samples had 64 spawns and 47 live hosts. Aggregate private commit fell from 4,314.73 to 4,293.21 MiB. This 21.52 MiB difference is small relative to variation between baseline runs. The candidate waited for host commit headroom before starting.
+
+Linked tests/unicorn_jit_commit.c against the stock archive with IUWP_BASELINE and the modified archive without it. In ABBA order both passes gave identical counts. Private executable commit above the initial sample went from 4.004 to 1.004 MiB for 128 translated blocks and from 16.016 to 15.039 MiB after 48,000 blocks. After a controlled flush and a short refill it went from 16.016 to 1.004 MiB. Both refill cycles produced correct guest register results and teardown released the region. Explicit flushes here exercise reclamation and are not representative of every daemon. The existing budget, launchd, svc, svc_result, indirect and shared_tlb tests also passed.
