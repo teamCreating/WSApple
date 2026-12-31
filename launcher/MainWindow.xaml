@@ -46,6 +46,7 @@
          <MenuFlyoutItem x:Name="CheckItem" x:Uid="Check" Click="CheckNow"/>
          <MenuFlyoutItem x:Uid="Releases" Click="OpenReleases"/>
          <MenuFlyoutSeparator/>
+         <MenuFlyoutItem x:Name="DeveloperItem" x:Uid="DeveloperItem" Click="EditDeveloperSettings"/>
          <MenuFlyoutItem x:Uid="Export" Click="ExportLogs"/>
          <MenuFlyoutItem x:Uid="Issue" Click="OpenIssue"/>
         </MenuFlyout>
@@ -53,6 +54,12 @@
       </Button>
      </StackPanel>
     </Grid>
+    <Button x:Name="DeveloperBadge" Click="EditDeveloperSettings" Visibility="Collapsed" HorizontalAlignment="Stretch">
+     <StackPanel Spacing="3">
+      <TextBlock x:Uid="DevActive" Style="{ThemeResource BodyStrongTextBlockStyle}" TextWrapping="Wrap"/>
+      <TextBlock x:Name="DeveloperNetwork" Style="{StaticResource Detail}"/>
+     </StackPanel>
+    </Button>
     <InfoBar x:Name="UpdateNotice" IsClosable="True">
      <InfoBar.Content>
       <StackPanel Orientation="Horizontal" Spacing="6">

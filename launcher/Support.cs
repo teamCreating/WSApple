@@ -75,13 +75,16 @@ internal static class Support
             foreach (var line in events) writer.WriteLine(line);
         }
         if (!Path.IsPathFullyQualified(folder) || !Directory.Exists(folder)) return;
-        var latest = new DirectoryInfo(folder).EnumerateFiles("system-*.log")
-            .Where(f => !f.Attributes.HasFlag(FileAttributes.ReparsePoint)
-                && Regex.IsMatch(f.Name, @"^system-[0-9]{8}-[0-9]{9}Z\.log$"))
-            .MaxBy(f => f.LastWriteTimeUtc);
-        if (latest == null) return;
-        using var source = latest.Open(FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
-        using var entry = archive.CreateEntry(latest.Name, CompressionLevel.Fastest).Open();
-        source.CopyTo(entry);
+        foreach (var kind in new[] { "system", "app" })
+        {
+            var latest = new DirectoryInfo(folder).EnumerateFiles($"{kind}-*.log")
+                .Where(f => !f.Attributes.HasFlag(FileAttributes.ReparsePoint)
+                    && Regex.IsMatch(f.Name, $@"^{kind}-[0-9]{{8}}-[0-9]{{9}}Z\.log$"))
+                .MaxBy(f => f.LastWriteTimeUtc);
+            if (latest == null) continue;
+            using var source = latest.Open(FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+            using var entry = archive.CreateEntry(latest.Name, CompressionLevel.Fastest).Open();
+            source.CopyTo(entry);
+        }
     }
 }
