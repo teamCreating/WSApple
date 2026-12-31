@@ -5749,3 +5749,9 @@ The 192-slot full 24C69 cold run reached powerexperienced and published the LS s
 Keep a verified compositor's initial completed clear and explicit power-off as a zero-sequence owner record. No pixel, touch epoch or paint is generated. Only its current HID subscription can receive a focused short press. Power-on, publication, unsubscribe and takeover invalidate the route. Added metrics for power transitions. Pointer, codesign with signed-probe and trust_ports tests passed, including cross-client rejection, stale generations and absence of scanout.
 
 In .local/first-wake-boot a targeted F9 down/up on the test window logged sequence 0, a drained HID queue and a successful guest panel power-on. The separate full-screen failure is reproducible in worker 58. The compositor repeatedly requests unsupported 1170x2532 b3a8 surfaces before and after wake. This diagnostic used full services without the 8-bit display preference.
+
+## 2027-01-01 03:56:26 UTC+08:00 · Cover the verified indexer image transition
+
+Of the 29.208447 s before dequeue in the earlier 192-slot run, 22.385 s elapsed before the first installer outbound RPC. The transition from the last proxy clock observation to the new image's first clock included 4.33 s. Extend the existing normal-to-above-normal thread scheduling scope across image preparation and engine replacement only after the target service passes launch policy. Use the incoming credentials and the existing signed role checks for the two indexers on the expanded phone profile. On failure, RAII restores the prior scheduling state. Emit separate monotonic prepare, retire and publication intervals for successful execs in metrics and trace runs.
+
+The x64 host built. Windows native-memory passed with new checks for slot count, service status, credentials, proxy identity and profile. The three guest system-data, identity and real-panel-submission checks passed. A change to live queue latency still requires measurement.

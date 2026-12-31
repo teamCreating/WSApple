@@ -186,6 +186,16 @@ inline BootRole expandedServiceRole(std::string_view path, const Mounts::Signing
     return BootRole::ordinary;
 }
 
+// Called after service launch policy checks, before installing the new
+// credentials. Only the two indexers get their normal priority during exec.
+inline BootRole indexExecRole(const Mounts& target, const Mounts::Credentials& credentials,
+                              size_t slots, bool phoneProfile) {
+    if (slots <= 64 || !phoneProfile || !target.systemMode() || !target.systemService ||
+        target.systemParent != 1) return BootRole::ordinary;
+    auto role = expandedServiceRole(target.executableName, target.signing, credentials);
+    return role == BootRole::installer || role == BootRole::launchServices ? role : BootRole::ordinary;
+}
+
 // This optional placement was measured on an unrestricted eight-logical-CPU
 // x64 host. Respect a caller's process or thread affinity and other topologies.
 inline bool bootCpuHeadroom() {

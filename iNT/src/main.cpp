@@ -175,13 +175,18 @@ static int runSystemProcess(Mounts& paths, bool trace, std::span<const std::stri
     if (!paths.systemPid) return run(image, file, args, paths);
     // Prepare the next address space before stopping the old engine. The
     // Windows worker, job membership and guest process identity survive exec.
+    using ExecClock = system_process::WorkerLoadTiming::Clock;
     struct Replacement {
         Mounts::Exec request;
         Image image;
         std::vector<uint8_t> bytes;
         Mounts mounts;
+        std::unique_ptr<system_process::BootThreadPriority> priority;
+        ExecClock::time_point started{}, accepted{};
     };
     std::optional<Replacement> pending;
+    std::unique_ptr<system_process::BootThreadPriority> imagePriority;
+    const bool measureExec = trace || system_process::bootMetrics();
     paths.execBudget = std::make_shared<Mounts::ExecutionBudget>();
     auto replace = [&](Mounts::Exec request) -> Result {
         using namespace idroid::darwin;
@@ -191,6 +196,7 @@ static int runSystemProcess(Mounts& paths, bool trace, std::span<const std::stri
             !paths.systemBootstrap || !paths.bootTrust || !paths.bootTrust->matchesSystemLaunchProfile()))
             return {EPERM_, true};
         Replacement next{};
+        if (measureExec) next.started = ExecClock::now();
         auto& target = next.mounts;
         target = paths;
         target.systemApplication = false;
@@ -256,6 +262,13 @@ static int runSystemProcess(Mounts& paths, bool trace, std::span<const std::stri
                 (!checked.matchesSystemCategory(2) ||
                 !paths.bootTrust || !paths.bootTrust->matchesSystemLaunchProfile()))
                 return {ENOTSUP_, true};
+            // The proxy itself stays ordinary. From this point a failed
+            // replacement destroys next and restores the caller's priority.
+            auto role = system_process::indexExecRole(target, request.credentials,
+                target.systemChildren ? target.systemChildren->limit() : 0,
+                target.bootTrust && target.bootTrust->matchesSystemLaunchProfile());
+            if (role != system_process::BootRole::ordinary)
+                next.priority = std::make_unique<system_process::BootThreadPriority>(role, trace);
             target.interpreter.clear();
             prepareSystem(next.image, next.bytes, target);
         } catch (const std::runtime_error&) {
@@ -295,6 +308,7 @@ static int runSystemProcess(Mounts& paths, bool trace, std::span<const std::stri
             std::fprintf(stderr, " setexec-compositor=software");
         if (!target.systemAuditVersion) return {EAGAIN_, true};
         next.request = std::move(request);
+        if (measureExec) next.accepted = ExecClock::now();
         pending.emplace(std::move(next));
         return {0};
     };
@@ -306,12 +320,13 @@ static int runSystemProcess(Mounts& paths, bool trace, std::span<const std::stri
         int result = run(image, file, args, paths, disposable);
         paths.replaceImage = {};
         if (!pending) return result;
+        const auto retired = measureExec ? ExecClock::now() : ExecClock::time_point{};
+        imagePriority = std::move(pending->priority);
         paths = std::move(pending->mounts);
         file = std::move(pending->bytes);
         image = std::move(pending->image);
         replacementArgs = std::move(pending->request.args);
         args = replacementArgs;
-        pending.reset();
         if (paths.systemBootstrap && !SessionIpc::bootExec(*paths.systemBootstrap, paths.systemAuditVersion))
             throw std::runtime_error("cannot advance inherited bootstrap audit version");
         // RunningBoard can ask for the replacement's identity as soon as
@@ -327,6 +342,15 @@ static int runSystemProcess(Mounts& paths, bool trace, std::span<const std::stri
             system_process::shortInfo(paths.systemPid, paths.systemParent, paths.systemGroup,
                                       paths.systemSession, paths.executableName, paths.credentials),
             system_process::ProcessImage::from(image.uuid, paths.executableName));
+        if (measureExec) {
+            auto us = [](ExecClock::duration d) {
+                return (unsigned long long)std::chrono::duration_cast<std::chrono::microseconds>(d).count();
+            };
+            std::fprintf(stderr, "\niUWPWorkerExec pid=%u version=%u prepare_us=%llu retire_us=%llu publish_us=%llu\n",
+                paths.systemPid, paths.systemAuditVersion, us(pending->accepted - pending->started),
+                us(retired - pending->accepted), us(ExecClock::now() - retired));
+        }
+        pending.reset();
     }
 }
 
