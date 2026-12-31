@@ -72,12 +72,14 @@ struct BootMemory {
     };
     // Boot-local data volume overrides. Keep the full Windows file ID
     // and creation time so renames retain ownership and reused names do not.
+    enum ProtectionClass : uint8_t { classC = 3, classD = 4 };
     struct FileOwner {
         FILE_ID_INFO id;
         int64_t created;
         uint32_t uid, gid;
         uint16_t privateMode = 0;
         bool modeSet = false; // chmod(0000) differs from an untracked mode.
+        ProtectionClass protection = classD;
         GroupAcl acl{};
         bool hasMode() const { return modeSet || privateMode != 0; }
         // The two backup metadata keys live only in this boot tree.
@@ -369,7 +371,7 @@ struct BootMemoryPersistence {
     static constexpr char magic[8] = {'I', 'U', 'W', 'P', 'B', 'M', '0', '1'};
     // Emit the oldest format capable of representing all live keys.
     static constexpr uint32_t formatVersion = 2, posterVersion = 3, chronoVersion = 4, cloudVersion = 5;
-    static constexpr uint32_t finderVersion = 6, birthVersion = 7, snapshotVersion = 8;
+    static constexpr uint32_t finderVersion = 6, birthVersion = 7, snapshotVersion = 8, protectionVersion = 9;
     static constexpr unsigned keyCount(uint32_t version) {
         switch (version) {
             case formatVersion: return BootMemory::identityKeys;
@@ -378,7 +380,7 @@ struct BootMemoryPersistence {
             case cloudVersion: return BootMemory::finderInfo;
             case finderVersion: return BootMemory::birthTime;
             case birthVersion: return BootMemory::snapshotBase;
-            case snapshotVersion: return BootMemory::opaqueKeys;
+            case snapshotVersion: case protectionVersion: return BootMemory::opaqueKeys;
             default: return 0;
         }
     }
@@ -407,7 +409,8 @@ struct BootMemoryPersistence {
         flagAclInherited = 1 << 2,
         flagBackup0 = 1 << 3,
         flagBackup1 = 1 << 4,
-        flagAll = flagModeSet | flagHasAcl | flagAclInherited | flagBackup0 | flagBackup1,
+        flagClassC = 1 << 5,
+        flagAll = flagClassC | flagModeSet | flagHasAcl | flagAclInherited | flagBackup0 | flagBackup1,
     };
 
     struct Header {
@@ -686,6 +689,10 @@ struct BootMemoryPersistence {
                 return fail("invalid GroupAcl");
             uint8_t flags = 0;
             if (owner.modeSet) flags |= flagModeSet;
+            if (owner.protection == BootMemory::classC) {
+                flags |= flagClassC;
+                if (version) *version = std::max(*version, protectionVersion);
+            } else if (owner.protection != BootMemory::classD) return fail("invalid protection class");
             if (hasAcl) flags |= flagHasAcl;
             if (owner.acl.inherited) flags |= flagAclInherited;
             if (owner.backup[0].present) flags |= flagBackup0;
@@ -1215,13 +1222,14 @@ struct BootMemoryPersistence {
                 !readVal(payload, payloadSize, cursor, flags) ||
                 !readVal(payload, payloadSize, cursor, reserved))
                 return reject(Status::corrupt, "truncated owner record");
-            if (reserved != 0 || (flags & ~flagAll))
+            if (reserved != 0 || (flags & ~flagAll) || (header.version < protectionVersion && (flags & flagClassC)))
                 return reject(Status::corrupt, "invalid owner flags");
             if (owner.uid > maxOwnerUidGid || owner.gid > maxOwnerUidGid)
                 return reject(Status::corrupt, "owner uid/gid out of bounds");
             if (owner.privateMode > 0777u)
                 return reject(Status::corrupt, "owner privateMode out of bounds");
             owner.modeSet = (flags & flagModeSet) != 0;
+            owner.protection = (flags & flagClassC) ? BootMemory::classC : BootMemory::classD;
             if (!owner.modeSet && owner.privateMode != 0)
                 return reject(Status::corrupt, "modeSet/privateMode mismatch");
             if (flags & flagHasAcl) {

@@ -2629,7 +2629,7 @@ class Process {
 
     Result fileStatus(uint64_t fd, idroid::darwin::stat64_& data, const BootAudit* subject = nullptr,
                       BootMemory::GroupAcl* acl = nullptr, Files::ExecuteProbe probe = Files::ExecuteProbe::required,
-                      BootMemory::FinderInfo* finder = nullptr) {
+                      BootMemory::FinderInfo* finder = nullptr, BootMemory::ProtectionClass* protection = nullptr) {
         BootMemory::FileOwner key{};
         auto result = files.stat(fd, data, &key, probe);
         if (result.error || files.readOnlyMount(fd) || files.device(fd)) return result;
@@ -2648,6 +2648,7 @@ class Process {
                 if (birth && birth->present && birth->length == sizeof(data.birthtime))
                     std::memcpy(&data.birthtime, birth->bytes, sizeof(data.birthtime));
                 if (acl) *acl = owner->acl;
+                if (protection) *protection = owner->protection;
                 if (finder) {
                     auto value = pool->identityFor(*owner, BootMemory::finderInfo);
                     if (value && value->present && value->length == finder->size())
@@ -3165,6 +3166,7 @@ class Process {
         auto pack = [&](std::string_view requested, int32_t dir, size_t used) -> Result {
             stat64_ info{};
             BootMemory::FinderInfo finder{};
+            auto protection = BootMemory::classD;
             const auto alias = !bulk && (options & noFollow) ? files.aliasStatus(requested, dir, info)
                                                             : std::string_view{};
             // All mounts reject reparse points, including in parent components.
@@ -3174,7 +3176,7 @@ class Process {
                 if (fd.error) return fd;
                 if (!identityOnly || !files.readOnlyAttributeIdentity(fd.value, info)) {
                     auto result = fileStatus(fd.value, info, nullptr, nullptr, probe,
-                                             attrs.common & finderInfoBit ? &finder : nullptr);
+                                             attrs.common & finderInfoBit ? &finder : nullptr, &protection);
                     if (result.error) {
                         files.close(fd.value);
                         return result;
@@ -3246,7 +3248,7 @@ class Process {
             size_t pathRef = next;
             if (attrs.common & fullPath) next += 2;
             // DATA_PROTECT_FLAGS: class D (4), matching F_GETPROTECTIONCLASS.
-            if (attrs.common & dataProtect) words[next++] = 4;
+            if (attrs.common & dataProtect) words[next++] = protection;
             // Mixed requests are common during URL traversal. Only mark the
             // applicable group as returned, even when reserving invalid slots.
             auto dirs = options & packInvalid ? attrs.directory : dirBits;
@@ -5857,18 +5859,15 @@ public:
         case B_umask: return {files.setCreationMask(uint32_t(a[0]))};
         case B_open: case B_open_nocancel: return openFile(a[0], uint32_t(a[1]), false, AT_FDCWD_, uint32_t(a[2]));
         case B_open_dprotected_np: case B_openat_dprotected_np: {
-            // The isolated, host-backed system volume can model Class D
-            // (available regardless of lock state) for new guest data. It
-            // has no device encryption, raw access or authentication API.
-            constexpr uint32_t classD = 4;
+            // In the no-passcode system session both C and D are available.
+            // Track guest metadata only. No raw access or device encryption.
             const unsigned base = number == B_openat_dprotected_np;
             // The observed atomic-save path supplies -1 in the last slot.
             // Do not silently ignore an additional descriptor or option.
             if (base && a[6] != UINT32_MAX && a[6] != UINT64_MAX) return {ENOTSUP_, true};
             const int32_t dir = base ? int32_t(a[0]) : AT_FDCWD_;
             auto flags = uint32_t(a[base + 1]);
-            // PROTECTION_CLASS_DEFAULT (-1) inherits this isolated volume's
-            // only class. Reject explicit requests for unavailable classes.
+            // PROTECTION_CLASS_DEFAULT (-1) uses the volume default, D.
             auto protection = a[base + 2];
             bool useDefault = protection == UINT32_MAX || protection == UINT64_MAX;
             // XNU retains only ACCESSPERMS after the creation mask.
@@ -5876,12 +5875,14 @@ public:
             // Reopening an existing object never reapplies this argument.
             auto access = flags & O_ACCMODE_;
             auto mode = files.creationMode(uint32_t(a[base + 4]));
-            if ((!useDefault && protection != classD) || a[base + 3] || !(flags & O_CREAT_) ||
+            if ((!useDefault && protection != BootMemory::classD && protection != BootMemory::classC) ||
+                a[base + 3] || !(flags & O_CREAT_) ||
                 (access != O_WRONLY_ && access != O_RDWR_)) return {ENOTSUP_, true};
             std::string path;
             auto result = copyPath(a[base], path);
             if (result.error) return result;
-            auto fd = files.createClassD(path, flags, mode, dir);
+            auto fd = files.createProtected(path, flags, mode, dir,
+                                            protection == BootMemory::classC ? BootMemory::classC : BootMemory::classD);
             if (!fd.error && (flags & O_TRUNC_)) vnodes.fileChanged(files, fd.value, VnodeWatch::attributed);
             return fd;
         }
