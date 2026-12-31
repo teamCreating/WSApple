@@ -5537,3 +5537,23 @@ The x64 optimized host built with four existing imeCaret warnings. Nine runtime 
 ## 2027-01-01 02:22:22 +08:00 — Repository discovery and compatibility
 
 Made the root README English-first and retained the Chinese guide with reciprocal navigation. Linked a compatibility page to measured Phigros playback and distinguished upstream macOS login from local desktop support. Updated the GitHub description and 15 topics to identify the platforms and runtime mechanisms. Verified metadata by reading it back, checked local link targets and matched all ten PowerShell blocks across languages. Documentation only. Runtime tests were not repeated.
+
+## 2027-01-01 02:23:33 UTC+08:00 · Phase 5A integrated verification on Windows x64
+
+Checked the five startup items against npu at 21ed2bf and the separate CPU and scheduling experiments. The previous shared file mappings did not share generated code, and increasing one translator's capacity still left it subject to a full flush. Integrated the IPC changes, native bodies, history, service extraction and protected exception handling through e7e00ad. Bind the callback and exception hooks before the optional handoff to the precompiler.
+
+Verified the local D27AP 24C69 system version and launchd database against the matching IPSW. The targeted HomeKit extraction added one missing file to .local/phase5a/apps-24C69 and reported four of four supporting files present. Firmware and data volumes remain outside Git.
+
+The first diagnostic attempt lacked the timezone directory required by tzinit and stopped with child status 2. Repeated the capture with the documented log and user directories on a new data volume. A 70-second training run on the pre-service-merge host created 179 history files. Replayed them on the integrated host with the read-only native body cache enabled. Both runs used full services, fresh skip-setup data, networking off, 144 process slots, the ordinary clock and a headless 390x844@3 panel. Training used metrics and replay used tracing. The runs are unsuitable as paired performance samples.
+
+| Area | Evidence from the 180-second replay |
+| --- | --- |
+| Service exits | One searchd image (163) and one homed image (210). Registration 3613 returned zero at searchd line 4094. Neither worker reported the earlier fatal diagnostic or restarted during observation. The standalone HomeKit test separately checked metadata access. |
+| Request latency | All 13 traced lsd (106) to installd (237) requests had replies dequeued. Median 5.426 ms. The first request, serial 43102, was the longest at 12.981690 s. It spent 10.579433 s queued, 2.401890 s with the receiver and 367 microseconds in the reply queue. The next twelve were at most 22.281 ms. Initial service startup still dominates. |
+| Cache reclamation | The native regression observed 74 region rotations and retention of newer blocks. No full-session percentage reduction was measured. |
+| Machine code | The root published 4,856 native bodies. 342 worker reports counted 618,383 reuses including repeat translations and exec transitions. Forced exits may omit reports. |
+| Asynchronous preparation | 485 worker image reports, 458 with candidates and 433 with completed requests. Prepared 53,057 of 57,944 candidates. These counts do not establish later execution or time saved. |
+
+Local evidence is in .local/dec-replay/phase5a.json and routes.json. The latter was generated with iNT/tests/boot_ipc_waits.py. Target images verified. The run reached the configured time budget (exit 125) without panel output. First frame, interaction, eventual service lifetime and a causal speedup over historical timings remain unverified. No residual test host was observed.
+
+Quick, the x64 iNT build and offline regression, 55 IPC tests, 49 bridge tests, C ABI interoperability, 93 collector tests, 23 wait analysis tests and 30 firmware tests passed. The offline suite skipped eight sysroot-dependent network checks, four external IPA checks and the clipboard check blocked by CreateWindowStationW error 183. Three additional 24C69 dyld tests passed with required precompilation, including isolated xpcproxy, lsd and installd launches. Each of those three prepared 128 blocks. The separate dispatch test prepared 500 blocks over four fresh processes.
