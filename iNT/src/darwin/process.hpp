@@ -4582,6 +4582,37 @@ class Process {
         return {0};
     }
 
+    Result syncMapping(uint64_t base, uint64_t length, uint32_t flags) {
+        using namespace idroid::darwin;
+        constexpr uint32_t async = 1, sync = 0x10;
+        if (!length || base % kPage || base >= guest_hi() || length > guest_hi() - base ||
+            (flags & (async | sync)) == (async | sync)) return {EINVAL_, true};
+        if (flags & ~(async | sync)) return {ENOTSUP_, true};
+        // Check the whole interval before writing anything. Cold anonymous
+        // spans, private copies and IPC objects have no file to write back.
+        const auto end = base + round_up(length);
+        if (!covers(occupied, base, end)) return {ENOMEM_, true};
+        auto it = pages.lower_bound(base);
+        while (it != pages.end() && it->first < end) {
+            auto start = it->first;
+            const auto& view = it->second.view;
+            auto writer = std::get_deleter<Files::FileWriter>(view);
+            ++it;
+            if (!writer) continue;
+            uint64_t bytes = kPage;
+            while (it != pages.end() && it->first == start + bytes && it->first < end &&
+                   sameViewAt(view, it->second.view, bytes)) {
+                bytes += kPage;
+                ++it;
+            }
+            // FlushViewOfFile initiates writeback. Synchronous msync also
+            // waits for the file buffers, including the volume metadata.
+            if (!FlushViewOfFile(view.get(), SIZE_T(bytes)) ||
+                (!(flags & async) && !FlushFileBuffers(writer->handle.get()))) return {EIO_, true};
+        }
+        return {0};
+    }
+
     Result change(uint64_t base, uint64_t length, uint64_t prot, bool release) {
         using namespace idroid::darwin;
         if (base % kPage || !length || length > (release ? guest_hi() : maxMapped) || (!release && prot > 7))
@@ -6538,6 +6569,7 @@ public:
             return copyOut(a[0], &base, sizeof base) ? Result{0} : Result{EFAULT_, true};
         }
         case B_munmap: return change(a[0], a[1], 0, true);
+        case B_msync: case B_msync_nocancel: return syncMapping(a[0], a[1], uint32_t(a[2]));
         case B_mprotect: return change(a[0], a[1], a[2], false);
         case B_madvise: return advise(a[0], a[1], int(a[2]));
         case B_mincore: return mincore(a[0], a[1], a[2]);

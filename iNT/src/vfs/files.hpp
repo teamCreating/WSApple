@@ -1772,6 +1772,12 @@ public:
         std::weak_ptr<ReadTail> tail{};
         void operator()(void* view) const noexcept { UnmapViewOfFile(view); }
     };
+    // The guest can close or reuse its descriptor before msync. Keep the
+    // original file object and unmap at the host allocation boundary.
+    struct FileWriter {
+        std::shared_ptr<void> handle;
+        void operator()(void* view) const noexcept { UnmapViewOfFile(view); }
+    };
 
     // Views are shared by file identity in the Windows cache manager. Map
     // from a host allocation boundary and expose just the guest subrange.
@@ -1822,7 +1828,17 @@ public:
         auto status = view ? Result{0} : failure();
         CloseHandle(section);
         if (!view) return status;
-        if (pin) {
+        if (writable) {
+            HANDLE writer = nullptr;
+            if (!DuplicateHandle(GetCurrentProcess(), file.handle, GetCurrentProcess(), &writer,
+                                 0, FALSE, DUPLICATE_SAME_ACCESS)) {
+                auto failed = failure();
+                UnmapViewOfFile(view);
+                return failed;
+            }
+            std::shared_ptr<void> owner(view, FileWriter{{writer, CloseHandle}});
+            out = {owner, static_cast<uint8_t*>(view) + skip};
+        } else if (pin) {
             std::shared_ptr<void> owner(view, [pin = std::move(pin)](void* p) { UnmapViewOfFile(p); });
             out = {owner, static_cast<uint8_t*>(view) + skip};
         }
