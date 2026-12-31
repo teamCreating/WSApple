@@ -14,4 +14,13 @@
   <data name="Save" xml:space="preserve"><value>Save ZIP</value></data>
   <data name="Saved" xml:space="preserve"><value>Logs saved to {0}</value></data>
   <data name="CancelExport" xml:space="preserve"><value>Cancel</value></data>
+  <data name="Update.Content" xml:space="preserve"><value>Update and restart</value></data>
+  <data name="FullUpdate" xml:space="preserve"><value>Download version {0} ({1:F1} MiB), verify it and restart? This replaces the launcher and bundled runtime files. Close other instances first.</value></data>
+  <data name="LauncherUpdate" xml:space="preserve"><value>Download version {0} ({1:F1} MiB) and restart? Only the launcher in build/Launcher will be updated.</value></data>
+  <data name="Updating" xml:space="preserve"><value>Downloading update… {0}%</value></data>
+  <data name="Verifying" xml:space="preserve"><value>Verifying and unpacking update…</value></data>
+  <data name="UpdateError" xml:space="preserve"><value>Update failed.</value></data>
+  <data name="Rollback" xml:space="preserve"><value>Update failed. Previous files restored. Details in</value></data>
+  <data name="EndSessions" xml:space="preserve"><value>Close running apps and system sessions before updating.</value></data>
+  <data name="Cancelled" xml:space="preserve"><value>Update cancelled.</value></data>
 </root>

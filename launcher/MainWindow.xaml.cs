@@ -15,6 +15,7 @@ public sealed partial class MainWindow : Window
     string StorageFile => Path.Combine(State, "storage.txt");
     CancellationTokenSource? download;
     bool busy, booting;
+    int activeApps;
 
     public MainWindow()
     {
@@ -110,6 +111,7 @@ public sealed partial class MainWindow : Window
         if (busy) return;
         Record($"Starting {operation}");
         busy = true;
+        InstallUpdate.IsEnabled = false;
         Setup.IsHitTestVisible = Modes.IsHitTestVisible = Apps.IsHitTestVisible = Settings.IsEnabled = false;
         if (showProgress)
         {
@@ -129,6 +131,7 @@ public sealed partial class MainWindow : Window
             Setup.IsHitTestVisible = Modes.IsHitTestVisible = Apps.IsHitTestVisible = true;
             Settings.IsEnabled = !booting;
             busy = false;
+            InstallUpdate.IsEnabled = true;
         }
     }
 
@@ -156,7 +159,17 @@ public sealed partial class MainWindow : Window
         DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, LoadProfile);
     }
 
-    async void LoadProfile() => await Work(async () => {
+    async void LoadProfile()
+    {
+        await LoadSettings();
+        if (Environment.GetEnvironmentVariable("WSUAP_UPDATE_FAILED") is string folder)
+        {
+            Environment.SetEnvironmentVariable("WSUAP_UPDATE_FAILED", null);
+            Message(resources.GetString("Rollback") + " " + folder, InfoBarSeverity.Error);
+        }
+    }
+
+    Task LoadSettings() => Work(async () => {
         var folders = Load();
         if (File.Exists(StorageFile)) storage = File.ReadAllText(StorageFile);
         Target.Text = storage;
@@ -338,6 +351,7 @@ public sealed partial class MainWindow : Window
             var run = new Button { Content = "启动", Style = (Style)Application.Current.Resources["AccentButtonStyle"] };
             run.Click += async (_, _) => {
                 if (busy) return;
+                activeApps++;
                 run.IsEnabled = false;
                 try
                 {
@@ -348,7 +362,7 @@ public sealed partial class MainWindow : Window
                     await session;
                 }
                 catch (Exception ex) { Message(ex.Message, InfoBarSeverity.Error); }
-                finally { run.IsEnabled = true; }
+                finally { activeApps--; run.IsEnabled = true; }
             };
             var remove = new Button { Content = "卸载" };
             remove.Click += async (_, _) => await Work(async () => {

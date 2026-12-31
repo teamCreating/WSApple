@@ -24,7 +24,31 @@ internal static class Support
         throw new InvalidDataException("Unexpected release tag");
     }
 
-    internal static async Task<Version> Latest(CancellationToken token)
+    internal record Package(Uri Url, long Size, string Hash, bool LauncherOnly);
+    internal record Release(Version Version, Package? Asset);
+
+    internal static Release ParseRelease(JsonElement root)
+    {
+        var tag = root.GetProperty("tag_name").GetString();
+        var version = ParseTag(tag);
+        Package? fallback = null;
+        foreach (var asset in root.GetProperty("assets").EnumerateArray())
+        {
+            var name = asset.GetProperty("name").GetString();
+            bool launcherOnly = name == "WSUAP-Launcher-windows-x64.zip";
+            if (!launcherOnly && name != $"WSUAP-{tag}-windows-x64.zip" && name != "WSUAP-windows-x64.zip") continue;
+            if (!asset.TryGetProperty("digest", out var digest) || digest.GetString() is not string hash
+                || !Regex.IsMatch(hash, @"\Asha256:[a-fA-F0-9]{64}\z")) continue;
+            var size = asset.GetProperty("size").GetInt64();
+            if (size is <= 0 or > 2147483648) continue;
+            var package = new Package(new($"{Site}/releases/download/{tag}/{name}"), size, hash[7..], launcherOnly);
+            if (!launcherOnly) return new(version, package);
+            fallback = package;
+        }
+        return new(version, fallback);
+    }
+
+    internal static async Task<Release> Latest(CancellationToken token)
     {
         using var request = new HttpRequestMessage(HttpMethod.Get,
             $"https://api.github.com/repos/{Repository}/releases/latest");
@@ -32,7 +56,7 @@ internal static class Support
         using var response = await Client.SendAsync(request, token).ConfigureAwait(false);
         response.EnsureSuccessStatusCode();
         using var json = JsonDocument.Parse(await response.Content.ReadAsByteArrayAsync(token).ConfigureAwait(false));
-        return ParseTag(json.RootElement.GetProperty("tag_name").GetString());
+        return ParseRelease(json.RootElement);
     }
 
     static string EnvironmentInfo => $"Launcher: {Build}\nOS: {Environment.OSVersion}\n.NET: {Environment.Version}";

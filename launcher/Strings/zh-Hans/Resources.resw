@@ -14,4 +14,13 @@
   <data name="Save" xml:space="preserve"><value>保存 ZIP</value></data>
   <data name="Saved" xml:space="preserve"><value>日志已保存至 {0}</value></data>
   <data name="CancelExport" xml:space="preserve"><value>取消</value></data>
+  <data name="Update.Content" xml:space="preserve"><value>更新并重启</value></data>
+  <data name="FullUpdate" xml:space="preserve"><value>下载并校验版本 {0}（{1:F1} MiB），随后重启？将替换启动器及配套运行组件，请先关闭其他实例。</value></data>
+  <data name="LauncherUpdate" xml:space="preserve"><value>下载版本 {0}（{1:F1} MiB）并重启？只更新 build/Launcher 内的启动器。</value></data>
+  <data name="Updating" xml:space="preserve"><value>正在下载更新… {0}%</value></data>
+  <data name="Verifying" xml:space="preserve"><value>正在校验并解压更新…</value></data>
+  <data name="UpdateError" xml:space="preserve"><value>更新失败。</value></data>
+  <data name="Rollback" xml:space="preserve"><value>更新失败，已恢复原文件。详情请查看</value></data>
+  <data name="EndSessions" xml:space="preserve"><value>请先退出正在运行的应用和系统会话，再进行更新。</value></data>
+  <data name="Cancelled" xml:space="preserve"><value>已取消更新。</value></data>
 </root>

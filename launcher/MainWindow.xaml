@@ -54,9 +54,12 @@
      </StackPanel>
     </Grid>
     <InfoBar x:Name="UpdateNotice" IsClosable="True">
-     <InfoBar.ActionButton>
-      <HyperlinkButton x:Uid="ReleaseLink" Click="OpenReleases"/>
-     </InfoBar.ActionButton>
+     <InfoBar.Content>
+      <StackPanel Orientation="Horizontal" Spacing="6">
+       <Button x:Name="InstallUpdate" x:Uid="Update" Click="UpdateNow" Visibility="Collapsed" Style="{StaticResource AccentButtonStyle}"/>
+       <HyperlinkButton x:Uid="ReleaseLink" Click="OpenReleases"/>
+      </StackPanel>
+     </InfoBar.Content>
     </InfoBar>
     <StackPanel x:Name="Setup" Spacing="16" Visibility="Collapsed">
      <Grid x:Name="Steps">

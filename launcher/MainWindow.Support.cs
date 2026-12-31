@@ -17,6 +17,8 @@ public sealed partial class MainWindow
         events.Enqueue($"{DateTimeOffset.Now:O} {line}");
     }
 
+    Support.Release? pending;
+
     async void CheckNow(object sender, RoutedEventArgs e) => await CheckUpdates(true);
 
     async Task CheckUpdates(bool manual)
@@ -25,12 +27,15 @@ public sealed partial class MainWindow
         CheckItem.IsEnabled = false;
         try
         {
-            var latest = await Support.Latest(lifetime.Token);
+            var release = await Support.Latest(lifetime.Token);
+            var latest = release.Version;
             if (lifetime.IsCancellationRequested) return;
             Record($"Latest stable release: {latest}");
             var current = Support.Local.ToString(3);
             bool unknown = current == "0.0.0";
             bool newer = !unknown && latest > Support.Local;
+            pending = newer ? release : null;
+            InstallUpdate.Visibility = pending?.Asset != null ? Visibility.Visible : Visibility.Collapsed;
             if (manual || newer)
             {
                 UpdateNotice.Message = newer ? string.Format(resources.GetString("Available"), latest, current)
@@ -46,6 +51,7 @@ public sealed partial class MainWindow
             Record($"Update check failed: {ex.Message}");
             if (manual && !lifetime.IsCancellationRequested)
             {
+                InstallUpdate.Visibility = Visibility.Collapsed;
                 UpdateNotice.Message = resources.GetString("Failed");
                 UpdateNotice.Severity = InfoBarSeverity.Warning;
                 UpdateNotice.IsOpen = true;
@@ -53,6 +59,52 @@ public sealed partial class MainWindow
             }
         }
         finally { if (!lifetime.IsCancellationRequested) CheckItem.IsEnabled = true; }
+    }
+
+    async void UpdateNow(object sender, RoutedEventArgs e)
+    {
+        if (busy || pending is not { Asset: { } asset } release) return;
+        if (booting || activeApps > 0)
+        {
+            Message(resources.GetString("EndSessions"), InfoBarSeverity.Warning);
+            return;
+        }
+
+        bool restart = false;
+        await Work(async () => {
+            bool full = !asset.LauncherOnly && Updater.IsDistribution(Runtime.Root);
+            var prompt = string.Format(resources.GetString(full ? "FullUpdate" : "LauncherUpdate"),
+                release.Version, asset.Size / 1048576.0);
+            var dialog = new ContentDialog {
+                XamlRoot = Root.XamlRoot, Title = resources.GetString("Update/Content"), Content = prompt,
+                PrimaryButtonText = resources.GetString("Update/Content"), CloseButtonText = resources.GetString("CancelExport")
+            };
+            if (await dialog.ShowAsync() != ContentDialogResult.Primary) return;
+            download = new();
+            var original = Cancel.Content;
+            Cancel.Content = resources.GetString("CancelExport");
+            Cancel.Visibility = Progress.Visibility = Visibility.Visible;
+            Progress.IsIndeterminate = false;
+            Progress.Value = 0;
+            Message(string.Format(resources.GetString("Updating"), 0));
+            var progress = new Progress<int>(percent => {
+                if (download == null) return;
+                Progress.Value = percent;
+                Message(percent == 100 ? resources.GetString("Verifying")
+                    : string.Format(resources.GetString("Updating"), percent), record: false);
+            });
+            try
+            {
+                await Updater.Prepare(Runtime.Root, full, release.Version, asset, progress, download.Token);
+                restart = true;
+            }
+            catch (OperationCanceledException) when (download.IsCancellationRequested)
+            { Message(resources.GetString("Cancelled")); }
+            catch (Exception ex)
+            { Message(resources.GetString("UpdateError") + " " + ex.Message, InfoBarSeverity.Error); }
+            finally { Cancel.Content = original; }
+        }, showProgress: false);
+        if (restart) Close();
     }
 
     void OpenReleases(object sender, RoutedEventArgs e) => Browse(Support.Releases);

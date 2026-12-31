@@ -21,6 +21,7 @@
     <ImplicitUsings>enable</ImplicitUsings>
   </PropertyGroup>
   <ItemGroup>
+    <EmbeddedResource Include="update.ps1" LogicalName="update.ps1" />
     <PRIResource Include="Strings/**/*.resw" />
     <Content Include="../build/LauncherIcons/*.ico" Link="Assets/%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
     <Content Include="../docs/images/wsuap-logo*.png" Link="Assets/%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
