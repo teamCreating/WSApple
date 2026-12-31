@@ -298,3 +298,29 @@ Set the host environment variable `IUWP_BOOT_NATIVE_BODIES=1` before starting Sy
 Only the producer can write the section. Workers map it read-only and never execute it in place. Each worker fetches and decodes its own A64 words, checks the PC, CPU flags, length and direct branch eligibility, then copies a matching straight-line x64 body into its own translation cache. The local backend regenerates the poll, constant pool, guest PC update, jumps and exit addresses. Unsupported instructions, instrumented blocks and mismatches use ordinary translation. This path currently covers a subset of integer operations ending in B or BL. It does not share mutable links or reduce the size of each worker's code reservation.
 
 Run `./build.ps1 -Test` from iNT to exercise both process roles, code changes, hooks, budget exits, execute permission revocation and region recycling. Measure complete sessions separately before drawing conclusions about boot latency.
+
+## Optional dyld precompilation on Windows x64
+
+The translated iOS host can learn block entry points from an actual launch. Use an existing, private host directory outside all guest mounts. Set just one of the two directory variables in a fresh PowerShell session. Both unset is the normal launch mode. Setting both disables the feature.
+
+From `iNT`, after building the host and the `dispatch` guest, replace `$system` with a prepared iOS root and run the same executable twice.
+
+```powershell
+$history = (New-Item -ItemType Directory -Path "build/dyld-$([guid]::NewGuid())").FullName
+try {
+    $env:IUWP_DYLD_RECORD = $history
+    ./build/iuwp.exe --sysroot $system --network off ./build/dispatch
+    $env:IUWP_DYLD_RECORD = $null
+    $env:IUWP_DYLD_PREWARM = $history
+    ./build/iuwp.exe --sysroot $system --network off ./build/dispatch
+} finally {
+    $env:IUWP_DYLD_RECORD = $null
+    $env:IUWP_DYLD_PREWARM = $null
+}
+```
+
+The same variables apply to normal System Mode host launches and their translated workers. The launchd policy adapter may install hooks after loading, so the host skips images with a service policy. Recording samples the first 256 budget polls, retaining up to 128 distinct offsets into the read-only executable dyld segment. Each file contains offsets, an executable UUID, the segment digest and a checksum. A later recording replaces that executable's history. Missing, malformed and stale histories leave translation to demand.
+
+Replay uses the current process's configured engine while the host sets up services and system information. It cancels outstanding work before the first commpage mapping. A pending read or the current block can still delay the join. The diagnostic `prepared` counts completed requests. It can be zero and does not measure hits, time saved or full boot performance.
+
+Run `python -B tests/dyld_startup.py $system` for the firmware-backed regression. Add `--system-binary "$system/usr/libexec/xpcproxy"` to check a standalone, instruction-limited firmware launch. Use `--require-prewarm` when measuring whether any request completed in the available window.

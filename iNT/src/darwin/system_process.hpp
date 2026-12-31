@@ -2656,15 +2656,26 @@ public:
         environment += system;
         environment.push_back(0);
 
-        // Host-only staging directory. Never copy this into the Darwin env.
-        if (!application && state.parent == 1 && (state.systemService || state.systemApplication)) {
-            auto size = GetEnvironmentVariableW(L"IUWP_BOOT_COREML", nullptr, 0);
-            if (size && size < 32768) {
+        // These host-only directories never enter the Darwin environment.
+        auto forwardDirectory = [&](const wchar_t* name) {
+            auto size = GetEnvironmentVariableW(name, nullptr, 0);
+            if (size > 1 && size < 32768) {
                 std::wstring directory(size, 0);
-                if (GetEnvironmentVariableW(L"IUWP_BOOT_COREML", directory.data(), size) == size - 1)
-                    environment += L"IUWP_BOOT_COREML=" + directory; // includes the terminating NUL
+                if (GetEnvironmentVariableW(name, directory.data(), size) == size - 1) {
+                    environment += name;
+                    environment += L'=';
+                    environment += directory; // includes the terminating NUL
+                }
             }
+        };
+        if (!application && state.parent == 1 && (state.systemService || state.systemApplication))
+            forwardDirectory(L"IUWP_BOOT_COREML");
+#if defined(__x86_64__) || defined(_M_X64)
+        if (!application) {
+            forwardDirectory(L"IUWP_DYLD_RECORD");
+            forwardDirectory(L"IUWP_DYLD_PREWARM");
         }
+#endif
 
         if (state.systemService && state.parent == 1 && !application && limit() > 64 && bootCpuHeadroom()) {
             environment += L"IUWP_BOOT_CPU_HEADROOM=1";
