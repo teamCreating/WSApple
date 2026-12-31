@@ -5309,6 +5309,7 @@ public:
                     applicationDeclarations.assign(der.begin(), der.end());
             }
         }
+        if (paths.npu && !paths.systemMode()) ports.enableNpu(paths.npu);
         ports.setDisplay(paths.display, paths.bundleIdentifier, paths.present, paths.pollPointer, paths.pollInput,
                          paths.pickDocument, paths.visibility, paths.inputWaiting);
         if (!paths.systemMode() && ports.kernel.presentPort) {

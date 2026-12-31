@@ -7,6 +7,7 @@
 #include "windows/desktop.hpp"
 #include "windows/audio.hpp"
 #include "windows/gpu_app.hpp"
+#include "windows/npu.hpp"
 #include "windows/document.hpp"
 #include "security/codesign.hpp"
 #include "darwin/system_process.hpp"
@@ -939,6 +940,7 @@ int wmain(int argc, wchar_t** argv) {
     std::vector<std::string> environment;
     std::vector<std::string> systemEnvironment;
     const wchar_t* runtime = nullptr;
+    const wchar_t* npuModel = nullptr;
     struct FrameStep {
         iuwp::PointerPosition point{};
         uint32_t wait = 0;
@@ -959,6 +961,14 @@ int wmain(int argc, wchar_t** argv) {
     const wchar_t *dyld = nullptr, *home = nullptr, *cache = nullptr, *sysroot = nullptr, *systemData = nullptr;
     while (first < argc) {
         auto arg = std::wstring_view(argv[first]);
+        if (arg == L"--npu-model") {
+            if (npuModel || ++first >= argc || !*argv[first]) {
+                std::fprintf(stderr, "expected one --npu-model FILE\n");
+                return 125;
+            }
+            npuModel = argv[first++];
+            continue;
+        }
         if (arg == L"--backend") {
             auto mode = ++first < argc ? std::wstring_view(argv[first++]) : std::wstring_view{};
             if (mode == L"auto") backend = iuwp::Backend::automatic;
@@ -1234,6 +1244,10 @@ int wmain(int argc, wchar_t** argv) {
         else if (arg == L"--sysroot") sysroot = argv[first++];
         else cache = argv[first++];
     }
+    if (npuModel && boot) {
+        std::fprintf(stderr, "--npu-model requires a standalone application\n");
+        return 125;
+    }
     if (gpuMode && !boot) {
         std::fprintf(stderr, "--gpu-mode requires --boot\n");
         return 125;
@@ -1311,7 +1325,7 @@ int wmain(int argc, wchar_t** argv) {
         return 2;
     }
     if ((!boot && argc <= first) || (framePath && !display.available()) || (!steps.empty() && !framePath)) {
-        std::fprintf(stderr, "usage: iuwp [--backend auto|native|translated] [--trace] [--trace-services] [--local-pasteboard] [--network off|loopback|client] [--timeout-ms N] [--instruction-limit N] [--window [--reuse-window|--exclusive-window]] [--display WIDTHxHEIGHT[@SCALE] [--frame FILE.bmp [--close-after-frame] [--tap X,Y | --swipe X1,Y1,X2,Y2 | --wait-frames N | --wait-picker]... [--type-text TEXT] [--key ACTION]... [--pick-file FILE ... | --cancel-picker]]] [--guest-env NAME=VALUE]... [--bundle-id ID] [--sysroot <dir>] [--uikit-runtime <dir>] [--dyld <MH_DYLINKER>] [--cache <dyld_shared_cache>] [--home <dir>] <ARM64 Mach-O> [args...]\n");
+        std::fprintf(stderr, "usage: iuwp [--npu-model FILE] [--backend auto|native|translated] [--trace] [--trace-services] [--local-pasteboard] [--network off|loopback|client] [--timeout-ms N] [--instruction-limit N] [--window [--reuse-window|--exclusive-window]] [--display WIDTHxHEIGHT[@SCALE] [--frame FILE.bmp [--close-after-frame] [--tap X,Y | --swipe X1,Y1,X2,Y2 | --wait-frames N | --wait-picker]... [--type-text TEXT] [--key ACTION]... [--pick-file FILE ... | --cancel-picker]]] [--guest-env NAME=VALUE]... [--bundle-id ID] [--sysroot <dir>] [--uikit-runtime <dir>] [--dyld <MH_DYLINKER>] [--cache <dyld_shared_cache>] [--home <dir>] <ARM64 Mach-O> [args...]\n");
         std::fprintf(stderr, "Use --isolated-pasteboard in place of --local-pasteboard for a private WSM service.\n");
         return 125;
     }
@@ -1390,6 +1404,7 @@ int wmain(int argc, wchar_t** argv) {
             paths.spawnHelpers = std::move(spawnHelpers);
         }
         if (desktopLaunch == iuwp::DesktopLaunch::reuse && iuwp::activateDesktop(home)) return 0;
+        if (npuModel) paths.npu = iuwp::openNpu(npuModel);
         auto bytes = home ? iuwp::readMountedImage(executable) : iuwp::readImage(argv[first]);
         auto mode = (dyld || sysroot) ? iuwp::LoadMode::dynamic :
                     (home || cache) ? iuwp::LoadMode::embedded : iuwp::LoadMode::direct;

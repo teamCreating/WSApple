@@ -1,6 +1,6 @@
 #requires -Version 7.0
 [CmdletBinding()]
-param([switch]$Test, [switch]$NativeArm64, [switch]$Arm64, [string]$Sysroot, [switch]$Library, [switch]$SystemGpu, [switch]$Launcher)
+param([switch]$Test, [switch]$NativeArm64, [switch]$Arm64, [string]$Sysroot, [switch]$Library, [switch]$SystemGpu, [switch]$Npu, [switch]$Launcher)
 $ErrorActionPreference = 'Stop'
 Push-Location $PSScriptRoot
 try {
@@ -43,6 +43,19 @@ try {
     $packages = '.venv/Lib/site-packages'
     $zig = "$packages/ziglang/zig.exe"
     New-Item -ItemType Directory -Force build | Out-Null
+    if ($Npu) {
+        if ($NativeArm64 -or [Runtime.InteropServices.RuntimeInformation]::OSArchitecture -ne 'X64') {
+            throw 'The OpenVINO NPU plug-in requires the Windows x64 host.'
+        }
+        Invoke-BuildTool uv pip install --python .venv/Scripts/python.exe openvino==2026.5.1
+        $ov = "$packages/openvino"
+        New-Item -ItemType Directory -Force build/npu | Out-Null
+        Invoke-BuildTool $zig c++ -target x86_64-windows-gnu -std=c++20 -O2 -Wall -Wextra -shared "-I$ov/include" src/windows/npu.cpp "$ov/libs/openvino_c.lib" -o build/npu/iuwp_npu.dll
+        foreach ($dll in 'openvino.dll', 'openvino_c.dll', 'openvino_intel_npu*.dll', 'tbb*.dll',
+                         'openvino_ir_frontend.dll', 'openvino_onnx_frontend.dll') {
+            Copy-Item "$ov/libs/$dll" build/npu
+        }
+    }
     if ($SystemGpu) {
         # Package the workspace GPU bridge with the system host. An explicit
         # WSM_REIMS_DLL remains an external runtime override.
@@ -111,6 +124,10 @@ try {
         }
     }
     if (!$NativeArm64) { Build-TranslatedHost x64 x86_64-windows-gnu build/iuwp.exe }
+    if ($Npu -and $Test) {
+        if ($Sysroot) { Invoke-BuildTool .venv/Scripts/python.exe tests/npu.py --sysroot $Sysroot }
+        else { Invoke-BuildTool .venv/Scripts/python.exe tests/npu.py }
+    }
     if ($SystemGpu -and $Sysroot) {
         Invoke-BuildTool .venv/Scripts/python.exe tests/gpu_bundle.py --sysroot $Sysroot
     }

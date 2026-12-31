@@ -1570,7 +1570,7 @@ class Ports {
             auto key = launchd::checkInName(body, launchd::CheckIn::bootstrap);
             // A system process launched under a private alias can use the
             // original bootstrap ABI. WSM still owns the listener grant.
-            if (!key || !session.routes(*key) || *key == IUWP_DISPLAY_SERVICE) return {};
+            if (!key || !session.routes(*key) || *key == IUWP_DISPLAY_SERVICE || *key == IUWP_NPU_SERVICE) return {};
             return sharedService(m, true, *key);
         }
         bool checkIn = m.id == 0x40000325;
@@ -1604,7 +1604,7 @@ class Ports {
         // Check-in still goes through its WSM listener role.
         if (*key == privatePasteboard && catalogPasteboard(session.service))
             return sharedService(m, checkIn, session.service);
-        if (session.routes(*key) && *key != IUWP_DISPLAY_SERVICE)
+        if (session.routes(*key) && *key != IUWP_DISPLAY_SERVICE && *key != IUWP_NPU_SERVICE)
             return sharedService(m, checkIn, *key);
         auto entry = services.find(*key);
         if (!checkIn) {
@@ -1616,7 +1616,8 @@ class Ports {
         // Accept application names in this task only. The guest cannot
         // publish a replacement for a system daemon or the host display.
         bool pasted = localPasteboard && *key == pasteboardName;
-        if ((!pasted && key->starts_with("com.apple.")) || *key == "com.apple" || *key == IUWP_DISPLAY_SERVICE)
+        if ((!pasted && key->starts_with("com.apple.")) || *key == "com.apple" ||
+            *key == IUWP_DISPLAY_SERVICE || *key == IUWP_NPU_SERVICE)
             return deliverService(m.local, ioswine::xpc::reply(124), true);
         if (entry != services.end()) return deliverService(m.local, ioswine::xpc::reply(16), true);
         auto port = services.size() < 64 ? create() : 0;
@@ -1981,6 +1982,8 @@ class Ports {
                 kernel.taskNameReply(m, request, taskNameIdentity(m.remote)) :
                 kernel.gpuService && m.remote == kernel.gpuService &&
                     (m.id == IUWP_GPU_COMMAND || m.id == IUWP_GPU_CLEAR) ? kernel.gpuSubmit(m, request, read, write) :
+                kernel.npuPort && m.remote == kernel.npuPort ? kernel.npuSubmit(m, request, read, write,
+                    [&](uint64_t addr, size_t bytes) { return guest.accessible(addr, bytes, 2); }) :
                 m.remote == kernel.presentPort ? kernel.submit(m, request, read, write,
                 [this](bool live) { return pasteboardListener(live); }) :
                 kernel.reply(m, request, outOfLine, [&](uint32_t count, uint32_t policy) {
@@ -3129,6 +3132,11 @@ public:
         if (trace) std::fprintf(stderr, "ipc=app-attach task=%u pid=%u\n", session.call(SessionIpc::pid), selfPid);
     }
     KernelMessages kernel;
+    void enableNpu(const std::shared_ptr<NpuSession>& session) {
+        kernel.npuPort = newName();
+        if (!kernel.npuPort) throw std::runtime_error("cannot allocate NPU service port");
+        kernel.npu = session;
+    }
     bool enableSurfaceSync(const std::shared_ptr<gpu::Channel>& channel) {
         if (!channel || kernel.gpuService || !publishedImage || !systemTransport() ||
             !channel->box().luid || InterlockedCompareExchange(&channel->box().dead, 0, 0)) return false;

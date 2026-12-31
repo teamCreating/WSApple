@@ -41,6 +41,8 @@ $LASTEXITCODE
 
 预期打印 `Hello from ARM64 iOS!` 和传入的 `Windows`。示例主动返回 **42**，可借此检查 Windows 是否收到了客体程序的退出码。
 
+Windows x64 上的独立 iOS 应用可以通过 [NPU 推理接口](iNT/docs/NPU.md) 调用 Intel AI Boost。使用 `./build.ps1 -Npu` 构建可选插件。应用需要接入客体客户端。
+
 ### 检查 macOS 执行器
 
 安装 Rust 1.90 的 `x86_64-pc-windows-msvc` 工具链、Visual Studio 的 C++ 桌面开发工具和 CMake。

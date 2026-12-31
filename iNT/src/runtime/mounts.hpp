@@ -24,6 +24,7 @@ enum class GpuMode : uint32_t { full, apps, services };
 struct BootstrapEndpoint;
 struct NotificationEndpoint;
 struct SharedEntry;
+struct NpuSession;
 namespace codesign { class BootTrust; }
 namespace system_process { class Table; struct IdentityUpdates; }
 
@@ -39,6 +40,7 @@ enum class Backend { automatic, native, translated };
 
 struct Mounts {
     Backend backend = Backend::automatic;
+    std::shared_ptr<NpuSession> npu;
     struct FileLimits {
         static constexpr uint64_t capacity = 10240;
         uint64_t soft = 256, hard = capacity;

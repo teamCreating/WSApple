@@ -5420,3 +5420,13 @@ Verified WinUI first run and logo persistence for unpackaged builds, temporarily
 
 MSIX SHA-256 2353698c4f178969a6c47a5ec95c28f97f6e1c9048c6671e3f244041351d5695
 Public certificate SHA-256 0b058bf750a28989a81f538f4d96d3ffa706c9ab6fe27e215e01d822bb247499
+
+## 2026-12-31 19:58:51 UTC+08:00 · Optional NPU inference for standalone iOS applications
+
+Added a Windows x64 OpenVINO plug-in built with -Npu. A host-selected --npu-model grants one standalone process access to a compiled model through the private org.iuwp.npu Mach service. The guest can query byte counts and submit float32 buffers. The host checks lengths and memory access, copies input before writing output and reuses the inference request. This keeps file selection on Windows and avoids loading OpenVINO during ordinary launches. The plug-in explicitly targets the NPU and reports its execution device. Current scope is one static input and one static output, up to 64 MiB each. Existing Core ML and ANE calls are unchanged.
+
+Added the guest C client, IPA launch options, a hardware regression and [usage instructions](iNT/docs/NPU.md). On a Core Ultra 5 225H with Intel AI Boost driver 32.0.100.5540 and OpenVINO 2026.5.1, the compiled device was NPU.0. Verified matrix multiplication and ReLU with two inputs, including overlapping buffers, in a freestanding ARM64 program and a temporary IPA using the original iOS libSystem. Also verified ONNX with a Unicode path, IR, unavailable service, malformed and multi-output models, bad addresses and byte counts. A clean directory without the plug-in ran hello with exit 42 and rejected an explicit NPU request with exit 125.
+
+Quick passed. The shared IPC and bridge suites passed 55 and 47 tests respectively. A running session held the bridge DLL open during the copy step. Its SHA-256 matched the newly built file, so the iNT regression ran separately with the existing bridge and the active session was left running.
+
+The x64 iNT build and regression completed successfully. The offline run skipped eight network tests requiring a sysroot, four optional third-party IPA cases and the Win32 clipboard check because CreateWindowStationW returned error 183. The NPU test was also run separately with a prepared application sysroot and passed both routes.
