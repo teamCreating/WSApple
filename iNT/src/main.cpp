@@ -941,6 +941,7 @@ int wmain(int argc, wchar_t** argv) {
     std::vector<std::string> systemEnvironment;
     const wchar_t* runtime = nullptr;
     const wchar_t* npuModel = nullptr;
+    const wchar_t* coreMlRuntime = nullptr;
     struct FrameStep {
         iuwp::PointerPosition point{};
         uint32_t wait = 0;
@@ -961,6 +962,11 @@ int wmain(int argc, wchar_t** argv) {
     const wchar_t *dyld = nullptr, *home = nullptr, *cache = nullptr, *sysroot = nullptr, *systemData = nullptr;
     while (first < argc) {
         auto arg = std::wstring_view(argv[first]);
+        if (arg == L"--coreml-runtime") {
+            if (coreMlRuntime || ++first >= argc || !*argv[first]) return 125;
+            coreMlRuntime = argv[first++];
+            continue;
+        }
         if (arg == L"--npu-model") {
             if (npuModel || ++first >= argc || !*argv[first]) {
                 std::fprintf(stderr, "expected one --npu-model FILE\n");
@@ -1244,6 +1250,10 @@ int wmain(int argc, wchar_t** argv) {
         else if (arg == L"--sysroot") sysroot = argv[first++];
         else cache = argv[first++];
     }
+    if (coreMlRuntime && (boot || npuModel || !sysroot || !home || bundleIdentifier.empty())) {
+        std::fprintf(stderr, "Core ML acceleration requires an installed standalone app and a sysroot\n");
+        return 125;
+    }
     if (npuModel && boot) {
         std::fprintf(stderr, "--npu-model requires a standalone application\n");
         return 125;
@@ -1404,7 +1414,9 @@ int wmain(int argc, wchar_t** argv) {
             paths.spawnHelpers = std::move(spawnHelpers);
         }
         if (desktopLaunch == iuwp::DesktopLaunch::reuse && iuwp::activateDesktop(home)) return 0;
-        if (npuModel) paths.npu = iuwp::openNpu(npuModel);
+        if (npuModel) paths.npu = [session = iuwp::openNpu(npuModel)](uint32_t slot) {
+            return slot ? nullptr : session;
+        };
         auto bytes = home ? iuwp::readMountedImage(executable) : iuwp::readImage(argv[first]);
         auto mode = (dyld || sysroot) ? iuwp::LoadMode::dynamic :
                     (home || cache) ? iuwp::LoadMode::embedded : iuwp::LoadMode::direct;
@@ -1421,6 +1433,16 @@ int wmain(int argc, wchar_t** argv) {
             paths.runtime = std::filesystem::absolute(runtime).lexically_normal();
             if (window || framePath) paths.runtimeLibraries.push_back(iuwp::Mounts::uiLibrary);
             if (localPasteboard) paths.runtimeLibraries.push_back(iuwp::Mounts::pasteboardLibrary);
+        }
+        if (coreMlRuntime) {
+            auto root = std::filesystem::canonical(coreMlRuntime);
+            if (runtime && !std::filesystem::equivalent(paths.runtime, root / "Runtime"))
+                throw std::runtime_error("inconsistent application runtime directories");
+            paths.runtime = root / "Runtime";
+            paths.runtimeLibraries.push_back("iUWPCoreML.dylib");
+            paths.npu = iuwp::coreMlProvider(root / "models");
+        }
+        if (!paths.runtimeLibraries.empty()) {
             for (auto name : paths.runtimeLibraries) {
                 auto library = iuwp::readMountedImage(paths.runtime / name);
                 auto sig = iuwp::codesign::signature(library);

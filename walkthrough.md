@@ -5430,3 +5430,24 @@ Added the guest C client, IPA launch options, a hardware regression and [usage i
 Quick passed. The shared IPC and bridge suites passed 55 and 47 tests respectively. A running session held the bridge DLL open during the copy step. Its SHA-256 matched the newly built file, so the iNT regression ran separately with the existing bridge and the active session was left running.
 
 The x64 iNT build and regression completed successfully. The offline run skipped eight network tests requiring a sysroot, four optional third-party IPA cases and the Win32 clipboard check because CreateWindowStationW returned error 183. The NPU test was also run separately with a prepared application sysroot and passed both routes.
+
+## 2026-12-31 21:05:49 UTC+08:00 · Automatic Core ML acceleration on the Windows NPU
+
+Added an optional guest Core ML bridge to the x64 `-Npu` build. The standalone IPA launcher discovers linked Core ML frameworks and converts supported bundled ML programs into temporary OpenVINO IR outside the guest mounts. It reads bounded MIL statements and weights, validates the feature schema when present and leaves unsupported graphs to the guest. The application keeps its original executable and models.
+
+Standard MLModel URL factories select the bridge for all-devices and CPU plus Neural Engine policies. CPU-only and CPU/GPU policies stay with Core ML. Each staged model has a separate Mach slot. The host compiles on first use and keeps each request for the launch. Slot zero still serves the explicit client. The guest supports contiguous Float16 and Float32 multi-arrays, synchronous and asynchronous prediction, and batches. Unsupported requests and NPU failures defer to the original framework. The host option `IUWP_COREML_NPU=0` disables automatic staging.
+
+Verified the normal open and run paths with a temporary ARM64 IPA linked only against Apple system frameworks. On Intel Core Ultra 5 225H, OpenVINO reported Intel AI Boost on NPU.0. Two models compiled once each for five correct predictions, including a batch and async load and prediction. CPU-only, CPU/GPU and disabled launches avoided NPU execution. The four converter tests and the existing explicit NPU tests passed, including the installed libSystem client.
+
+Tested the same executable with four unmodified compiled model bundles from the local macOS firmware inside temporary IPAs using an iOS application sysroot. Compared one deterministic input per model to the same converted graph on OpenVINO CPU. These measurements check device and tensor transport, without establishing Apple hardware parity or a speedup.
+
+| Compiled model | Output elements | Maximum absolute difference |
+| --- | ---: | ---: |
+| wavernn_linear_model | 1152 | 0.007423401 |
+| GNSSRangeErrorModel | 12 | 0.04032898 |
+| sceneLuxB2DItpMLModel | 3 | 0.0003543496 |
+| btcs_range_estimatorKparam2_0 | 1 | 0.0033168793 |
+
+See [NPU inference](iNT/docs/NPU.md) for supported operations and repeatable tests. The automatic path handles a static single-input and single-output MIL subset. Private ANE clients, system boot and WSM remain outside this implementation. No third-party application binary or device-specific ANE driver was used as an end-to-end compatibility test.
+
+Quick and the x64 NPU build with bridge and regression checks completed successfully. The shared IPC and bridge suites passed 55 and 47 tests. The offline suite skipped eight network tests needing a sysroot, four third-party IPA cases requiring external inputs and the Win32 clipboard check because CreateWindowStationW failed with error 183. The Core ML and explicit NPU firmware tests ran separately against the local application sysroot.

@@ -41,7 +41,7 @@ $LASTEXITCODE
 
 预期打印 `Hello from ARM64 iOS!` 和传入的 `Windows`。示例主动返回 **42**，可借此检查 Windows 是否收到了客体程序的退出码。
 
-Windows x64 上的独立 iOS 应用可以通过 [NPU 推理接口](iNT/docs/NPU.md) 调用 Intel AI Boost。使用 `./build.ps1 -Npu` 构建可选插件。应用需要接入客体客户端。
+Windows x64 上运行 `./build.ps1 -Npu` 后，使用 `ipa open` 或 `ipa run` 启动独立应用时，iNT 会将支持的 Core ML 模型自动交给 Intel AI Boost。应用无需改代码。支持范围、设备日志与回退方式见 [NPU 推理](iNT/docs/NPU.md)。
 
 ### 检查 macOS 执行器
 

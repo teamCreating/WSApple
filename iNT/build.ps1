@@ -48,6 +48,7 @@ try {
             throw 'The OpenVINO NPU plug-in requires the Windows x64 host.'
         }
         Invoke-BuildTool uv pip install --python .venv/Scripts/python.exe openvino==2026.5.1
+        Invoke-BuildTool .venv/Scripts/python.exe tests/bridge.py --coreml
         $ov = "$packages/openvino"
         New-Item -ItemType Directory -Force build/npu | Out-Null
         Invoke-BuildTool $zig c++ -target x86_64-windows-gnu -std=c++20 -O2 -Wall -Wextra -shared "-I$ov/include" src/windows/npu.cpp "$ov/libs/openvino_c.lib" -o build/npu/iuwp_npu.dll
@@ -125,8 +126,11 @@ try {
     }
     if (!$NativeArm64) { Build-TranslatedHost x64 x86_64-windows-gnu build/iuwp.exe }
     if ($Npu -and $Test) {
-        if ($Sysroot) { Invoke-BuildTool .venv/Scripts/python.exe tests/npu.py --sysroot $Sysroot }
-        else { Invoke-BuildTool .venv/Scripts/python.exe tests/npu.py }
+        Invoke-BuildTool .venv/Scripts/python.exe tests/test_coreml.py
+        if ($Sysroot) {
+            Invoke-BuildTool .venv/Scripts/python.exe tests/npu.py --sysroot $Sysroot
+            Invoke-BuildTool .venv/Scripts/python.exe tests/coreml_app.py $Sysroot
+        } else { Invoke-BuildTool .venv/Scripts/python.exe tests/npu.py }
     }
     if ($SystemGpu -and $Sysroot) {
         Invoke-BuildTool .venv/Scripts/python.exe tests/gpu_bundle.py --sysroot $Sysroot

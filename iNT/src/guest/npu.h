@@ -19,6 +19,8 @@ extern "C" {
 #endif
 int iuwp_npu_info(IuwpNpuInfo* sizes);
 int iuwp_npu_infer(const float* input, float* output, IuwpNpuInfo sizes);
+int iuwp_npu_model_info(uint16_t slot, IuwpNpuInfo* sizes);
+int iuwp_npu_model_infer(uint16_t slot, const float* input, float* output, IuwpNpuInfo sizes);
 #ifdef __cplusplus
 }
 #endif

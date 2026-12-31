@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 #include "../guest/npu.h"
+#include <functional>
+#include <memory>
 
 namespace iuwp {
 // The plug-in owns the request and its fixed host tensors. The Mach handler
@@ -14,4 +16,5 @@ struct NpuSession {
     void (*release)(NpuSession*) = nullptr;
 };
 using OpenNpu = NpuSession* (*)(const wchar_t*);
+using NpuProvider = std::function<std::shared_ptr<NpuSession>(uint32_t)>;
 }

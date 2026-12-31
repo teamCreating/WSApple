@@ -839,17 +839,21 @@ public:
     uint32_t displayPort = 0, renderPort = 0, frontBoardPort = 0, hidPort = 0, presentPort = 0;
     uint32_t trustPort = 0, keychainPort = 0;
     uint32_t npuPort = 0;
-    std::shared_ptr<NpuSession> npu;
+    NpuProvider npuProvider;
 
     template<class Read, class Write, class Writable>
     std::vector<uint8_t> npuSubmit(const idroid::ipc::MsgArgs& m, Bytes request,
                                    Read read, Write write, Writable writable) {
-        if (!npu || (m.id != IUWP_NPU_INFO && m.id != IUWP_NPU_INFER)) return response(m, badId);
+        // High bits identify a host-staged model. Legacy clients use slot zero.
+        const auto op = m.id & 0xffff;
+        if (!npuProvider || (op != IUWP_NPU_INFO && op != IUWP_NPU_INFER)) return response(m, badId);
         static_assert(sizeof(IuwpNpuRequest) == 24);
-        const bool info = m.id == IUWP_NPU_INFO;
+        const bool info = op == IUWP_NPU_INFO;
         if (request.size() != 32 + (info ? 0 : sizeof(IuwpNpuRequest)) ||
             field<uint32_t>(request.data() + 24) || field<uint32_t>(request.data() + 28) != 1)
             return response(m, badArguments);
+        auto npu = npuProvider(m.id >> 16);
+        if (!npu) return response(m, 5);
         const uint32_t sizes[] = {npu->sizes.inputBytes, npu->sizes.outputBytes};
         if (info) return response(m, 0, sizes);
         const auto q = field<IuwpNpuRequest>(request.data() + 32);
@@ -861,6 +865,8 @@ public:
             !writable(q.output, sizes[1]) || !read(q.input, npu->input, sizes[0]))
             return response(m, 1);
         if (!npu->infer(npu.get())) return response(m, 5);
+        if (m.id >> 16 && traceServices)
+            std::fprintf(stderr, "coreml-npu prediction slot=%u\n", m.id >> 16);
         return response(m, write(q.output, npu->output, sizes[1]) ? 0 : 1);
     }
     bool serviceEndpoint(uint32_t name) const {

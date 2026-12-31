@@ -3132,10 +3132,10 @@ public:
         if (trace) std::fprintf(stderr, "ipc=app-attach task=%u pid=%u\n", session.call(SessionIpc::pid), selfPid);
     }
     KernelMessages kernel;
-    void enableNpu(const std::shared_ptr<NpuSession>& session) {
+    void enableNpu(const NpuProvider& provider) {
         kernel.npuPort = newName();
         if (!kernel.npuPort) throw std::runtime_error("cannot allocate NPU service port");
-        kernel.npu = session;
+        kernel.npuProvider = provider;
     }
     bool enableSurfaceSync(const std::shared_ptr<gpu::Channel>& channel) {
         if (!channel || kernel.gpuService || !publishedImage || !systemTransport() ||

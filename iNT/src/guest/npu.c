@@ -50,12 +50,20 @@ static int exchange(Message* message, uint32_t id, IuwpNpuInfo* info) {
 }
 
 int iuwp_npu_info(IuwpNpuInfo* sizes) {
+    return iuwp_npu_model_info(0, sizes);
+}
+
+int iuwp_npu_model_info(uint16_t slot, IuwpNpuInfo* sizes) {
     Message message;
-    return sizes ? exchange(&message, IUWP_NPU_INFO, sizes) : -1;
+    return sizes ? exchange(&message, ((uint32_t)slot << 16) | IUWP_NPU_INFO, sizes) : -1;
 }
 
 int iuwp_npu_infer(const float* input, float* output, IuwpNpuInfo sizes) {
+    return iuwp_npu_model_infer(0, input, output, sizes);
+}
+
+int iuwp_npu_model_infer(uint16_t slot, const float* input, float* output, IuwpNpuInfo sizes) {
     Message message;
     message.send.request = (IuwpNpuRequest){(uintptr_t)input, (uintptr_t)output, sizes};
-    return exchange(&message, IUWP_NPU_INFER, 0);
+    return exchange(&message, ((uint32_t)slot << 16) | IUWP_NPU_INFER, 0);
 }

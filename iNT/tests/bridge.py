@@ -71,6 +71,15 @@ def build_metal():
     write_metal_info(folder)
 
 
+COREML_INPUTS = [f"tests/system/{name}.tbd" for name in
+                 ("CoreML", "CoreFoundation", "Foundation", "libSystem", "objc")]
+
+
+def build_coreml():
+    build_library("iUWPCoreML.dylib", ["src/guest/coreml.m", "src/guest/npu.c"], COREML_INPUTS,
+                  ["-Wall", "-Wextra", "-Werror", "-fvisibility=hidden"])
+
+
 def build():
     frameworks = ("libSystem", "objc", "Foundation", "bridge", "CoreFoundation", "CoreGraphics",
                   "IOKit", "BackBoardServices", "QuartzCore", "AudioToolbox")
@@ -85,11 +94,14 @@ def build():
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--pasted-worker", action="store_true")
+    parser.add_argument("--coreml", action="store_true")
     parser.add_argument("--output-directory", type=Path)
     parser.add_argument("--zig", type=Path)
     parser.add_argument("--rust-lld", type=Path)
     options = parser.parse_args()
-    if options.pasted_worker:
+    if options.coreml:
+        build_coreml()
+    elif options.pasted_worker:
         build_pasteboard(worker_only=True, output_directory=options.output_directory or BUILD / "Runtime",
                          zig=(options.zig or ZIG / "zig.exe").resolve(),
                          darwin_linker=options.rust_lld.resolve() if options.rust_lld else None)

@@ -2,6 +2,7 @@
 #pragma once
 #include "../runtime/npu.hpp"
 #include <bit>
+#include <map>
 #include <filesystem>
 #include <memory>
 #include <stdexcept>
@@ -25,5 +26,23 @@ inline std::shared_ptr<NpuSession> openNpu(const std::filesystem::path& model) {
     auto session = open(std::filesystem::absolute(model).c_str());
     if (!session) throw std::runtime_error("cannot initialize NPU inference");
     return {session, [module](NpuSession* s) { s->release(s); }};
+}
+
+// This directory is outside the guest mounts. A failed compile is remembered
+// for this launch only and sends the caller back to the original Core ML path.
+inline NpuProvider coreMlProvider(std::filesystem::path directory) {
+    return [directory, models = std::map<uint32_t, std::shared_ptr<NpuSession>>{}]
+           (uint32_t slot) mutable -> std::shared_ptr<NpuSession> {
+        if (!slot || slot > 16) return {};
+        auto [it, first] = models.try_emplace(slot);
+        if (first) {
+            try {
+                it->second = openNpu(directory / (std::to_wstring(slot) + L".xml"));
+            } catch (const std::exception& error) {
+                std::fprintf(stderr, "Core ML slot %u using guest runtime: %s\n", slot, error.what());
+            }
+        }
+        return it->second;
+    };
 }
 }
