@@ -58,12 +58,23 @@ def build_scene_probe(folder, sample):
 
 
 class Firmware(unittest.TestCase):
+    def probe_diagnostics(self, stderr):
+        # Complete application roots launch notifyd alongside UIKit.
+        # Only strip a balanced service pair with the same process ID.
+        if not stderr.startswith(b"service-start "):
+            return stderr
+        self.assertTrue((SYSROOT / "usr/sbin/notifyd").is_file())
+        match = re.fullmatch(rb"service-start pid=([1-9]\d*) name=org\.iuwp\.notifyd\r?\n"
+                             rb"((?:[^\n]*\n)*)service-exit pid=\1 code=[01]\r?\n", stderr)
+        self.assertIsNotNone(match, stderr)
+        return match[2]
+
     def assert_probe(self, result, probe, *warnings):
         # NSLog reaches stderr via writev. Accept only complete, known
         # diagnostics for this probe. Fail on other output or nonzero exit.
         self.assertEqual(result.returncode, 0, result.stderr[-1000:])
         prefix = rb"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\.\d+ " + probe + rb"\[\d+:\d+\] "
-        for line in result.stderr.splitlines():
+        for line in self.probe_diagnostics(result.stderr).splitlines():
             self.assertTrue(any(re.fullmatch(prefix + re.escape(w), line) for w in warnings if w), line)
 
     def test_unmodified_taplamp(self):
@@ -94,12 +105,7 @@ class Firmware(unittest.TestCase):
                 if options:
                     output += b"TapLamp: touchUpInside -> ON\n"
                 self.assertEqual((p.returncode, p.stdout), (0, output), p.stderr)
-                # Complete x64 roots can launch the original notification daemon.
-                # Require a matching pair and reject any other diagnostics.
-                if p.stderr:
-                    self.assertTrue((SYSROOT / "usr/sbin/notifyd").is_file())
-                    self.assertRegex(p.stderr, rb"\Aservice-start pid=([1-9]\d*) name=org\.iuwp\.notifyd\r?\n"
-                                               rb"service-exit pid=\1 code=[01]\r?\n\Z")
+                self.assertEqual(self.probe_diagnostics(p.stderr), b"")
                 with Image.open(frame, formats=["BMP"]) as image:
                     self.assertEqual(image.size, (320, 480))
                     self.assertEqual(image.getpixel((80, 120)), color)
@@ -433,7 +439,7 @@ class Firmware(unittest.TestCase):
                                 "--display", "360x480", "--frame", Path(tmp) / "swipe.bmp",
                                 "--swipe", "0.333333,0.3125,0.333333,0.9",
                                 "org.ioswine.fixture.controlprobe"], capture_output=True, timeout=190)
-            self.assertEqual((p.returncode, p.stderr), (0, b""), p.stdout)
+            self.assertEqual((p.returncode, self.probe_diagnostics(p.stderr)), (0, b""), p.stdout)
             events = p.stdout.splitlines()
             self.assertEqual(len(events), 6, events)
             times = []
@@ -441,7 +447,8 @@ class Firmware(unittest.TestCase):
                 self.assertTrue(line.startswith(f"ControlProbe: phase={phase} time=".encode()), line)
                 self.assertIn(b"view=UIButton", line)
                 times.append(float(line.split(b"time=")[1].split()[0]))
-            for actual, offset in zip(times, (0, 35, 70, 280, 315, 350)):
+            # PointerQueue::swipe uses four evenly spaced retained moves.
+            for actual, offset in zip(times, (0, 70, 140, 210, 280, 350)):
                 self.assertAlmostEqual((actual - times[0]) * 1000, offset, delta=.002)
 
     def test_webkit_agent(self):

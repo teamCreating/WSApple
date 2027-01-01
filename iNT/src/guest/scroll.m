@@ -24,6 +24,7 @@ extern void objc_setAssociatedObject(id, const void *, id, unsigned long);
 extern double CACurrentMediaTime(void);
 extern char *getenv(const char *);
 extern void iuwp_scroll_step(void);
+extern void iuwp_view_graph_step(void);
 extern _Bool iuwp_in_background(void);
 
 __attribute__((objc_root_class))
@@ -117,6 +118,7 @@ static void deliver(IUWPDisplayClock *clock, CADisplayLink *link) {
     else
         ((void (*)(id, SEL))callback)(clock->target, clock->action);
     clock->delivering = 0;
+    if (clock->viewGraph) iuwp_view_graph_step();
     if ((immediate || clock->nextPulse) && CFRunLoopTimerIsValid(clock->timer)) {
         // A repeating CF timer normally skips the tick crossed during a
         // callback. Keep one pending pulse, serviced on the next run-loop

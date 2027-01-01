@@ -237,6 +237,13 @@ void iuwp_scroll_step(void) {
     if (followups) scrollQuietAt = CACurrentMediaTime() + 3. / 60;
 }
 
+// Rendering can finish on a SwiftUI run loop after the last bitmap.
+// Publish only a timestamp. All window access stays on the main thread.
+static _Atomic(double) graphUpdatedAt;
+void iuwp_view_graph_step(void) {
+    graphUpdatedAt = CACurrentMediaTime();
+}
+
 static void tick(CFRunLoopTimerRef timer, void *context) {
     // touch.m retains the original window from DOWN through UP or CANCEL.
     static UIWindow *contact;
@@ -244,7 +251,7 @@ static void tick(CFRunLoopTimerRef timer, void *context) {
     static IuwpInput event;
     static _Bool pending, yieldedWheel, slowPaint;
     static _Bool deliveringKey;
-    static double nextRefresh, holdUntil, motionUntil, panUntil, panLimit;
+    static double lastPaintStart, nextRefresh, holdUntil, motionUntil, panUntil, panLimit;
     // A synchronous UIKit call can run a nested loop. Do not consume the
     // next key or expire a clipboard action while the first is in progress.
     if (deliveringKey) return;
@@ -434,7 +441,13 @@ static void tick(CFRunLoopTimerRef timer, void *context) {
         panUntil = panLimit = 0;
         if (interactive && contact && !moves && start < holdUntil) return;
         if (!needsFrame && status <= 0) {
-            if (start < nextRefresh) return;
+            if (start < nextRefresh) {
+                if (!interactive || contact || followups) return;
+                // Coalesce active pulses. Once quiet, present the settled
+                // graph without waiting for the slow idle refresh deadline.
+                double updated = graphUpdatedAt;
+                if (updated <= lastPaintStart || start < updated + .1) return;
+            }
             // A long deceleration must not postpone feedback indefinitely.
             if (start < scrollQuietAt && start < nextRefresh + .5) return;
         }
@@ -463,6 +476,7 @@ static void tick(CFRunLoopTimerRef timer, void *context) {
         iuwp_capture_edges = 0;
         if (iuwp_frame_marker) frameMarker(result ? "deferred" : "submitted");
         if (result) return;
+        lastPaintStart = start;
         if (needsFrame) TRACE("frame submitted");
         else if (motion) TRACE("animation frame submitted");
         else if (followups) {

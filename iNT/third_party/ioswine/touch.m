@@ -33,7 +33,12 @@ __attribute__((objc_root_class))
 // Custom window hit tests can otherwise route its taps to underlying views.
 @class UIWindow;
 UIView *iuwp_input_view;
+@interface UIHitContext : NSObject
++ (_Bool)respondsToSelector:(SEL)selector;
++ (id)contextWithPoint:(CGPoint)point radius:(double)radius event:(UIEvent *)event;
+@end
 @interface UIView : NSObject
+- (id)_hitTestWithContext:(id)context;
 - (UIWindow *)window;
 - (CGPoint)convertPoint:(CGPoint)point fromView:(id)view;
 - (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event;
@@ -53,6 +58,7 @@ UIView *iuwp_input_view;
 - (long)phase;
 - (void)setWindow:(UIWindow *)window;
 - (void)setView:(UIView *)view;
+- (void)_setResponder:(id)target;
 - (void)setPhase:(long)phase;
 - (void)setTimestamp:(double)time;
 - (void)setInitialTouchTimestamp:(double)time;
@@ -188,6 +194,17 @@ static int deliver(UIWindow *window, const IuwpPointer *p, long phase, int chang
         }
         [touch _setIsFirstTouchForView:firstForView];
         [touch setView:hit];
+        // A hosting view can contain several distinct gesture responders.
+        // Resolve in window coordinates before UIKit collects recognizers in
+        // _addTouch:. Keep the view for coordinate conversion and tracking.
+        Class factory = objc_getClass("_UIHitTestContext");
+        if ([factory respondsToSelector:@selector(contextWithPoint:radius:event:)] &&
+            [hit respondsToSelector:@selector(_hitTestWithContext:)] &&
+            [touch respondsToSelector:@selector(_setResponder:)]) {
+            id context = [factory contextWithPoint:point radius:0 event:event];
+            id target = context ? [hit _hitTestWithContext:context] : 0;
+            if (target && target != hit) [touch _setResponder:target];
+        }
     }
     for (int k = 0; k < activeCount; ++k) {
         int j = activeIdx[k];
