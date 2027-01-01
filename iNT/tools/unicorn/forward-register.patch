@@ -1,0 +1,161 @@
+--- a/qemu/include/exec/exec-all.h
++++ b/qemu/include/exec/exec-all.h
+@@ -300,6 +300,8 @@
+ };
+
+ struct TranslationBlock {
++    /* One-based A64 GPR numbers. Zero selects the ordinary entry. */
++    uint8_t iuwp_input, iuwp_skip, iuwp_output[2];
+     target_ulong pc;   /* simulated PC corresponding to this block (EIP + CS base) */
+     target_ulong cs_base; /* CS base for this block */
+     uint32_t flags; /* flags defining in which context the code was generated */
+--- a/qemu/include/tcg/tcg.h
++++ b/qemu/include/tcg/tcg.h
+@@ -623,6 +623,8 @@
+     int nb_indirects;
+     int nb_ops;
+     bool iuwp_entry_poll;
++    tcg_insn_unit *iuwp_store_end;
++    uint8_t iuwp_stored;
+     const struct IuwpNativeSection *native_in;
+     const struct IuwpNativeSection *native_peers[2];
+     uint64_t *native_peer_stats;
+--- a/qemu/accel/tcg/cpu-exec.c
++++ b/qemu/accel/tcg/cpu-exec.c
+@@ -213,6 +213,13 @@
+     }
+ }
+
++static _Thread_local uint64_t iuwp_links;
++
++uint64_t iuwp_forwarded_links(void)
++{
++    return iuwp_links;
++}
++
+ static inline void tb_add_jump(TranslationBlock *tb, int n,
+                                TranslationBlock *tb_next)
+ {
+@@ -235,7 +242,13 @@
+     }
+
+     /* patch the native jump address */
+-    tb_set_jmp_target(tb, n, (uintptr_t)tb_next->tc.ptr);
++    uintptr_t target = (uintptr_t)tb_next->tc.ptr;
++    if (tb_next->iuwp_input && tb->iuwp_output[n] == tb_next->iuwp_input) {
++        /* Skip only the load. The budget and exit poll still run. */
++        target += tb_next->iuwp_skip;
++        ++iuwp_links;
++    }
++    tb_set_jmp_target(tb, n, target);
+
+     /* add in TB jmp list */
+     tb->jmp_list_next[n] = tb_next->jmp_list_head;
+--- a/qemu/tcg/tcg.c
++++ b/qemu/tcg/tcg.c
+@@ -2957,6 +2957,18 @@
+    registers needs to be allocated to store a constant.  If 'free_or_dead'
+    is non-zero, subsequently release the temporary; if it is positive, the
+    temp is dead; if it is negative, the temp is free.  */
++static void iuwp_record_store(TCGContext *s, TCGTemp *dst, TCGReg reg)
++{
++    if (dst->type == TCG_TYPE_I64 && reg == TCG_REG_RBX &&
++        dst->mem_base->reg == TCG_AREG0) {
++        uintptr_t off = dst->mem_offset - offsetof(CPUARMState, xregs);
++        if (off < 31 * 8 && !(off & 7)) {
++            s->iuwp_store_end = s->code_ptr;
++            s->iuwp_stored = 1 + off / 8;
++        }
++    }
++}
++
+ static void temp_sync(TCGContext *s, TCGTemp *ts, TCGRegSet allocated_regs,
+                       TCGRegSet preferred_regs, int free_or_dead)
+ {
+@@ -2984,6 +2996,7 @@
+         case TEMP_VAL_REG:
+             tcg_out_st(s, ts->type, ts->reg,
+                        ts->mem_base->reg, ts->mem_offset);
++            iuwp_record_store(s, ts, ts->reg);
+             break;
+
+         case TEMP_VAL_MEM:
+@@ -3252,6 +3265,7 @@
+             temp_allocate_frame(s, ots);
+         }
+         tcg_out_st(s, otype, ts->reg, ots->mem_base->reg, ots->mem_offset);
++        iuwp_record_store(s, ots, ts->reg);
+         if (IS_DEAD_ARG(1)) {
+             temp_dead(s, ts);
+         }
+@@ -3842,6 +3856,11 @@
+     tcg_out_mov(s, TCG_TYPE_PTR, tcg_target_call_iarg_regs[0], TCG_AREG0);
+     tcg_out_movi(s, TCG_TYPE_I32, tcg_target_call_iarg_regs[1], tb->size);
+     tcg_out_call(s, (tcg_insn_unit *)HELPER(iuwp_poll));
++    /* The callback may have replaced the architectural register. */
++    if (tb->iuwp_input) {
++        tcg_out_ld(s, TCG_TYPE_I64, TCG_REG_RBX, TCG_AREG0,
++                   offsetof(CPUARMState, xregs) + (tb->iuwp_input - 1) * 8);
++    }
+     if (s->code_ptr - skip - 1 > 127) {
+         tcg_abort();
+     }
+@@ -3852,6 +3871,8 @@
+
+ int tcg_gen_code(TCGContext *s, TranslationBlock *tb)
+ {
++    tb->iuwp_input = tb->iuwp_skip = 0;
++    tb->iuwp_output[0] = tb->iuwp_output[1] = 0;
+     if (s->native_in) {
+         int result = iuwp_native_replay(s, tb);
+         if (result) return result;
+@@ -3914,13 +3935,49 @@
+     }
+ #endif
+     if (s->iuwp_entry_poll) {
++        /* Only a leading integer operation can import a register. Native
++         * replay and publication require their original entry layout. */
++        if (!s->native_in && !s->native_out &&
++            !tcg_regset_test_reg(s->reserved_regs, TCG_REG_RBX)) {
++            QTAILQ_FOREACH(op, &s->ops, link) {
++                if (op->opc == INDEX_op_insn_start || op->opc == INDEX_op_movi_i64) {
++                    continue;
++                }
++                if (op->opc == INDEX_op_add_i64 || op->opc == INDEX_op_sub_i64 ||
++                    op->opc == INDEX_op_xor_i64 || op->opc == INDEX_op_and_i64 ||
++                    op->opc == INDEX_op_or_i64 || op->opc == INDEX_op_mov_i64) {
++                    TCGTemp *src = arg_temp(op->args[1]);
++                    if (src->val_type == TEMP_VAL_MEM && src->mem_base &&
++                        src->mem_base->reg == TCG_AREG0 && src->type == TCG_TYPE_I64) {
++                        for (int reg = 0; reg < 31; ++reg) {
++                            if (src == tcgv_i64_temp(s, s->cpu_X[reg])) {
++                                temp_load(s, src, (TCGRegSet)1 << TCG_REG_RBX,
++                                          s->reserved_regs, 0);
++                                tb->iuwp_input = 1 + reg;
++                                tb->iuwp_skip = tcg_current_code_size(s);
++                                break;
++                            }
++                        }
++                    }
++                }
++                break;
++            }
++        }
+         iuwp_emit_entry_poll(s, tb);
+     }
++    s->iuwp_store_end = NULL;
+     size_t body_start = tcg_current_code_size(s);
+     num_insns = -1;
+     QTAILQ_FOREACH(op, &s->ops, link) {
+         TCGOpcode opc = op->opc;
+
++        /* Require a fall-through writeback immediately before this exit.
++         * A label can introduce an alternate path without emitting bytes. */
++        if (opc == INDEX_op_set_label) s->iuwp_store_end = NULL;
++        if (opc == INDEX_op_goto_tb && s->iuwp_store_end == s->code_ptr &&
++            s->iuwp_entry_poll && !s->native_in && !s->native_out) {
++            tb->iuwp_output[op->args[0]] = s->iuwp_stored;
++        }
+         switch (opc) {
+         case INDEX_op_mov_i32:
+         case INDEX_op_mov_i64:

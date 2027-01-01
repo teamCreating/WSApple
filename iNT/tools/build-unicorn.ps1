@@ -8,9 +8,13 @@ param(
     [string]$Output = "$PSScriptRoot/../build/$Architecture/unicorn.a",
     [switch]$PairedLoads = ($Architecture -eq 'x64'),
     [switch]$PairedStores = $PairedLoads,
-    [switch]$ProfileSlots
+    [switch]$ProfileSlots,
+    [switch]$ForwardRegisters
 )
 $ErrorActionPreference = 'Stop'
+if ($ForwardRegisters -and ($Architecture -ne 'x64' -or !$PSBoundParameters.ContainsKey('Output'))) {
+    throw 'Use a separate x64 -Output archive for the register forwarding experiment.'
+}
 if ($ProfileSlots -and ($Architecture -ne 'x64' -or !$PSBoundParameters.ContainsKey('Output'))) {
     throw 'Use a separate x64 -Output archive for the dispatch test adapter.'
 }
@@ -75,6 +79,10 @@ if ($Architecture -eq 'x64') {
     $regions = "$PSScriptRoot/unicorn/cache-regions.patch"
     $key += " $((Get-FileHash -LiteralPath $regions).Hash)"
     $nativeBodies = "$PSScriptRoot/unicorn/native-bodies.patch"
+    if ($ForwardRegisters) {
+        $forward = "$PSScriptRoot/unicorn/forward-register.patch"
+        $key += " forward $((Get-FileHash -LiteralPath $forward).Hash)"
+    }
     $nativeInclude = "$PSScriptRoot/unicorn/native-bodies.inc"
     $key += " $((Get-FileHash -LiteralPath $nativeBodies).Hash) $((Get-FileHash -LiteralPath $nativeInclude).Hash)"
     $simd = "$PSScriptRoot/unicorn/pauth-ssse3.h"
@@ -216,6 +224,11 @@ try {
         (Get-Content -LiteralPath $jitCache -Raw).Replace("`r`n", "`n") |
             git -C $repo apply --cached --whitespace=error -
         if ($LASTEXITCODE) { throw 'Cannot configure x64 daemon translation storage' }
+        if ($ForwardRegisters) {
+            (Get-Content -LiteralPath $forward -Raw).Replace("`r`n", "`n") |
+                git -C $repo apply --cached --whitespace=error -
+            if ($LASTEXITCODE) { throw 'Cannot apply x64 register forwarding experiment' }
+        }
     }
     if ($Architecture -eq 'arm64') {
         # Only modify the temporary index. Upstream emits x86 instructions
