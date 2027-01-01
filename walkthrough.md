@@ -5885,3 +5885,10 @@ Integrated the published Perf 2 merge (c8e3a01) with the local main history. Pre
 
 - Generate Changes in the publishing job using the most recent published GitHub release across channels. Ignore drafts and bare tags. Include all commits and merges without a count limit.
 - Compared generated commit links against git rev-list v0.1.3..f59c3c2. All 59 commits matched, including 14 merges. Parsed the workflow YAML successfully.
+
+## 2027-01-01 14:30:42 UTC+08:00 · Unified WSUAP distributions
+
+- Combined the tested hosts and launcher under WSUAP/ for portable updates. Staged a self-contained MSIX with the same runtime, PowerShell and CRT. Reused hash-verified v0.1.3 dependencies for Python, firmware extraction and GPU support.
+- Replaced the split v0.1.4 downloads after comparing GitHub digests against local artifacts. Preserved Changes. Checked both archives, the embedded Python CLI, CMS signature and original publisher fingerprint. Did not install the MSIX or change Windows trust.
+- Configured a separate same-subject Actions signing certificate because the original key is non-exportable. Only push signing receives the two repository secrets. Publish the public CER and checksums. Future installs need to trust the new signer.
+- Selected the VS 2026 Windows runner for .NET 10 MSBuild. Parsed the workflow and scripts and checked release notes and launcher support locally. Earlier hosted IPC timeouts and the new hosted signing path still need CI verification.

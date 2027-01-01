@@ -26,6 +26,8 @@ $items = foreach ($change in $changes) {
     "- $subject ([$($hash.Substring(0, 8))]($url/commit/$hash))"
 }
 if (!$items) { $items = 'No new commits since the previous release.' }
+$certificate = (Get-FileHash 'WSUAP-Publisher.cer').Hash
+$download = "$url/releases/download/$tag"
 @"
 $channel
 
@@ -41,9 +43,15 @@ $($items -join "`n")
 
 | File | Purpose |
 | --- | --- |
-| WSApple-windows-x64.zip | Command-line hosts and runtime |
-| WSUAP-Launcher-windows-x64.zip | Desktop launcher update |
+| [WSUAP portable ZIP]($download/WSUAP-$tag-windows-x64.zip) | Launcher and runtime |
+| [WSUAP MSIX]($download/WSUAP-$tag-windows-x64.msix) | Windows installer |
+| [Publisher certificate]($download/WSUAP-Publisher.cer) | Public certificate for MSIX |
+| [SHA256SUMS.txt]($download/SHA256SUMS.txt) | Verify downloads |
 
-Verify each ZIP against its matching SHA-256 file before extracting.
+MSIX is self-signed. Verify the CER SHA-256 before trusting the publisher in Local Machine → Trusted People.
+Use the portable ZIP if you prefer to leave certificate trust unchanged.
+
+**CER SHA-256** · $certificate
+
 [Installation and verification]($url/blob/$sha/docs/windows-release.md)
 "@ | Set-Content "$env:RUNNER_TEMP/notes.md" -Encoding utf8NoBOM

@@ -5,8 +5,8 @@ param([string]$OutputDirectory = "$PSScriptRoot/../build/dist")
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
 $output = (New-Item -ItemType Directory -Force -Path $OutputDirectory).FullName
-$name = 'WSApple-windows-x64.zip'
-$stage = [IO.Directory]::CreateTempSubdirectory('wsapple-').FullName
+$name = 'hosts.zip'
+$stage = [IO.Directory]::CreateTempSubdirectory('wsuap-').FullName
 
 # Keep the launcher layout. Never collect whole build trees or local guest data.
 $files = @(

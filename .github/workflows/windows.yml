@@ -11,12 +11,12 @@ permissions:
   contents: read
 
 concurrency:
-  group: wsapple-x64-${{ github.event.pull_request.number || github.ref }}
+  group: wsuap-x64-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   build:
-    runs-on: windows-2022
+    runs-on: windows-2025-vs2026
     timeout-minutes: 120
     outputs:
       tag: ${{ steps.metadata.outputs.tag }}
@@ -44,28 +44,30 @@ jobs:
         run: ./build.ps1 -Target All -Test
 
       - name: Package and test the extracted binaries
-        run: ./tools/package-windows.ps1 -OutputDirectory "$env:RUNNER_TEMP/dist"
+        run: ./tools/package-windows.ps1 -OutputDirectory "$env:RUNNER_TEMP/runtime"
 
       - uses: actions/setup-dotnet@v4
-        if: github.event_name == 'push'
         with:
           dotnet-version: '10.0.x'
-      - name: Package the launcher for in-app updates
-        if: github.event_name == 'push'
+      - name: Build portable WSUAP and MSIX
+        env:
+          TAG: ${{ steps.metadata.outputs.tag || 'v0.0.0' }}
+          VERSION: ${{ steps.metadata.outputs.version || '0.0.0' }}
         run: |
           ./launcher/test-support.ps1
-          ./launcher/build.ps1 -Version '${{ steps.metadata.outputs.version }}'
-          $stage = "$env:RUNNER_TEMP/launcher-package"
-          $archive = "$env:RUNNER_TEMP/dist/WSUAP-Launcher-windows-x64.zip"
-          [void][IO.Directory]::CreateDirectory("$stage/WSUAP/build")
-          Copy-Item -LiteralPath ./build/Launcher -Destination "$stage/WSUAP/build/Launcher" -Recurse
-          [IO.Compression.ZipFile]::CreateFromDirectory($stage, $archive)
-          $hash = (Get-FileHash -LiteralPath $archive).Hash.ToLowerInvariant()
-          Set-Content -LiteralPath "$archive.sha256" -Value "$hash  $([IO.Path]::GetFileName($archive))" -Encoding ascii
+          ./launcher/build.ps1 -Version $env:VERSION
+          ./tools/package-wsuap.ps1 -Tag $env:TAG -RuntimeZip "$env:RUNNER_TEMP/runtime/hosts.zip" -OutputDirectory "$env:RUNNER_TEMP/dist"
+
+      - name: Sign WSUAP and generate checksums
+        if: github.event_name == 'push'
+        env:
+          WSUAP_PFX_BASE64: ${{ secrets.WSUAP_PFX_BASE64 }}
+          WSUAP_PFX_PASSWORD: ${{ secrets.WSUAP_PFX_PASSWORD }}
+        run: ./tools/sign-wsuap.ps1 -Directory "$env:RUNNER_TEMP/dist"
 
       - uses: actions/upload-artifact@v4
         with:
-          name: wsapple-windows-x64
+          name: wsuap-windows-x64
           path: ${{ runner.temp }}/dist/*
           if-no-files-found: error
           compression-level: 0
@@ -83,7 +85,7 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
-          name: wsapple-windows-x64
+          name: wsuap-windows-x64
       - name: List all commits since the last published release
         shell: pwsh
         env:
@@ -96,8 +98,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
-          sha256sum --check WSApple-windows-x64.zip.sha256
-          sha256sum --check WSUAP-Launcher-windows-x64.zip.sha256
+          sha256sum --check SHA256SUMS.txt
           args=(--verify-tag)
           title="WSUAP $TAG"
           if [[ "$GITHUB_REF" == refs/heads/main ]]; then
@@ -110,5 +111,4 @@ jobs:
             title="WSUAP Snapshot ${TAG#snapshot-}"
           fi
           gh release create "$TAG" "${args[@]}" --latest --title "$title · Windows x64" --notes-file "$RUNNER_TEMP/notes.md" \
-            WSApple-windows-x64.zip WSApple-windows-x64.zip.sha256 \
-            WSUAP-Launcher-windows-x64.zip WSUAP-Launcher-windows-x64.zip.sha256
+            "WSUAP-$TAG-windows-x64.zip" "WSUAP-$TAG-windows-x64.msix" WSUAP-Publisher.cer SHA256SUMS.txt

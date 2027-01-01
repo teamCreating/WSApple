@@ -1,47 +1,38 @@
-# Windows x64 builds
+# WSUAP for Windows x64
 
-Download the ZIP and its adjacent SHA-256 file from a GitHub release or the
-`wsapple-windows-x64` Actions artifact. Extract the outer Actions artifact first.
-Use PowerShell 7.3 or later on Windows x64.
+Choose a single package from the release. The portable ZIP contains the launcher,
+command-line hosts, embedded Python and runtime. Extract it and start
+`WSUAP/build/Launcher/WSUAP.Launcher.exe`. Install the .NET 10 x64 runtime,
+Visual C++ x64 redistributable and PowerShell 7 for portable use.
 
-```powershell
-$zip = 'WSApple-windows-x64.zip'
-$expected = (Get-Content "$zip.sha256" -Raw).Split(' ')[0]
-if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne $expected) { throw 'Checksum mismatch' }
-Expand-Archive $zip ./WSApple
-Set-Location ./WSApple
-./wsapple.ps1 ios ./iNT/build/hello Windows
-```
+The MSIX includes those runtimes and installs WSUAP in the Start menu.
+Only trust a publisher you recognize. Verify the public certificate fingerprint
+against the release notes before installing it into Local Machine → Trusted
+People. Never add it to Trusted Root Certification Authorities. A changed
+certificate requires a new trust decision. Double-click the MSIX to install.
 
-The sample exits with code 42. Keep the extracted directory layout intact.
-Run `./wsapple.ps1 macos` for the WSM self-test. The package excludes Apple
-firmware, apps, the optional graphics plugin and the desktop library.
-
-The IPA tools also require Python and Pillow. With uv installed, run these
-commands from the extracted directory.
+Download SHA256SUMS.txt alongside the files you selected. In PowerShell run
 
 ```powershell
-uv venv --python 3.13 iNT/.venv
-uv pip install --python iNT/.venv/Scripts/python.exe Pillow==13.0.0
-./wsapple.ps1 ipa --help
+foreach ($line in Get-Content ./SHA256SUMS.txt) {
+    $hash, $file = $line -split '  ', 2
+    if (Test-Path -LiteralPath $file) {
+        if ((Get-FileHash -LiteralPath $file).Hash -ne $hash) { throw "Checksum mismatch for $file" }
+        Write-Output "Verified $file"
+    }
+}
 ```
 
 ## Building and publishing
 
-Pull requests, pushes to main and manual runs build both hosts, run the
-firmware-free suites and upload the tested ZIP and checksum. To reproduce
-from a source checkout with the build prerequisites in the root README, run
-`./build.ps1 -Target All -Test` followed by `./tools/package-windows.ps1`.
-The default output directory is `build/dist`.
+Run `./build.ps1 -Target All -Test` and use the packaging steps in
+[the Windows workflow](../.github/workflows/windows.yml). The intermediate
+hosts archive is for integration tests and staging only. The
+`wsuap-windows-x64` artifact contains the portable ZIP and MSIX. Pull requests
+and manual runs build unsigned packages without publishing or signing secrets.
 
-A successful push to the tip of main publishes a GitHub Latest release as
-`snapshot-X.Y.Z.N`. X.Y.Z is the highest reachable stable version and N is
-the workflow run number. These development builds can contain regressions.
-Each snapshot has its own tag. Older launchers that accept only three-part
-tags need a manual launcher update to recognize snapshots.
-
-Push a new `vX.Y.Z` tag to publish a stable release with the same checks.
-Only the release job has write access. It verifies both ZIP checksums before
-publishing. Both channels list every commit since the most recently published
-GitHub release, including merges. Drafts and unpublished tags do not count.
-The first release lists the full history. Pull requests and manual runs never publish.
+Pushes to the tip of main publish a GitHub Latest snapshot named
+`snapshot-X.Y.Z.N`, using the highest reachable stable tag and the workflow run
+number. Older three-part-only launchers need one manual update. A new
+`vX.Y.Z` tag publishes a stable build. Both list every commit since the last
+published GitHub release, including merges. Drafts and bare tags do not count.
