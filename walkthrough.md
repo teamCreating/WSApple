@@ -5868,3 +5868,8 @@ Integrated the published Perf 2 merge (c8e3a01) with the local main history. Pre
 - Map the system controls to wsapple.ps1 and the native boot interface. Lite always requests idle exit. GPU policy is separate from the service profile. Added display and capture modes, execution limits, session-only guest and system environment entries, CPU and IPC controls and x64 translation sharing. An explicit --trace-boot-ipc request enables boot IPC tracing after inherited private session flags have been removed.
 - Give app launches automatic, private in-process, isolated and disabled clipboard choices and automatic, original or disabled notifyd. Private boards select UIKit as required by the app CLI.
 - Verified a warning-free Release build, developer plan and migration tests, support and storage checks, and isolated WinUI automation with a prepared 24C69 system root. Confirmed the normal Lite view, Full selection, saved settings and return to Lite. Two offline smoke boots used independent temporary volumes and reached launchd. Only Lite enabled the iDroid policy and automatic idle exit. Both stopped at the requested 50,000-instruction limit (exit 125), before SpringBoard.
+
+## 2027-01-01 13:36:20 UTC+08:00 · Push after every commit
+
+- Documented automatic pushes and remote verification in AGENTS.md so the workflow also applies to clones without the local post-commit hook.
+- Kept the existing hook enabled for this commit to publish the 25 pending main commits together with the workflow update. Use normal pushes and preserve remote history on divergence.
