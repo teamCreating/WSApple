@@ -166,6 +166,46 @@ static int checkVideo(unsigned bytes) {
     return 0;
 }
 
+typedef struct { double x, y, width, height; } Rect;
+extern Ref CGColorSpaceCreateDeviceRGB(void);
+extern void CGColorSpaceRelease(Ref);
+extern Ref CGIOSurfaceContextCreate(Ref, size_t, size_t, size_t, size_t, Ref, unsigned);
+extern void CGContextSetRGBFillColor(Ref, double, double, double, double);
+extern void CGContextFillRect(Ref, Rect), CGContextFlush(Ref), CGContextRelease(Ref);
+
+// A successful allocation and lock do not guarantee a usable drawing context.
+// Have the stock guest renderer draw into a padded SDR page, then verify the
+// two ends of its actual rows through a separate read lock.
+static int checkPageDrawing(void) {
+    enum { width = 1170, height = 2097, littleEndian32 = 2 << 12, skipFirst = 6 };
+    Ref keys[] = {kIOSurfaceWidth, kIOSurfaceHeight, kIOSurfacePixelFormat, kIOSurfaceBytesPerElement};
+    int values[] = {width, height, 'BGRA', 4};
+    Ref dict = properties(keys, values, 4, 0);
+    Ref surface = IOSurfaceCreate(dict);
+    CFRelease(dict);
+    if (!surface) return 41;
+    Ref space = CGColorSpaceCreateDeviceRGB();
+    if (!space) return 42;
+    Ref context = CGIOSurfaceContextCreate(surface, width, height, 8, 32, space, littleEndian32 | skipFirst);
+    CGColorSpaceRelease(space);
+    if (!context) return 43;
+    CGContextSetRGBFillColor(context, 1, 0, 0, 1);
+    CGContextFillRect(context, (Rect){0, 0, width, height});
+    CGContextFlush(context);
+    CGContextRelease(context);
+    if (IOSurfaceLock(surface, 1, 0)) return 44;
+    const unsigned char *base = IOSurfaceGetBaseAddress(surface);
+    size_t stride = IOSurfaceGetBytesPerRow(surface);
+    if (!base || stride < width * 4) return 45;
+    for (unsigned y = 0; y < height; ++y) {
+        const unsigned *row = (const unsigned *)(base + y * stride);
+        if ((row[0] & 0xffffff) != 0xff0000 || (row[width - 1] & 0xffffff) != 0xff0000) return 46;
+    }
+    if (IOSurfaceUnlock(surface, 1, 0)) return 47;
+    CFRelease(surface);
+    return 0;
+}
+
 int main(void) {
     Ref keys[] = {kIOSurfaceWidth, kIOSurfaceHeight, kIOSurfacePixelFormat, kIOSurfaceBytesPerElement};
     int values[] = {17, 3, 0x42475241, 4};
@@ -185,6 +225,8 @@ int main(void) {
     CFRelease(surface);
     int attachments = checkPageAttachments();
     if (attachments) return attachments;
+    int drawing = checkPageDrawing();
+    if (drawing) return drawing;
     for (unsigned bytes = 1; bytes <= 2; ++bytes) {
         int status = checkPlanes(bytes);
         if (!status) status = checkVideo(bytes);

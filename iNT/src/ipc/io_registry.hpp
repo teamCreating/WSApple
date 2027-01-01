@@ -143,7 +143,10 @@ inline std::span<const uint8_t> ioProductProperty(std::string_view key) {
     static constexpr auto subtype = ioNodeData("\xe4\x09\0");
     static constexpr auto scale = ioNodeData("\x03\0\0");
     static constexpr auto dynamic = ioNodeData("0");
-    static constexpr auto gamut = ioNodeData("P3");
+    // The virtual panel presents SDR through the default sRGB swap chain.
+    // Advertising the physical device's P3 gamut also enables extended-color
+    // backing stores, which our BGRA8 presentation path cannot bind.
+    static constexpr auto gamut = ioNodeData("sRGB");
     static constexpr auto graphics = ioNodeData("APPLE8");
     if (key == "name") return name;
     if (key == "artwork-device-idiom") return idiom;

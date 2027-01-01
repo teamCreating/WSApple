@@ -930,7 +930,7 @@ static int deviceTreeButtons(bool d27ap) {
     CHECK(!property(product, "artwork-device-subtype", 2532u));
     CHECK(!property(product, "artwork-device-idiom", "phone"));
     CHECK(!property(product, "artwork-dynamic-displaymode", "0"));
-    CHECK(!property(product, "artwork-display-gamut", "P3"));
+    CHECK(!property(product, "artwork-display-gamut", "sRGB"));
     CHECK(!property(product, "graphics-featureset-class", "APPLE8"));
     CHECK(!property(chosen, "display-scale", 3u));
     CHECK(!property(chosen, "certificate-production-status", 1u));
