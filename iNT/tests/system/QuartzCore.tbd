@@ -4,6 +4,6 @@ targets: [ arm64-ios ]
 install-name: '/System/Library/Frameworks/QuartzCore.framework/QuartzCore'
 exports:
   - targets: [ arm64-ios ]
-    symbols: [ _CACurrentMediaTime ]
+    symbols: [ _CACurrentMediaTime, _CAIOSurfaceCreate ]
     objc-classes: [ CADisplayLink, CAMetalLayer ]
 ...

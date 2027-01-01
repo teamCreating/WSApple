@@ -378,7 +378,10 @@ class GPU(unittest.TestCase):
 
     def test_iosurface_compositor(self):
         result, frame = self.snapshot_probe("compositor", "48x48", ("QuartzCore",))
-        self.assertIn(b"surface 1170x2097 ", result.stderr)
+        views = re.findall(rb"iUWPGPU surface 1170x2097 format=\d+ id=(\d+) ", result.stderr)
+        self.assertEqual(len(views), 2)  # writer plus a single cached reader
+        self.assertEqual(views[0], views[1])
+        self.assertRegex(result.stderr, rb"fragment texture index=\d+ format=80 size=48x48\b")
         bindings = re.findall(rb"fragment texture index=\d+ format=80 size=1170x2097\b", result.stderr)
         self.assertGreaterEqual(len(bindings), 2)
         self.assertEqual(frame.getpixel((24, 24)), (255, 0, 0))

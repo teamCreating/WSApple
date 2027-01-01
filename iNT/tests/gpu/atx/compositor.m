@@ -7,6 +7,8 @@ typedef struct { double x, y, width, height; } Rect;
 typedef struct { UInt x, y, z, width, height, depth; } Region;
 extern id MTLCreateSystemDefaultDevice(void), objc_getClass(const char *);
 extern id IOSurfaceCreate(id);
+extern id CAIOSurfaceCreate(id);
+extern void CFRelease(id);
 extern int IOSurfaceLock(id, unsigned, unsigned *), IOSurfaceUnlock(id, unsigned, unsigned *);
 extern void *IOSurfaceGetBaseAddress(id);
 extern UInt IOSurfaceGetBytesPerRow(id);
@@ -40,6 +42,9 @@ extern double CACurrentMediaTime(void);
 @end
 @interface LayerObjects
 + (id)layer;
++ (id)localContext;
+- (unsigned)contextId;
+- (void)setContextId:(unsigned)contextId;
 - (void)addSublayer:(id)layer;
 + (void)flush;
 + (void)begin;
@@ -64,6 +69,19 @@ static id descriptor(UInt width, UInt height) {
     return desc;
 }
 
+static id solidSurface(int width, int height, int pitch, unsigned color) {
+    id surface = IOSurfaceCreate(@{kIOSurfaceWidth:@(width), kIOSurfaceHeight:@(height),
+        kIOSurfaceBytesPerElement:@4, kIOSurfacePixelFormat:@0x42475241,
+        kIOSurfaceBytesPerRow:@(pitch), kIOSurfaceAllocSize:@(pitch * height)});
+    if (!surface || IOSurfaceGetBytesPerRow(surface) != (UInt)pitch || IOSurfaceLock(surface, 0, 0)) return 0;
+    unsigned *base = IOSurfaceGetBaseAddress(surface);
+    if (base) {
+        for (int y = 0; y < height; ++y)
+            for (int x = 0; x < width; ++x) base[y * (pitch / 4) + x] = color;
+    }
+    return IOSurfaceUnlock(surface, 0, 0) || !base ? 0 : surface;
+}
+
 int main(void) {
     @autoreleasepool {
         // Match a 3x WebKit page with a row pitch that is not a multiple of 256.
@@ -81,34 +99,43 @@ int main(void) {
         id renderer = [objc_getClass("CARenderer") rendererWithMTLTexture:target options:0];
         if (!renderer) return 4;
         [renderer setBounds:bounds];
-        id surface = IOSurfaceCreate(@{kIOSurfaceWidth:@(width), kIOSurfaceHeight:@(height),
-            kIOSurfaceBytesPerElement:@4, kIOSurfacePixelFormat:@0x42475241,
-            kIOSurfaceBytesPerRow:@(pitch), kIOSurfaceAllocSize:@(pitch * height)});
-        if (!surface || IOSurfaceGetBytesPerRow(surface) != pitch || IOSurfaceLock(surface, 0, 0)) return 5;
-        unsigned *base = IOSurfaceGetBaseAddress(surface);
-        if (!base) return 6;
-        for (unsigned y = 0; y < height; ++y)
-            for (unsigned x = 0; x < width; ++x) base[y * (pitch / 4) + x] = 0xff00ff00;
-        if (IOSurfaceUnlock(surface, 0, 0)) return 7;
+        // A local context exercises hosting without a render server or Mach transport.
+        id context = [objc_getClass("CAContext") localContext];
+        id host = [objc_getClass("CALayerHost") layer];
+        if (!host || ![context contextId]) return 5;
+        const unsigned expected[] = {0xff0000ff, 0xff00ff00, 0xffff0000};
+        id preview = solidSurface(side, side, side * 4, expected[0]);
+        id surface = solidSurface(width, height, pitch, expected[1]);
+        if (!preview || !surface) return 6;
         unsigned seed = IOSurfaceGetSeed(surface);
         id writer = [device newTextureWithDescriptor:descriptor(width, height) iosurface:surface plane:0];
-        if (!writer || IOSurfaceGetSeed(surface) != seed) return 8;
+        if (!writer || IOSurfaceGetSeed(surface) != seed) return 7;
         id transaction = objc_getClass("CATransaction");
         id root = [objc_getClass("CALayer") layer], layer = [objc_getClass("CALayer") layer];
         unsigned pixels[side * side] = {};
-        for (unsigned pass = 0; pass < 2; ++pass) {
+        for (unsigned pass = 0; pass < sizeof expected / sizeof *expected; ++pass) {
             [transaction begin];
             [transaction setDisableActions:1];
             if (!pass) {
                 [root setFrame:bounds];
                 [layer setFrame:bounds];
-                [layer setContents:surface];
-                [root addSublayer:layer];
+                [layer setContents:preview];
+                CFRelease(preview);
+                [context setLayer:layer];
+                [host setContextId:[context contextId]];
+                [host setFrame:bounds];
+                [root addSublayer:host];
                 [renderer setLayer:root];
+            } else if (pass == 1) {
+                // Replace the preview with a QuartzCore wrapper that can cache its Metal view.
+                id contents = CAIOSurfaceCreate(surface);
+                if (!contents) return 8;
+                [layer setContents:contents];
+                CFRelease(contents);
             } else {
                 // Keep the layer and backing. Only the writer changes the generation.
                 static unsigned data[width * height];
-                for (unsigned i = 0; i < width * height; ++i) data[i] = 0xffff0000;
+                for (unsigned i = 0; i < width * height; ++i) data[i] = expected[pass];
                 [writer replaceRegion:(Region){0,0,0,width,height,1} mipmapLevel:0
                             withBytes:data bytesPerRow:width * 4];
                 ++seed;
@@ -123,8 +150,9 @@ int main(void) {
             [renderer endFrame];
             [target getBytes:pixels bytesPerRow:side * 4 fromRegion:(Region){0,0,0,side,side,1} mipmapLevel:0];
             if (IOSurfaceGetSeed(surface) != seed) return 10;
-            if (pixels[side / 2 * side + side / 2] != (pass ? 0xffff0000u : 0xff00ff00u)) return 11;
+            if (pixels[side / 2 * side + side / 2] != expected[pass]) return 11;
         }
+        CFRelease(surface);
         return iuwp_submit_frame(pixels, side, side, side * 4);
     }
 }
