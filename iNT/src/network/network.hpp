@@ -470,8 +470,8 @@ class Network {
             deadline = waitDeadline(std::chrono::seconds(std::min<int64_t>(ts.seconds, INT32_MAX)) +
                                     std::chrono::nanoseconds(ts.nanos));
         }
-        auto result = queue->submit(p, a[1], int32_t(a[2]), wide);
-        if (result.error || !count) return result;
+        auto result = queue->submit(p, a[1], int32_t(a[2]), wide, a[3], count);
+        if (result.error || result.value || !count) return result;
         return defer(p.current, [&p, a, wide, count, deadline, generation = p.files.generation(a[0])]()
             -> std::optional<Result> {
             auto q = p.files.queue(a[0]);

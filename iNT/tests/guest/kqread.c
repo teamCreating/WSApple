@@ -8,7 +8,7 @@ enum {
     kqueue = 362, kevent = 363, kevent64 = 369, EBADF = 9, EFAULT = 14,
     EVFILT_READ = -1, EVFILT_WRITE = -2, EVFILT_USER = -10,
     EV_ADD = 1, EV_DELETE = 2, EV_ENABLE = 4, EV_ONESHOT = 16,
-    EV_CLEAR = 32, EV_DISPATCH = 128, EV_EOF = 0x8000, NOTE_TRIGGER = 0x01000000,
+    EV_CLEAR = 32, EV_RECEIPT = 64, EV_ERROR = 0x4000, EV_DISPATCH = 128, EV_EOF = 0x8000, NOTE_TRIGGER = 0x01000000,
     KEVENT_FLAG_IMMEDIATE = 1
 };
 struct event {
@@ -48,6 +48,19 @@ int main(void) {
     CHECK(change(q, (const struct event *)1, 1) == -EFAULT);
     struct event invalid = {999, EVFILT_READ, EV_ADD, 0, 0, 0};
     CHECK(change(q, &invalid, 1) == -EBADF);
+    // A reactor registers its wakeup with a shared change/result buffer.
+    struct event batch[] = {
+        {71, EVFILT_USER, EV_ADD | EV_CLEAR | EV_RECEIPT, NOTE_TRIGGER, 0, 42},
+        {999, EVFILT_READ, EV_ADD | EV_RECEIPT, 0, 0, 0}
+    };
+    CHECK(call(kevent, q, (word)batch, 2, (word)batch, 2, 0) == 2);
+    CHECK(batch[0].flags == EV_ERROR && batch[0].data == 0 && batch[0].udata == 42);
+    CHECK(batch[1].flags == EV_ERROR && batch[1].data == EBADF);
+    CHECK(poll_one(q, batch) == 1 && batch[0].ident == 71 && batch[0].flags == EV_CLEAR);
+    CHECK(!poll_one(q, batch));
+    struct event64 drop = {{71, EVFILT_USER, EV_DELETE | EV_RECEIPT}, {2, 3}};
+    CHECK(poll_wide(q, &drop, &drop) == 1 && drop.event.flags == EV_ERROR);
+    CHECK(!drop.event.data && drop.ext[0] == 2 && drop.ext[1] == 3);
     struct event watch[] = {
         {sv[0], EVFILT_READ, EV_ADD, 0, 0, 0x1111111122222222ul},
         {1, EVFILT_USER, EV_ADD | EV_CLEAR, 0, 0, 77}

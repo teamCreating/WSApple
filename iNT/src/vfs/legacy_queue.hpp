@@ -24,7 +24,7 @@ class LegacyQueue {
     static constexpr int16_t readFilter = -1, writeFilter = -2, vnode = -4, user = -10;
     enum : uint16_t {
         add = 1, remove = 2, enable = 4, disable = 8, oneshot = 16,
-        clear = 32, dispatch = 128, eof = 0x8000
+        clear = 32, receipt = 64, dispatch = 128, errorFlag = 0x4000, eof = 0x8000
     };
     struct Note {
         Event event;
@@ -45,7 +45,8 @@ class LegacyQueue {
 
 public:
     template<class P>
-    Result submit(P& p, uint64_t address, int count, bool wide) {
+    Result submit(P& p, uint64_t address, int count, bool wide, uint64_t output, int capacity) {
+        int written = 0;
         using namespace idroid::darwin;
         if (count < 0 || count > 4096) return {EINVAL_, true};
         auto stride = wide ? sizeof(Event) : offsetof(Event, ext);
@@ -54,70 +55,89 @@ public:
         for (int i = 0; i < count; ++i, address += stride) {
             Event e{};
             if (!p.copyIn(address, &e, stride)) return {EFAULT_, true};
-            if (e.filter != readFilter && e.filter != writeFilter && e.filter != vnode && e.filter != user)
-                return {EINVAL_, true};
-            if (e.flags & ~(add | remove | enable | disable | oneshot | clear | dispatch))
-                return {ENOTSUP_, true};
-            auto it = std::find_if(notes.begin(), notes.end(), [&](const Note& n) {
-                return n.event.filter == e.filter && n.event.ident == e.ident;
-            });
-            bool fresh = it == notes.end();
-            if (!(e.flags & add)) {
-                if (fresh) return {ENOENT_, true};
-                if (e.flags & remove) {
-                    notes.erase(it);
-                    continue;
-                }
-            } else {
-                if (e.filter != user && !p.files.contains(e.ident)) return {EBADF_, true};
-                if (fresh && notes.size() >= 256) return {ENOMEM_, true};
-                std::shared_ptr<VnodeWatch> watch;
-                if (e.filter == vnode) {
-                    if (auto error = p.vnodes.attach(p.files, e.ident, e.fflags, watch)) return {error, true};
-                    if (!fresh) {
-                        it->watch->sample(p.files.vnodeHandle(e.ident), it->event.fflags, false);
-                        watch->pending |= it->watch->pending & e.fflags;
-                    }
-                } else if (e.filter != user) {
-                    if (!p.files.stream(e.ident)) return {ENOTSUP_, true};
-                    auto end = p.files.pipeEnd(e.ident);
-                    if ((end == PipeEnd::read && e.filter != readFilter) ||
-                        (end == PipeEnd::write && e.filter != writeFilter))
-                        return {EINVAL_, true};
-                }
-                if (fresh) {
-                    it = notes.insert(it, Note{e, p.files.generation(e.ident)});
-                }
-                it->watch = std::move(watch);
-                if (fresh || e.filter != user) {
-                    it->event = e;
-                    it->event.flags &= oneshot | clear | dispatch;
-                    it->observed = 0;
-                } else it->event.udata = e.udata;
+            const bool wantsReceipt = e.flags & receipt;
+            e.flags &= ~receipt;
+            auto result = apply(p, e);
+            if (!result.error && !wantsReceipt) continue;
+            if (written == capacity) return result.error ? result : Result{uint64_t(written)};
+            // EV_RECEIPT reports the registration result without consuming
+            // pending events. The caller may reuse the change buffer.
+            e.flags = errorFlag;
+            e.data = result.error ? result.value : 0;
+            if (!p.copyOut(output + written * stride, &e, stride)) return {EFAULT_, true};
+            if (++written == capacity) break;
+        }
+        return {uint64_t(written)};
+    }
+
+private:
+    template<class P>
+    Result apply(P& p, Event e) {
+        using namespace idroid::darwin;
+        if (e.filter != readFilter && e.filter != writeFilter && e.filter != vnode && e.filter != user)
+            return {EINVAL_, true};
+        if (e.flags & ~(add | remove | enable | disable | oneshot | clear | dispatch))
+            return {ENOTSUP_, true};
+        auto it = std::find_if(notes.begin(), notes.end(), [&](const Note& n) {
+            return n.event.filter == e.filter && n.event.ident == e.ident;
+        });
+        bool fresh = it == notes.end();
+        if (!(e.flags & add)) {
+            if (fresh) return {ENOENT_, true};
+            if (e.flags & remove) {
+                notes.erase(it);
+                return {0};
             }
-            if (e.flags & disable) it->enabled = false;
-            if (e.flags & enable) {
-                it->enabled = true;
+        } else {
+            if (e.filter != user && !p.files.contains(e.ident)) return {EBADF_, true};
+            if (fresh && notes.size() >= 256) return {ENOMEM_, true};
+            std::shared_ptr<VnodeWatch> watch;
+            if (e.filter == vnode) {
+                if (auto error = p.vnodes.attach(p.files, e.ident, e.fflags, watch)) return {error, true};
+                if (!fresh) {
+                    it->watch->sample(p.files.vnodeHandle(e.ident), it->event.fflags, false);
+                    watch->pending |= it->watch->pending & e.fflags;
+                }
+            } else if (e.filter != user) {
+                if (!p.files.stream(e.ident)) return {ENOTSUP_, true};
+                auto end = p.files.pipeEnd(e.ident);
+                if ((end == PipeEnd::read && e.filter != readFilter) ||
+                    (end == PipeEnd::write && e.filter != writeFilter))
+                    return {EINVAL_, true};
+            }
+            if (fresh) {
+                it = notes.insert(it, Note{e, p.files.generation(e.ident)});
+            }
+            it->watch = std::move(watch);
+            if (fresh || e.filter != user) {
+                it->event = e;
+                it->event.flags &= oneshot | clear | dispatch;
                 it->observed = 0;
+            } else it->event.udata = e.udata;
+        }
+        if (e.flags & disable) it->enabled = false;
+        if (e.flags & enable) {
+            it->enabled = true;
+            it->observed = 0;
+        }
+        if (e.filter == user) {
+            // NOTE_FFAND, NOTE_FFOR and NOTE_FFCOPY modify stored flags.
+            // Multiple NOTE_TRIGGER requests coalesce until delivery.
+            auto bits = e.fflags & 0x00ffffffu;
+            auto& stored = it->event.fflags;
+            if (fresh) stored = bits;
+            else switch (e.fflags >> 30) {
+            case 1: stored &= bits; break;
+            case 2: stored |= bits; break;
+            case 3: stored = bits; break;
             }
-            if (e.filter == user) {
-                // NOTE_FFAND, NOTE_FFOR and NOTE_FFCOPY modify stored flags.
-                // Multiple NOTE_TRIGGER requests coalesce until delivery.
-                auto bits = e.fflags & 0x00ffffffu;
-                auto& stored = it->event.fflags;
-                if (fresh) stored = bits;
-                else switch (e.fflags >> 30) {
-                case 1: stored &= bits; break;
-                case 2: stored |= bits; break;
-                case 3: stored = bits; break;
-                }
-                if (e.fflags & 0x01000000u) it->triggered = true;
-                it->event.data = e.data;
-            }
+            if (e.fflags & 0x01000000u) it->triggered = true;
+            it->event.data = e.data;
         }
         return {0};
     }
 
+public:
     template<class P>
     Result collect(P& p, uint64_t address, int count, bool wide, bool peek = false) {
         using namespace idroid::darwin;
