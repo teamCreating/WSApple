@@ -34,8 +34,14 @@ from a source checkout with the build prerequisites in the root README, run
 `./build.ps1 -Target All -Test` followed by `./tools/package-windows.ps1`.
 The default output directory is `build/dist`.
 
-Pushing a new tag in the form `v1.2.3` runs the same checks and creates a
-GitHub release with generated notes and both files. Choose the commit before
-tagging. Any matching tag can publish, regardless of branch. Only the release
-job receives repository write permission. It verifies the downloaded artifact
-and fails if a release already exists for that tag.
+A successful push to the tip of main publishes a GitHub Latest release as
+`snapshot-X.Y.Z.N`. X.Y.Z is the highest reachable stable version and N is
+the workflow run number. These development builds can contain regressions.
+Each snapshot has its own tag. Older launchers that accept only three-part
+tags need a manual launcher update to recognize snapshots.
+
+Push a new `vX.Y.Z` tag to publish a stable release with the same checks.
+Only the release job has write access. It verifies both ZIP checksums before
+publishing. Snapshot notes cover changes since the previous matching build,
+while stable notes skip snapshot tags. Both show up to 20 non-merge commits
+and link to the full comparison. Pull requests and manual runs never publish.

@@ -18,8 +18,8 @@ internal static class Support
 
     internal static Version ParseTag(string? tag)
     {
-        if (tag != null && Regex.IsMatch(tag, @"\Av?[0-9]+\.[0-9]+\.[0-9]+\z")
-            && Version.TryParse(tag.TrimStart('v'), out var version))
+        var match = Regex.Match(tag ?? "", @"\A(?:v?([0-9]+\.[0-9]+\.[0-9]+)|snapshot-([0-9]+\.[0-9]+\.[0-9]+\.[1-9][0-9]*))\z");
+        if (match.Success && Version.TryParse(match.Groups[1].Success ? match.Groups[1].Value : match.Groups[2].Value, out var version))
             return version;
         throw new InvalidDataException("Unexpected release tag");
     }

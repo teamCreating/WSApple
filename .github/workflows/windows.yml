@@ -18,12 +18,19 @@ jobs:
   build:
     runs-on: windows-2022
     timeout-minutes: 120
+    outputs:
+      tag: ${{ steps.metadata.outputs.tag }}
     env:
       RUSTUP_TOOLCHAIN: 1.100.1-x86_64-pc-windows-msvc
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+          fetch-depth: ${{ github.event_name == 'push' && '0' || '1' }}
+      - name: Prepare release metadata
+        id: metadata
+        if: github.event_name == 'push'
+        run: ./tools/windows-release.ps1
       - uses: astral-sh/setup-uv@v6
         with:
           enable-cache: false
@@ -31,19 +38,24 @@ jobs:
         run: rustup toolchain install $env:RUSTUP_TOOLCHAIN --profile minimal
 
       - name: Build both hosts and run firmware-free tests
+        env:
+          TEMP: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}
         run: ./build.ps1 -Target All -Test
 
       - name: Package and test the extracted binaries
         run: ./tools/package-windows.ps1 -OutputDirectory "$env:RUNNER_TEMP/dist"
 
       - uses: actions/setup-dotnet@v4
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: github.event_name == 'push'
         with:
           dotnet-version: '10.0.x'
       - name: Package the launcher for in-app updates
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: github.event_name == 'push'
         run: |
-          ./launcher/build.ps1 -Version $env:GITHUB_REF_NAME.Substring(1)
+          ./launcher/test-support.ps1
+          ./launcher/build.ps1 -Version '${{ steps.metadata.outputs.version }}'
+          Copy-Item "$env:RUNNER_TEMP/notes.md" "$env:RUNNER_TEMP/dist/"
           $stage = "$env:RUNNER_TEMP/launcher-package"
           $archive = "$env:RUNNER_TEMP/dist/WSUAP-Launcher-windows-x64.zip"
           [void][IO.Directory]::CreateDirectory("$stage/WSUAP/build")
@@ -61,7 +73,7 @@ jobs:
 
   release:
     needs: build
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    if: github.event_name == 'push'
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -71,11 +83,23 @@ jobs:
           name: wsapple-windows-x64
       - name: Verify and publish the tested archive
         env:
+          TAG: ${{ needs.build.outputs.tag }}
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
           sha256sum --check WSApple-windows-x64.zip.sha256
           sha256sum --check WSUAP-Launcher-windows-x64.zip.sha256
-          gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes \
+          args=(--verify-tag)
+          title="WSUAP $TAG"
+          if [[ "$GITHUB_REF" == refs/heads/main ]]; then
+            head=$(gh api "repos/$GH_REPO/commits/main" --jq .sha)
+            if [[ "$head" != "$GITHUB_SHA" ]]; then
+              echo "Skipping superseded snapshot for $GITHUB_SHA"
+              exit 0
+            fi
+            args=(--target "$GITHUB_SHA")
+            title="WSUAP Snapshot ${TAG#snapshot-}"
+          fi
+          gh release create "$TAG" "${args[@]}" --latest --title "$title · Windows x64" --notes-file notes.md \
             WSApple-windows-x64.zip WSApple-windows-x64.zip.sha256 \
             WSUAP-Launcher-windows-x64.zip WSUAP-Launcher-windows-x64.zip.sha256

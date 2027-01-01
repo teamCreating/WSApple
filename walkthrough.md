@@ -5873,3 +5873,10 @@ Integrated the published Perf 2 merge (c8e3a01) with the local main history. Pre
 
 - Documented automatic pushes and remote verification in AGENTS.md so the workflow also applies to clones without the local post-commit hook.
 - Kept the existing hook enabled for this commit to publish the 25 pending main commits together with the workflow update. Use normal pushes and preserve remote history on divergence.
+
+## 2027-01-01 13:41:48 UTC+08:00 · Publish Windows snapshots
+
+- Publish tested main builds through github-actions[bot] with a unique snapshot tag and Latest status. Check main before publication, verify both checksums and keep write access in the release job.
+- Generate Markdown with build provenance, recent commits, comparison and package guidance. Use stable-only history for version tags. Teach the launcher to order snapshot revisions between stable versions and verify the downloaded revision.
+- Use runner.temp for build tests to avoid the short user profile alias seen in failing hosted spawn tests. The targeted test passed locally with ordinary and long paths. Hosted confirmation is pending.
+- Checked both metadata paths, YAML parsing, launcher build (0.1.3.48), support and update tests locally.

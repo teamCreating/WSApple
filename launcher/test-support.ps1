@@ -18,7 +18,10 @@ public static class SupportChecks
     {
         if (Support.ParseTag("v0.10.0") <= Support.ParseTag("0.9.9"))
             throw new Exception("Release ordering");
-        foreach (var tag in new[] { "v1.0.0-rc1", "v1.2", "archive/1.2.3", "" })
+        var snapshot = Support.ParseTag("snapshot-1.2.3.42");
+        if (snapshot <= new Version(1, 2, 3, 0) || snapshot >= Support.ParseTag("v1.2.4"))
+            throw new Exception("Snapshot ordering");
+        foreach (var tag in new[] { "snapshot-1.2.3", "snapshot-1.2.3.0", "v1.2.3.4", "v1.0.0-rc1", "v1.2", "archive/1.2.3", "" })
         {
             try { Support.ParseTag(tag); throw new Exception("Accepted " + tag); }
             catch (InvalidDataException) { }

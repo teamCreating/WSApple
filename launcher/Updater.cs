@@ -107,7 +107,7 @@ internal static class Updater
         foreach (var file in required)
             if (!File.Exists(Path.Combine(payload, file))) throw new InvalidDataException("Missing " + file);
         var assembly = AssemblyName.GetAssemblyName(Path.Combine(payload, Launcher + ".dll"));
-        if (assembly.Name != "WSUAP.Launcher" || assembly.Version?.ToString(3) != version.ToString(3))
+        if (assembly.Name != "WSUAP.Launcher" || assembly.Version?.ToString(version.Revision < 0 ? 3 : 4) != version.ToString())
             throw new InvalidDataException("Launcher version does not match the release.");
     }
 }
