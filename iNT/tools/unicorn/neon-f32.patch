@@ -1,6 +1,6 @@
 --- a/qemu/target/arm/translate-a64.c
 +++ b/qemu/target/arm/translate-a64.c
-@@ -11415,6 +11415,14 @@
+@@ -11415,6 +11415,22 @@
      case 0x7a: /* FABD */
      case 0x7c: /* FCMGT */
          if (!fp_access_check(s)) {
@@ -8,7 +8,15 @@
 +        }
 +        /* Keep vector operands together instead of emitting one call per lane. */
 +        if (!size && (fpopcode == 0x1a || fpopcode == 0x3a || fpopcode == 0x5b)) {
-+            gen_gvec_op3_fpst(s, is_q, rd, rn, rm, false, 0,
++            /* Select the lane count once at translation time. */
++            if (!is_q) {
++                gen_gvec_op3_fpst(s, false, rd, rn, rm, false, 0,
++                                  fpopcode == 0x1a ? gen_helper_iuwp_fadd_2s :
++                                  fpopcode == 0x3a ? gen_helper_iuwp_fsub_2s :
++                                                     gen_helper_iuwp_fmul_2s);
++                return;
++            }
++            gen_gvec_op3_fpst(s, true, rd, rn, rm, false, 0,
 +                              fpopcode == 0x1a ? gen_helper_gvec_fadd_s :
 +                              fpopcode == 0x3a ? gen_helper_gvec_fsub_s :
 +                                                 gen_helper_gvec_fmul_s);
@@ -17,7 +25,7 @@
          handle_3same_float(s, size, elements, fpopcode, rd, rn, rm);
 --- a/qemu/target/arm/vec_helper.c
 +++ b/qemu/target/arm/vec_helper.c
-@@ -692,16 +692,56 @@
+@@ -692,16 +692,64 @@
      clear_tail(d, oprsz, simd_maxsz(desc));                                \
  }
 
@@ -35,20 +43,25 @@
 +    return _mm_or_si128(zero, _mm_and_si128(lo, hi));
 +}
 +
-+#define IUWP_F32_OP(NAME, FUNC, SIMD)                                      \
++#define IUWP_F32_OP(NAME, FUNC, SIMD, NARROW)                                      \
 +void HELPER(NAME)(void *vd, void *vn, void *vm, void *stat, uint32_t desc) \
 +{                                                                          \
 +    float_status *fp = stat;                                               \
 +    intptr_t size = simd_oprsz(desc);                                      \
-+    if (size == 16 && (fp->float_exception_flags & float_flag_inexact) &&  \
++    if (size == (NARROW ? 8 : 16) && (fp->float_exception_flags & float_flag_inexact) &&  \
 +        fp->float_rounding_mode == float_round_nearest_even &&             \
 +        (_mm_getcsr() & 0x7f80) == 0x1f80) {                               \
-+        __m128i a = _mm_loadu_si128(vn), b = _mm_loadu_si128(vm);         \
++        __m128i a = NARROW ? _mm_loadl_epi64(vn) : _mm_loadu_si128(vn);    \
++        __m128i b = NARROW ? _mm_loadl_epi64(vm) : _mm_loadu_si128(vm);         \
 +        __m128i ok = _mm_and_si128(iuwp_ordinary_f32(a),                  \
 +                                   iuwp_ordinary_f32(b));                 \
 +        if (_mm_movemask_epi8(ok) == 0xffff) {                             \
 +            __m128 r = SIMD(_mm_castsi128_ps(a), _mm_castsi128_ps(b));     \
-+            _mm_storeu_ps(vd, r);                                         \
++            if (NARROW) {                                                  \
++                _mm_storel_epi64(vd, _mm_castps_si128(r));                 \
++            } else {                                                       \
++                _mm_storeu_ps(vd, r);                                      \
++            }                                         \
 +            clear_tail(vd, size, simd_maxsz(desc));                        \
 +            return;                                                        \
 +        }                                                                  \
@@ -62,18 +75,34 @@
 +
  DO_3OP(gvec_fadd_h, float16_add, float16)
 -DO_3OP(gvec_fadd_s, float32_add, float32)
-+IUWP_F32_OP(gvec_fadd_s, float32_add, _mm_add_ps)
++IUWP_F32_OP(gvec_fadd_s, float32_add, _mm_add_ps, false)
++IUWP_F32_OP(iuwp_fadd_2s, float32_add, _mm_add_ps, true)
  DO_3OP(gvec_fadd_d, float64_add, float64)
 
  DO_3OP(gvec_fsub_h, float16_sub, float16)
 -DO_3OP(gvec_fsub_s, float32_sub, float32)
-+IUWP_F32_OP(gvec_fsub_s, float32_sub, _mm_sub_ps)
++IUWP_F32_OP(gvec_fsub_s, float32_sub, _mm_sub_ps, false)
++IUWP_F32_OP(iuwp_fsub_2s, float32_sub, _mm_sub_ps, true)
  DO_3OP(gvec_fsub_d, float64_sub, float64)
 
  DO_3OP(gvec_fmul_h, float16_mul, float16)
 -DO_3OP(gvec_fmul_s, float32_mul, float32)
-+IUWP_F32_OP(gvec_fmul_s, float32_mul, _mm_mul_ps)
++IUWP_F32_OP(gvec_fmul_s, float32_mul, _mm_mul_ps, false)
++IUWP_F32_OP(iuwp_fmul_2s, float32_mul, _mm_mul_ps, true)
 +#undef IUWP_F32_OP
  DO_3OP(gvec_fmul_d, float64_mul, float64)
 
  DO_3OP(gvec_ftsmul_h, float16_ftsmul, float16)
+--- a/qemu/target/arm/helper.h
++++ b/qemu/target/arm/helper.h
+@@ -610,6 +610,10 @@
+ DEF_HELPER_FLAGS_4(gvec_frsqrte_s, TCG_CALL_NO_RWG, void, ptr, ptr, ptr, i32)
+ DEF_HELPER_FLAGS_4(gvec_frsqrte_d, TCG_CALL_NO_RWG, void, ptr, ptr, ptr, i32)
+
++DEF_HELPER_FLAGS_5(iuwp_fadd_2s, TCG_CALL_NO_RWG, void, ptr, ptr, ptr, ptr, i32)
++DEF_HELPER_FLAGS_5(iuwp_fsub_2s, TCG_CALL_NO_RWG, void, ptr, ptr, ptr, ptr, i32)
++DEF_HELPER_FLAGS_5(iuwp_fmul_2s, TCG_CALL_NO_RWG, void, ptr, ptr, ptr, ptr, i32)
++
+ DEF_HELPER_FLAGS_5(gvec_fadd_h, TCG_CALL_NO_RWG, void, ptr, ptr, ptr, ptr, i32)
+ DEF_HELPER_FLAGS_5(gvec_fadd_s, TCG_CALL_NO_RWG, void, ptr, ptr, ptr, ptr, i32)
+ DEF_HELPER_FLAGS_5(gvec_fadd_d, TCG_CALL_NO_RWG, void, ptr, ptr, ptr, ptr, i32)

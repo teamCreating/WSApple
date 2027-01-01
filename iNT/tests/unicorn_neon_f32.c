@@ -27,15 +27,19 @@ int main(void) {
         {0x3f800000, 0xbf800000, 0x80000000, 0},
         {0x3f800001, 0x40000002, 0x40400000, 0x80000000},
         {0x26800000, 0x587fffff, 0xd87fffff, 0x26800001},
+        /* Inactive lanes must neither raise invalid nor survive a .2S write. */
+        {0x3f000000, 0x80000000, 0x7f800001, 0xff800001},
+        {0x267fffff, 0x58800000, 0x80000000, 0x7f800000},
         {0x7fc00001, 0xff800000, 0x7f800001, 0x7f800000},
         {1, 0x80000001, 0x00800000, 0x7f7fffff},
     };
     const unsigned count = sizeof(values) / sizeof(values[0]);
     for (unsigned op = 0; op < 3; ++op)
     for (unsigned half = 0; half < 2; ++half)
-    for (unsigned mode = 0; mode < 8; ++mode)
+    for (unsigned mode = 0; mode < 16; ++mode)
     for (unsigned a = 0; a < count; ++a)
     for (unsigned b = 0; b < count; ++b) {
+        /* Sweep all rounding modes, flush-to-zero and initial inexact. */
         uint32_t fpcr = (mode >> 1) << 22, initial = (mode & 1) << 4;
         uint32_t result[4], expected[4] = {0}, flags = 0, reference = 0;
         uint64_t pc = 0x10000 + 12 * op;

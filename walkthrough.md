@@ -6078,3 +6078,9 @@ The original 1,224-byte transition now gets a reply. Musiver migrated its databa
 ## 2027-01-01 23:14:28 +08:00 — Generic password queries in Application Mode
 
 Musiver supplied an opaque credential context with an ordinary password lookup. Accept the context as query metadata and preserve supported accessibility classes on process-local items. No shared groups, persistent secrets or device authentication are granted. Added tests for lookup, insertion, attributes, class matching and unsupported policies. The trust_ports test passed. Musiver completed the read and insert sequence and then reached a separate failure registering a classic kqueue event.
+
+## 2027-01-01 23:15:51 +08:00 — ARM64 NEON two-lane FP32 on x64
+
+Static review found that .2S FADD, FSUB and FMUL always used the lane loop. Select separate helpers at translation time. Read and write only the low 64 bits, clear the destination tail and keep the original rounding, sticky flag, input range and SoftFloat checks. Rejected a runtime width branch after a pinned trial slowed .4S by 11%. Extended the scalar oracle to 4,704 cases including inactive signaling NaNs, range boundaries and flush-to-zero. All passed.
+
+Compared with the previous four-lane-only fast path on one logical CPU (affinity mask 64). Each process ran four loops of two million FADD/FSUB/FMUL triplets on ordinary values with inexact set. Discarded the first loop and used the median of three. Randomized order within 30 pairs (seed 40481). For .2S, medians were 62.39 and 43.56 ms, with a median paired reduction of 30.56%. All 30 pairs improved (one-sided exact sign test p = 9.31e-10, alpha = 0.05). No significant .4S speedup (16/30). In another 60 randomized .4S pairs (seed 782332), 53 ratios were below the 1.05 slowdown threshold (one-sided p = 3.84e-10), median paired slowdown 0.46%. This measures the instruction loop only. No game was started.
