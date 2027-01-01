@@ -4,11 +4,15 @@
 param(
     [ValidateRange(1, 32)][int]$Jobs = 2,
     [string]$RustBin,
-    [string]$CargoHome
+    [string]$CargoHome,
+    [switch]$WsmFork,
+    [switch]$JitAuth
 )
 $ErrorActionPreference = 'Stop'
 $root = Split-Path (Split-Path $PSScriptRoot -Parent) -Parent
-$cache = Join-Path $root '.cache/wsm-probe'
+if ($JitAuth) { $WsmFork = $true }
+$cacheName = if ($JitAuth) { 'wsm-jit-auth' } elseif ($WsmFork) { 'wsm-fork' } else { 'wsm-probe' }
+$cache = Join-Path $root ".cache/$cacheName"
 $zig = Join-Path $root '.venv/Lib/site-packages/ziglang/zig.exe'
 if (!(Test-Path $zig) -or !(Test-Path "$root/build/hello") -or !(Test-Path "$root/build/x64/unicorn.a")) {
     throw 'Build the normal x64 iUWP host and guest fixtures with ./build.ps1 -Test first.'
@@ -23,12 +27,17 @@ Push-Location $cache
 try {
     # Keep the probe's patched emitter out of the production WSM source and
     # object trees. Refresh the in-tree wrapper and Rust modules on each run.
-    Initialize-WsmDynarmic -SourceDirectory "$cache/local" -CacheDirectory $cache
+    if ($WsmFork) {
+        . "$PSScriptRoot/fork.ps1"
+        Initialize-WsmFork -SourceDirectory "$cache/local" -CacheDirectory "$root/.cache/wsm-probe"
+    } else {
+        Initialize-WsmDynarmic -SourceDirectory "$cache/local" -CacheDirectory $cache
+    }
     New-Item -ItemType Directory -Force -Path local/crates | Out-Null
     Copy-Item -LiteralPath "$wsm/crates/wsm-dynarmic-sys" -Destination local/crates -Recurse -Force
     $wrapper = 'local/crates/wsm-dynarmic-sys/cpp/wsm_dynarmic.cpp'
     . "$PSScriptRoot/ticks.ps1"
-    Enable-WsmTicks $wrapper
+    Enable-WsmTicks $wrapper -WsmFork:$WsmFork
     # Use adapted copies, preserving the original modules for repeat builds.
     Copy-Item "$root/../engines/dynarmic/mod.rs" cpu.rs
     # Windows reserves this range and commits it in small steps. With
@@ -38,6 +47,13 @@ try {
     Update-Dependency cpu.rs 'mod arm64e;' 'use crate::arm64e;'
     . "$PSScriptRoot/vectors.ps1"
     Enable-WsmVectorTransfer $wrapper 'cpu.rs'
+    $features = @()
+    $defines = @()
+    if ($JitAuth) {
+        Enable-WsmJitAuth $wrapper 'cpu.rs'
+        $features = @('--features', 'jit-auth')
+        $defines = @('-DIUWP_WSM_AUTH')
+    }
     foreach ($file in 'Cargo.lock','Cargo.toml','build.rs','bridge.rs') {
         Copy-Item (Join-Path $PSScriptRoot $file) -Destination $cache
     }
@@ -50,18 +66,18 @@ try {
     $env:CARGO_TARGET_DIR = "$cache/target"
     Invoke-ProbeTool cmake -S local/crates/wsm-dynarmic-sys -B local-x64 -G Ninja -DARCHITECTURE=x86_64 -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=out
     Invoke-ProbeTool cmake --build local-x64 --target install --parallel $Jobs
-    Invoke-ProbeTool cargo test --lib --locked --release
-    Invoke-ProbeTool cargo build --locked --release
+    Invoke-ProbeTool cargo test --lib --locked --release @features
+    Invoke-ProbeTool cargo build --locked --release @features
     Copy-Item target/release/iuwp_wsm.dll -Destination $cache
     Invoke-ProbeTool $zig cc -target aarch64-ios -c -O2 -ffreestanding -mno-red-zone -fno-stack-protector `
         "$PSScriptRoot/cow.c" -o cow.o
     Invoke-ProbeTool $zig build-exe cow.o -target aarch64-ios "-L$root/.venv/Lib/site-packages/ziglang/lib/libc/darwin" `
         -fentry=_main -fno-compiler-rt '-femit-bin=cow'
-    Invoke-ProbeTool $zig c++ -std=c++20 -municode -target x86_64-windows-gnu -O2 -Wall -Wextra "-I$root/third_party/idroid" `
+    Invoke-ProbeTool $zig c++ @defines -std=c++20 -municode -target x86_64-windows-gnu -O2 -Wall -Wextra "-I$root/third_party/idroid" `
         "-I$root/src" "-I$root/build/x64/include" "$root/src/main.cpp" "$root/src/windows/desktop.cpp" "$PSScriptRoot/probe.cpp" `
         target/release/iuwp_wsm.dll.lib "$root/build/x64/unicorn.a" -luser32 -lgdi32 -lole32 -luuid -lwinmm `
         -lbcrypt -lntdll -lws2_32 -liphlpapi -lcrypt32 -limm32 -o probe.exe
-    Invoke-ProbeTool "$root/.venv/Scripts/python.exe" "$PSScriptRoot/compare.py"
+    Invoke-ProbeTool "$root/.venv/Scripts/python.exe" "$PSScriptRoot/compare.py" --probe "$cache/probe.exe"
 } finally {
     Pop-Location
 }

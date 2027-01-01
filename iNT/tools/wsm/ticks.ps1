@@ -2,11 +2,14 @@
 # SPDX-License-Identifier: GPL-3.0-only
 
 # Called by build.ps1 for both fresh and previously prepared checkouts.
-function Enable-WsmTicks([Parameter(Mandatory)][string]$Path) {
+function Enable-WsmTicks([Parameter(Mandatory)][string]$Path, [switch]$WsmFork) {
     function Set-WsmTickFragment([string]$File, [string]$Old, [string]$New) {
         $content = Get-Content -LiteralPath $File -Raw
         $newline = if ($content.Contains("`r`n")) { "`r`n" } else { "`n" }
+        $Old = $Old -replace '\r?\n', $newline
         $New = $New -replace '\r?\n', $newline
+        # f731984 biases r15 by 128 bytes. Use its own state offsets.
+        if ($WsmFork) { $New = $New -replace 'offsetof\(A64JitState, (\w+)\)', 'JSO($1)' }
         if (!$content.Contains($New)) {
             Update-Dependency $File $Old $New
         }
@@ -79,7 +82,10 @@ ir.SetPC(ir.Imm64(ir.current_location->PC()));
 '@
     foreach ($call in 'AtomicRMWFallback', 'AtomicCASFallback') {
         $invoke = "code.CallFunction(&$call);"
-        if ($call -eq 'AtomicCASFallback') { $invoke += "`n        code.add(rsp, 16);" }
+        if ($call -eq 'AtomicCASFallback') {
+            if ($WsmFork) { $invoke = "default: code.CallFunction(&AtomicCASFallback<3>); break;`n        }" }
+            else { $invoke += "`n        code.add(rsp, 16);" }
+        }
         Set-WsmTickFragment $memory $invoke @"
 $invoke
         code.test(dword[r15 + offsetof(A64JitState, halt_reason)], static_cast<u32>(HaltReason::MemoryAbort));

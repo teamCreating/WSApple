@@ -116,9 +116,13 @@ def check_uikit(sysroot):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--probe", type=Path, default=HOSTS[1], help="experimental host to compare with Unicorn")
     parser.add_argument("--sysroot", type=Path, help="also exercise dyld and the local iOS system libraries")
     parser.add_argument("--uikit", action="store_true", help="also compare TapLamp with a local UIKit sysroot")
     args = parser.parse_args()
+    HOSTS[1] = args.probe.resolve(strict=True)
+    if HOSTS[1].samefile(UNICORN):
+        parser.error("select a probe distinct from the control")
     if args.uikit and not args.sysroot:
         parser.error("--uikit requires --sysroot")
     check("hello", ("two words", "中文"), 42, "Hello from ARM64 iOS!\ntwo words\n中文\n".encode())

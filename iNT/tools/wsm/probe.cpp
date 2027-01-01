@@ -18,7 +18,11 @@ struct SimdState {
     uint32_t fpcr, fpsr, nzcv;
 };
 void probe_simd(Guest*, SimdState*, bool);
+#ifdef IUWP_WSM_AUTH
+Guest* probe_create_with_auth(void*, uint8_t (*)(void*, uint64_t, uint64_t, uint32_t, uint64_t*));
+#else
 Guest* probe_create();
+#endif
 void probe_destroy(Guest*);
 const uint8_t* probe_open(Guest*, const wchar_t*, size_t, size_t*);
 bool probe_map(Guest*, uint64_t, uint64_t, uint32_t, const uint8_t*, size_t);
@@ -82,14 +86,15 @@ public:
 };
 
 struct ProbeMemory final : Memory {
-    Guest* guest = probe_create();
+    Guest* guest;
     Bytes file, mapped;
     const Mounts& paths;
     Clock::time_point deadline = Clock::time_point::max();
     bool paging;
     size_t cachePages = 0;
 
-    ProbeMemory(const Mounts& paths, Bytes file, bool paging) : file(file), paths(paths), paging(paging) {
+    ProbeMemory(const Mounts& paths, Bytes file, bool paging, Guest* cpu)
+        : guest(cpu), file(file), paths(paths), paging(paging) {
         if (!guest) throw std::runtime_error("Dynarmic initialization failed");
     }
     ProbeMemory(const ProbeMemory&) = delete;
@@ -155,16 +160,54 @@ struct ProbeMemory final : Memory {
 // PAC and register-only FP/SIMD operations.
 std::shared_ptr<PointerAuth> makeAuth(bool abi) { return std::make_shared<UnicornAuth>(abi); }
 
+#ifdef IUWP_WSM_AUTH
+// Dynarmic::A64::PointerAuthOperation in the pinned WSM fork. The loader,
+// JIT callbacks and fallback instructions share one process-owned signer.
+enum class AuthOp : uint32_t {
+    SignIA, SignIB, AuthIA, AuthIB, SignDA, SignDB, AuthDA, AuthDB,
+    StripInstruction, StripData, GenerateCode
+};
+
+extern "C" uint8_t jitAuth(void* context, uint64_t value, uint64_t modifier,
+                          uint32_t op, uint64_t* out) noexcept {
+    auto& signer = *static_cast<UnicornAuth*>(context);
+    try {
+        switch (static_cast<AuthOp>(op)) {
+        case AuthOp::SignIA: *out = signer.sign(value, 0, modifier); break;
+        case AuthOp::SignIB: *out = signer.sign(value, 1, modifier); break;
+        case AuthOp::AuthIA: *out = signer.authenticate(value, 0, modifier); break;
+        case AuthOp::AuthIB: *out = signer.authenticate(value, 1, modifier); break;
+        case AuthOp::SignDA: *out = signer.sign(value, 2, modifier); break;
+        case AuthOp::SignDB: *out = signer.sign(value, 3, modifier); break;
+        case AuthOp::AuthDA: *out = signer.authenticate(value, 2, modifier); break;
+        case AuthOp::AuthDB: *out = signer.authenticate(value, 3, modifier); break;
+        case AuthOp::StripInstruction: *out = stripAuth(value, false); break;
+        case AuthOp::StripData: *out = stripAuth(value, true); break;
+        case AuthOp::GenerateCode: *out = signer.generic(value, modifier); break;
+        default: return 0;
+        }
+        return 1;
+    } catch (...) {
+        return 0; // Signal a guest exception without unwinding across the JIT.
+    }
+}
+#endif
+
 int run(const Image& image, Bytes file, std::span<const std::string> args, const Mounts& paths,
         std::vector<uint8_t>*) {
-    ProbeMemory engine(paths, file, bool(image.cache));
-    auto cpu = engine.guest;
+    auto auth = image.auth;
+#ifdef IUWP_WSM_AUTH
+    if (!auth) auth = makeAuth(image.arm64e);
+    auto cpu = probe_create_with_auth(static_cast<UnicornAuth*>(auth.get()), jitAuth);
+#else
+    auto cpu = probe_create();
+#endif
+    ProbeMemory engine(paths, file, bool(image.cache), cpu);
     if (!paths.executable.empty()) engine.open(paths.executable);
     else if (paths.home.empty() && !args.empty())
         engine.open(std::u8string_view(reinterpret_cast<const char8_t*>(args.front().data()), args.front().size()));
     Process process(engine);
     process.load(image, file, args, paths);
-    auto auth = image.auth;
     SimdFallback simd;
     constexpr auto returnPC = kGuestLo - kPage;
     constexpr uint64_t quantum = 65536;

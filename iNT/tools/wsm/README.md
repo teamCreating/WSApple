@@ -2,7 +2,7 @@
 
 实验宿主通过 Rust 动态库复用工作区内 [共享 VM 和时钟](../../../core/ipc/src/)及 [DynarmicCpu](../../../engines/dynarmic/)，共用 iNT 的 Mach-O 加载器、Darwin 接口、IPA 启动器和 Win32 窗口。日常运行和桌面应用库仍默认使用 Unicorn。下文的 iOS 27.3、TapLamp 与 Aidoku v0.9-4 测量记录来自迁移前的实验版本。
 
-最新的 [Windows x64 后端对照研究](../../../docs/ios-arm64-backend.md)比较了 Unicorn、Dynarmic 和扩大页表后的探针，包含可复测的指令循环、Foundation 和 TapLamp 数据。
+最新的 [Windows x64 后端对照研究](../../../docs/ios-arm64-backend.md)把 Unicorn、原版探针和 WSM 锁定的 Dynarmic fork 放在同一张表中，分别测量页表覆盖范围和指针认证回调的影响。
 
 ## 运行
 
@@ -13,7 +13,17 @@
 pwsh -NoProfile -File ./tools/wsm/build.ps1
 ```
 
-首次运行只需下载 [sources.lock](../../../tools/wsm/sources.lock) 指定的 Dynarmic 及其第三方依赖，按 SHA-256 校验。脚本从工作区读取 WSM 的 Rust 和 C++ 源码，为探针单独编译原生库。Rust 依赖由 Cargo.lock 固定。可以用 `-RustBin` 指定工具链目录，用 `-CargoHome` 指定 Cargo 缓存。保留同目录下的 `probe.exe` 和 `iuwp_wsm.dll`。只运行可信程序，实验宿主不提供用于隔离不可信代码的安全边界。
+要单独复测 [WSM 锁定的 fork](https://github.com/teamCreating/wsm/tree/b054a4d59f398e1c2b21d7d4a3ecb19167c84c9d/vendor)，可在同一个目录执行以下命令。两个版本分别输出到 `.cache/wsm-fork` 和 `.cache/wsm-jit-auth`，保留默认探针。每个版本都有自己的主程序和 DLL，请配套使用。
+
+```powershell
+pwsh -NoProfile -File ./tools/wsm/build.ps1 -WsmFork
+pwsh -NoProfile -File ./tools/wsm/build.ps1 -JitAuth
+& .venv/Scripts/python.exe -B tools/wsm/compare.py --probe .cache/wsm-jit-auth/probe.exe
+```
+
+`-WsmFork` 使用原来的宿主异常处理路径。`-JitAuth` 同时选用该 fork，允许翻译后的代码直接回调同一进程的 iOS 签名器。两者均使用当前 VM 的页表宽度。研究中的 37 位版本只在隔离副本里构建。
+
+首次运行会下载 [sources.lock](../../../tools/wsm/sources.lock) 指定的 Dynarmic 及其第三方依赖，按 SHA-256 校验。选择 fork 时，Dynarmic 版本和校验值来自 [fork.ps1](fork.ps1)。脚本从工作区读取 WSM 的 Rust 和 C++ 源码，为探针单独编译原生库。Rust 依赖由 Cargo.lock 固定。可以用 `-RustBin` 指定工具链目录，用 `-CargoHome` 指定 Cargo 缓存。保留同目录下的 `probe.exe` 和 `iuwp_wsm.dll`。只运行可信程序，实验宿主不提供用于隔离不可信代码的安全边界。
 
 构建脚本会跑 Rust 测试和不需要固件的双后端对照。可按需复测。运行后半组命令前，按[主说明](../../README.md)准备系统目录与 UIKit 资源。
 

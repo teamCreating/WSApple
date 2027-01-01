@@ -22,10 +22,16 @@ fn casp(word: u32) -> bool {
 mod arm64e {
     use super::{ThreadContext, VmSpace, casp};
 
-    // Dynarmic treats PAC HINT aliases as NOPs and requires fastmem for CASP.
+    // The original backend treats PAC HINT aliases as NOPs. The WSM fork
+    // handles them in the JIT, but uses a different LDRA modifier from iNT.
     // Break only in the translation stream. Guest code loads see the original.
     pub(super) fn translate(word: u32) -> u32 {
-        if casp(word) || (word & 0xffff_f01f == 0xd503_201f && matches!((word >> 5) & 127, 7|8|10|12|14|24..=31)) {
+        let fallback = if cfg!(feature = "jit-auth") {
+            word & 0xff20_0400 == 0xf820_0400
+        } else {
+            word & 0xffff_f01f == 0xd503_201f && matches!((word >> 5) & 127, 7|8|10|12|14|24..=31)
+        };
+        if casp(word) || fallback {
             0xd420_0000
         } else { word }
     }
@@ -51,10 +57,14 @@ struct Guest {
 }
 
 impl Guest {
+    #[cfg(any(test, not(feature = "jit-auth")))]
     fn new() -> Result<Self, String> {
+        Self::create(#[cfg(feature = "jit-auth")] Default::default())
+    }
+    fn create(#[cfg(feature = "jit-auth")] auth: JitAuth) -> Result<Self, String> {
         let mut vm = VmSpace::new();
         let clock = HostClock::new();
-        let cpu = DynarmicCpu::new(&mut vm, &clock, 0)?;
+        let cpu = DynarmicCpu::new(&mut vm, &clock, 0, #[cfg(feature = "jit-auth")] auth)?;
         Ok(Self { cpu, vm, clock, regs: ThreadContext::default(), active: 0, saved: Vec::new(), image: None })
     }
     fn run(&mut self) -> StepExit {
@@ -97,9 +107,28 @@ impl Guest {
 
 // Private ABI used only by probe.cpp. The driver owns one handle per guest,
 // uses it on one thread and never re-enters the bridge during execution.
+#[cfg(not(feature = "jit-auth"))]
 #[unsafe(no_mangle)]
 extern "C" fn probe_create() -> *mut Guest {
     Guest::new().map(|g| Box::into_raw(Box::new(g))).unwrap_or(std::ptr::null_mut())
+}
+
+#[cfg(feature = "jit-auth")]
+type AuthCallback = unsafe extern "C" fn(*mut std::ffi::c_void, u64, u64, u32, *mut u64) -> u8;
+
+#[cfg(feature = "jit-auth")]
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct JitAuth {
+    context: *mut std::ffi::c_void,
+    callback: Option<AuthCallback>,
+}
+
+#[cfg(feature = "jit-auth")]
+#[unsafe(no_mangle)]
+extern "C" fn probe_create_with_auth(context: *mut std::ffi::c_void, callback: AuthCallback) -> *mut Guest {
+    Guest::create(JitAuth { context, callback: Some(callback) })
+        .map(|g| Box::into_raw(Box::new(g))).unwrap_or(std::ptr::null_mut())
 }
 
 #[unsafe(no_mangle)]
@@ -208,6 +237,13 @@ extern "C" fn probe_resume(g: &mut Guest, budget: u64, stop: &mut Stop) -> i32 {
             stop.detail = if fault.is_exec { 4 } else if fault.is_write { 2 } else { 1 };
             2
         }
+        // The fork reports a failed callback as PointerAuthenticationFailure
+        // (immediately after NoExecuteFault). Never retry it as an opcode.
+        #[cfg(feature = "jit-auth")]
+        StepExit::UndefinedInsn {pc, code} if code == EXC_NO_EXECUTE_FAULT + 1 => {
+            eprintln!("pointer authentication callback failed at {pc:#x}");
+            -1
+        }
         StepExit::UndefinedInsn {pc, code} => {
             stop.pc = pc;
             stop.detail = code;
@@ -312,6 +348,34 @@ extern "C" fn probe_result(g: &mut Guest, index: usize, value: u64, error: bool,
     if has_second { regs.x[1] = second.into(); }
     regs.nzcv = (regs.nzcv & !(1 << 29)) | ((error as u32) << 29);
     true
+}
+
+#[cfg(feature = "jit-auth")]
+#[test]
+fn failed_auth_callback_stops_before_fallback_or_register_update() {
+    unsafe extern "C" fn fail(context: *mut std::ffi::c_void, value: u64, modifier: u64,
+                              op: u32, _: *mut u64) -> u8 {
+        unsafe { *context.cast::<(u64, u64, u32)>() = (value, modifier, op) };
+        0
+    }
+    let mut observed = (0u64, 0u64, 0u32);
+    let mut g = Guest::create(JitAuth {
+        context: std::ptr::from_mut(&mut observed).cast(), callback: Some(fail),
+    }).unwrap();
+    let code = 0x1_0000_0000;
+    let rx = PROT_READ | PROT_EXEC;
+    // PACIBSP, followed by a supervisor call that must never execute.
+    let bytes: Vec<u8> = [0xd503237fu32, 0xd4001001].into_iter().flat_map(u32::to_le_bytes).collect();
+    g.vm.map_bytes_fixed(code, GUEST_PAGE_SIZE, &bytes, rx, rx, false).unwrap();
+    g.regs.pc = code;
+    g.regs.sp = 0x8000;
+    g.regs.x[30] = code + 16;
+    let mut stop = Stop::default();
+    assert_eq!(probe_resume(&mut g, 256, &mut stop), -1);
+    assert_eq!(observed, (code + 16, 0x8000, 1));
+    assert_eq!((stop.pc, stop.x[30]), (code, code + 16));
+    // LDRAA still requires iNT's authenticated memory path.
+    assert_eq!(arm64e::translate(0xf8200400), 0xd4200000);
 }
 
 #[test]

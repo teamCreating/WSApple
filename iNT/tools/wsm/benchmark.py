@@ -5,6 +5,7 @@ import csv
 import hashlib
 from pathlib import Path
 import struct
+from string import ascii_uppercase
 import subprocess
 import sys
 import tempfile
@@ -59,22 +60,37 @@ def application(host, sysroot, case):
         return elapsed, hashlib.sha256(rgb.tobytes()).hexdigest()
 
 
+def launch_order(n):
+    if n == 2:
+        return "ABBA"
+    if n == 3:
+        return "".join(("ABC", "CBA", "BAC", "CAB", "BCA", "ACB"))
+    # Williams design. Each host occupies each position once, and each
+    # ordered pair of distinct hosts occurs once within the rows (even n).
+    if not 4 <= n <= len(ascii_uppercase) or n % 2:
+        raise ValueError("use two, three, or an even number of hosts up to 26")
+    row = [0] + [(i + 1) // 2 if i % 2 else n - i // 2 for i in range(1, n)]
+    return "".join(ascii_uppercase[(index + shift) % n] for shift in range(n) for index in row)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--control", type=Path, default=BUILD / "iuwp.exe")
     parser.add_argument("--probe", type=Path, default=ROOT / ".cache/wsm-probe/probe.exe")
-    parser.add_argument("--variant", type=Path, help="Include a third host in all six orders")
+    parser.add_argument("--variant", type=Path, action="append", default=[],
+                        help="append an additional host, labeled C, D, ... in argument order")
     parser.add_argument("--sysroot", type=Path)
     parser.add_argument("--kernels", type=Path)
-    parser.add_argument("--blocks", type=int, default=1, help="Repeats of ABBA or all six orders")
+    parser.add_argument("--blocks", type=int, default=1, help="repeats of the full balanced schedule")
     args = parser.parse_args()
     if args.blocks < 1 or not (args.sysroot or args.kernels):
         parser.error("select --sysroot or --kernels and at least one block")
-    hosts = {"A": args.control.resolve(strict=True), "B": args.probe.resolve(strict=True)}
-    order = "ABBA"
-    if args.variant:
-        hosts["C"] = args.variant.resolve(strict=True)
-        order = "".join(("ABC", "CBA", "BAC", "CAB", "BCA", "ACB"))
+    paths = [args.control, args.probe, *args.variant]
+    try:
+        order = launch_order(len(paths))
+    except ValueError as error:
+        parser.error(str(error))
+    hosts = {ascii_uppercase[i]: path.resolve(strict=True) for i, path in enumerate(paths)}
     if len(set(hosts.values())) != len(hosts):
         parser.error("select different hosts")
     writer = csv.writer(sys.stdout, lineterminator="\n")

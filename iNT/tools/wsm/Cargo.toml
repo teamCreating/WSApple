@@ -9,6 +9,9 @@ license = "GPL-3.0-only"
 crate-type = ["cdylib"]
 path = "bridge.rs"
 
+[features]
+jit-auth = []
+
 [dependencies]
 wsapple-ipc = { path = "../../../core/ipc", features = ["host-view"] }
 

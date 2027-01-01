@@ -3,6 +3,15 @@
 #include "../darwin/process.hpp"
 
 namespace iuwp {
+// Match UnicornAuth's TCR_EL1. Bit 55 selects the extension for a 47-bit
+// guest address. Only data pointers retain the tag byte.
+inline uint64_t stripAuth(uint64_t value, bool data) {
+    constexpr uint64_t addressMask = (1ull << 47) - 1;
+    constexpr uint64_t tagMask = 0xff00000000000000ull;
+    auto keep = addressMask | (data ? tagMask : 0);
+    return (value & keep) | ((value & (1ull << 55)) ? ~keep : 0);
+}
+
 // x86sim/dynarmic fa4b9619 lists these encodings in frontend/A64/decoder/a64.inc
 // but leaves them unimplemented. Use the same per-process signer as the loader.
 // The supplied PC is the address of the instruction, including for HINT aliases.
@@ -22,18 +31,11 @@ inline bool executeAuth(Signer& auth, uint32_t insn, uint64_t* x, uint64_t& sp,
                                : auth.sign(reg(r), key, modifier));
     };
 
-    // Match UnicornAuth's TCR_EL1. Bit 55 selects the extension for a
-    // 47-bit guest address. Only data pointers retain the tag byte.
     constexpr uint64_t addressMask = (1ull << 47) - 1;
     constexpr uint64_t tagMask = 0xff00000000000000ull;
-    auto strip = [&](unsigned r, bool data) {
-        auto value = reg(r);
-        auto keep = addressMask | (data ? tagMask : 0);
-        return store(r, (value & keep) | ((value & (1ull << 55)) ? ~keep : 0));
-    };
     if ((insn & 0xfffff01f) == 0xd503201f) {
         unsigned hint = (insn >> 5) & 127;
-        if (hint == 7) return strip(30, false); // XPACLRI
+        if (hint == 7) return store(30, stripAuth(x[30], false)); // XPACLRI
         if (hint >= 8 && hint <= 14 && !(hint & 1)) // PAC/AUT I{A,B}1716
             return transform(17, (hint >> 1) & 1, x[16], hint & 4);
         if (hint >= 24 && hint <= 31) // PAC/AUT I{A,B}{Z,SP}
@@ -48,7 +50,7 @@ inline bool executeAuth(Signer& auth, uint32_t insn, uint64_t* x, uint64_t& sp,
         return transform(rd, op & 3, (op & 8) ? 0 : base(rn), op & 4);
     }
     if ((insn & 0xfffffbe0) == 0xdac143e0) // XPACI, XPACD
-        return strip(rd, insn & (1u << 10));
+        return store(rd, stripAuth(reg(rd), insn & (1u << 10)));
 
     auto branch = [&](uint64_t value, uint64_t modifier, bool link) {
         auto target = auth.authenticate(value, (insn >> 10) & 1, modifier);

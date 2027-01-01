@@ -1,8 +1,8 @@
 # Should iNT adopt a dedicated AArch64 to x64 recompiler?
 
-**Keep the current x64 iOS engine as the default. Test hot code and ARM64e exits before committing to a replacement.** The existing Dynarmic probe executes some tight vector loops much faster than the patched Unicorn engine. It loses on both end-to-end application tests. Extending the probe's page table makes ordinary stack loads competitive but leaves most of the gap intact.
+**Keep Unicorn as the default and prioritize the WSM fork for the next experiment.** With JIT authentication callbacks and stack coverage, TapLamp took 4.00 s on the fork, 8.73 s on the original Dynarmic probe and 3.27 s on patched Unicorn. The fork closed most of the gap. Foundation still took nearly twice as long as Unicorn. The [six-host study](#six-way-comparison-with-the-wsm-fork) below supersedes the earlier application comparison for backend selection.
 
-The practical decision for WSApple is where to spend the next engineering effort. For games and software compositing, start with the instructions and branches that dominate repeated frames. For UIKit startup, reduce whole-CPU handoffs on authenticated calls and measure first-visit compilation separately. A new universal backend would put both risks on the critical path at once.
+For games and software compositing, start with the instructions and branches that dominate repeated frames. For UIKit startup, test a permission-aware fast path for read-only pages and measure first-visit compilation separately.
 
 ## What we already have
 
@@ -10,7 +10,69 @@ The practical decision for WSApple is where to spend the next engineering effort
 - [WSM](../engines/dynarmic/mod.rs) uses Dynarmic for macOS on x64. The [experimental iOS host](../iNT/tools/wsm/README.md) already connects it to iNT's loader and Darwin process model. It has its own [tick accounting](../iNT/tools/wsm/ticks.ps1), [bridge](../iNT/tools/wsm/bridge.rs) and 512 MiB code reservation. WSM's ordinary configuration selects 64 MiB. The two hosts have different VM and event paths. Results compare complete integrations.
 - In this study, ARM64 is the guest ISA. [Native execution on Windows ARM64](../iNT/src/execution/dispatch.hpp) addresses a separate machine and eligibility policy. All results below are for Windows x64.
 
-## Application results
+## Six-way comparison with the WSM fork
+
+[WSM b054a4d](https://github.com/teamCreating/wsm/tree/b054a4d59f398e1c2b21d7d4a3ecb19167c84c9d/vendor) pins [yushu789/dynarmic f731984](https://github.com/yushu789/dynarmic/commit/f73198472ce627e58ede463caaacba3558f4741c). We used the gitlink in that revision and verified the [archive](../iNT/tools/wsm/fork.ps1) by SHA-256. The six bundled dependencies match the original [source lock](../tools/wsm/sources.lock). All runs use iNT's loader, VM, Darwin process and scheduler. WSM's macOS runtime and separate VM optimizations are outside this comparison.
+
+**Times in milliseconds, lower is better.** Each application cell is the median of six launches. Each loop cell uses 12 processes. All six hosts ran in the same series with affinity mask 64. [Raw results](ios-arm64-wsm-fork.csv) contain all 864 observations. Every TapLamp run produced both expected callbacks and byte-identical RGB output. The application timers include startup and exit. They do not measure frame rate.
+
+| Workload | A · Unicorn | B · Original 35 | C · Original 37 | D · WSM 35 | E · WSM 35 + PAC callback | F · WSM 37 + PAC callback |
+|---|---:|---:|---:|---:|---:|---:|
+| Foundation | 267.7 | 865.1 | 816.7 | 682.4 | 571.3 | 528.4 |
+| TapLamp | 3,274.9 | 8,727.2 | 8,135.0 | 7,143.1 | 4,630.0 | 3,997.1 |
+| 4,096 branch pairs, first visit | 3.822 | 15.215 | 15.087 | 8.522 | 8.258 | 8.271 |
+| Same code, second visit | 0.068 | 0.138 | 0.151 | 0.069 | 0.059 | 0.060 |
+| Integer sum | 2.755 | 1.449 | 1.716 | 1.519 | 1.941 | 2.252 |
+| Indirect call and return | 12.327 | 6.328 | 6.618 | 6.463 | 6.635 | 6.505 |
+| Writable global load | 3.441 | 3.435 | 3.447 | 3.396 | 3.463 | 3.355 |
+| Read-only load | 3.391 | 43.843 | 42.114 | 41.406 | 42.708 | 41.867 |
+| Main stack load | 3.330 | 42.872 | 3.378 | 41.968 | 42.115 | 3.665 |
+| NEON UXTL and UMLAL | 7.032 | 3.361 | 3.517 | 3.530 | 3.516 | 3.485 |
+| FMLA.4S, IXC clear | 116.321 | 4.968 | 4.984 | 4.999 | 4.983 | 4.898 |
+| FMLA.4S, IXC set | 13.292 | 4.990 | 4.971 | 5.083 | 4.960 | 5.225 |
+| Darwin getpid | 9.876 | 13.173 | 14.701 | 14.060 | 13.335 | 13.116 |
+
+The numbers 35 and 37 denote the inline page table's address width. B and C use x86sim/dynarmic `fa4b961`. D, E and F use the WSM fork. B, C and D return to the iNT instruction handler for pointer authentication. E and F use the fork's [JIT callback](https://github.com/yushu789/dynarmic/blob/f73198472ce627e58ede463caaacba3558f4741c/src/dynarmic/interface/A64/config.h) with the same [per-process signer](../iNT/src/execution/unicorn_auth.hpp) for register operations, hints, indirect branches and returns. They retain the [iNT fallback](../iNT/src/execution/pauth.hpp) for authenticated loads because the [fork's LDRA translation](https://github.com/yushu789/dynarmic/blob/f73198472ce627e58ede463caaacba3558f4741c/src/dynarmic/frontend/A64/translate/impl/load_store_register_immediate.cpp) uses a zero modifier where this iOS host uses SP. CASP retains the original iNT handler.
+
+### What changed the application result?
+
+- **Switching the backend revision, B to D**, cut TapLamp by 1.584 s (18.2%) and Foundation by 183 ms (21.1%). The first traversal of the branch stream fell from 15.22 to 8.52 ms. That supports investigating translation cost. It cannot allocate a fraction of the application improvement to the compiler.
+- **Using the fork's PAC callback, D to E**, cut another 2.513 s (35.2%) and 111 ms (16.3%). This was the largest TapLamp change. The JIT still calls the signer. It can continue the block without the outer dispatcher saving and restoring the entire guest for each operation.
+- **Covering the high stack, E to F**, saved 633 ms (13.7%) and 43 ms (7.5%). Stack loads fell from 42.12 to 3.67 ms at an extra 48 MiB of table commit per VM. Read-only loads still cost 41.87 ms against 3.39 ms on A. Each percentage uses its own starting median.
+- **For the complete change**, F used 54.2% less time on TapLamp and 38.9% less on Foundation than B. At equal 37-bit width, F saved 50.9% and 35.3% relative to C. A still won all six rounds on each application. F needed 722 ms more than A on TapLamp (+22.1%) and 261 ms more on Foundation (+97.4%). Even the quickest F launch of TapLamp (3.827 s) took longer than the slowest A launch (3.579 s).
+
+B to D and D to E won in every round of both workloads. E to F won six of six on TapLamp and five of six on Foundation. Each round has one observation per host. The design separates the choices along this path. It does not estimate the interaction between table width and callbacks for a fork with callbacks disabled at 37 bits. Differences between runs of the same microkernel can be substantial. The integer loop contains no pointer authentication, so its variation across D, E and F is a useful warning against attributing every difference to one feature.
+
+### Did the JIT still ask iNT to authenticate pointers?
+
+Yes. In [separate instrumented launches](ios-arm64-wsm-counts.csv), D entered `probe_resume` 14,125,014 times on TapLamp. E entered it 19,837 times (99.86% fewer) and made 14,051,866 direct authentication callbacks. All 354 remaining undefined-instruction exits in E were authenticated loads. F had 19,841 resumes, 14,058,336 direct callbacks and 354 authenticated loads. Foundation fell from 599,525 resumes on D to 1,515 on E. These are event counts from one launch each. The timing builds had no counters.
+
+**Next experiment.** F made 11,392,288 data callbacks on TapLamp. Of those, 10,227,446 (89.8%) were untagged reads from low pages with read-only permissions. [WSM's VM](https://github.com/teamCreating/wsm/blob/b054a4d59f398e1c2b21d7d4a3ecb19167c84c9d/src/vm.rs#L1841-L1863) and [its wrapper](https://github.com/teamCreating/wsm/blob/b054a4d59f398e1c2b21d7d4a3ecb19167c84c9d/crates/wsm-dynarmic-sys/cpp/wsm_dynarmic.cpp#L237-L245) cooperate to mark eligible read views. Simply linking the fork does not supply those entries in iNT. To close the 722 ms gap through this category alone would require net savings of about 71 ns per callback at that count. The microbenchmark difference between F's read-only and writable loads is about 19 ns per iteration. At that rate the saving would be about 197 ms, subject to different locality and callback costs in UIKit. Measure the real path before expecting parity. Retain checked stores and atomic operations, COW, changing page permissions, view lifetime, invalidation and dynamic commpage reads.
+
+### Reproduce the six-host series
+
+The inputs and platform match the [original study](#reproduction-and-scope). A, B and C are the original binaries, retimed alongside D, E and F. D uses B's executable and the fork DLL. E and F share an executable with a per-guest callback. The [build options](../iNT/tools/wsm/build.ps1) use distinct caches. [iNT's budget and fault handling](../iNT/tools/wsm/ticks.ps1) need the fork's biased register offsets and templated CAS slow paths. Applying the old offsets failed two atomic restart and operand tests. The corrected versions passed the ten original Rust checks on all three builds. Offline checks covered valid and damaged authenticated returns, tagged data pointers, FP16, interruption and memory behavior. Additional Application Mode checks covered system libraries, threading and full TapLamp pixels.
+
+SHA-256 prefixes for the timed builds are D DLL `C2C87B372B0A0098`, E DLL `E0513973B1F81496`, F DLL `45BBB7C0583AF7E9`, E/F executable `427D9D21C2A766B3`. After timing, the adapter gained an explicit fatal path for a failed signer callback and a regression test. This path is distinct from normal authentication results and was never needed in the successful runs.
+
+Build the original probe and the [kernel guest](#reproduction-and-scope) first. Build C and F in a separate copy with only the VM constant changed to 37 bits. Use the original probe for C and `-JitAuth` for F. Set `$wide` to the other copy's `iNT/.cache` directory and `$sysroot` to the local application sysroot. Run in a fresh PowerShell 7 process on a machine with logical CPU 6 available.
+
+```powershell
+pwsh -NoProfile -File iNT/tools/wsm/build.ps1 -WsmFork
+pwsh -NoProfile -File iNT/tools/wsm/build.ps1 -JitAuth
+$py = 'iNT/.venv/Scripts/python.exe'
+$hosts = @('--variant', "$wide/wsm-probe/probe.exe",
+           '--variant', 'iNT/.cache/wsm-fork/probe.exe',
+           '--variant', 'iNT/.cache/wsm-jit-auth/probe.exe',
+           '--variant', "$wide/wsm-jit-auth/probe.exe")
+[Diagnostics.Process]::GetCurrentProcess().ProcessorAffinity = 64
+& $py -B iNT/tools/wsm/benchmark.py @hosts --sysroot $sysroot > apps.csv
+& $py -B iNT/tools/wsm/benchmark.py @hosts --kernels iNT/build/wsm-kernels --blocks 2 > kernels.csv
+```
+
+The [runner](../iNT/tools/wsm/benchmark.py) uses ABFCED, BCADFE, CDBEAF, DECFBA, EFDACB, FAEBDC. Each host occupies each position once per block. Every ordered pair occurs once inside the six rows. The combined CSV adds the series label. For diagnostics, use the original count procedure below and increment `auth_callback` once at entry to the fork's callback. Keep these runs separate from timings. All six binaries were tested as Application Mode hosts. No new Windows 10, game or System Mode run is included.
+
+## Earlier three-host application results
 
 The primary series used all six orders of three hosts on one logical CPU. Each value is the median of six separate launches on the same 24C69 application sysroot. A is patched Unicorn. B is the pinned Dynarmic probe. C uses the same probe executable with a larger direct page table. All Foundation runs produced the expected UTF-8 output. All TapLamp runs reported both the scene connection and button callback and produced the same final 360 × 780 RGB image.
 
@@ -73,7 +135,7 @@ In B, the six groups account for **99.35% of resume events**. Their time share r
 
 [The iOS bridge](../iNT/tools/wsm/bridge.rs) and [probe loop](../iNT/tools/wsm/probe.cpp) handle these events outside generated code. Each normal slice enters through `prepare_execution` and leaves through `finish` in [DynarmicCpu](../engines/dynarmic/mod.rs). [Bulk vector transfers](../iNT/tools/wsm/vectors.ps1) still move 32 × 16 bytes each way. Saving 100 ns on each of 14.46 million events would save about 1.45 s if the event count stayed constant. This is a sensitivity calculation. To close the whole gap, translation, memory and other costs also need direct measurement.
 
-The next probe should keep the CPU state resident for common authenticated operations and call the **same** [iOS authentication implementation](../iNT/src/execution/pauth.hpp). Start with a register operation, then measure returns. Verify all side effects, failures and the exact resume PC against the existing host. WSM's [macOS instruction policy](../engines/dynarmic/arm64e.rs) has different semantics. Never omit authentication, duplicate a side effect on fallback or restart the application on another backend.
+The follow-up in E and F keeps state resident for common authenticated operations while retaining the [iOS policy](../iNT/src/execution/pauth.hpp). WSM's [macOS instruction policy](../engines/dynarmic/arm64e.rs) has different semantics. Further coverage should check all side effects, failures and the exact resume PC. Never omit authentication, duplicate a side effect on fallback or restart the application on another backend.
 
 ## How much could this help a game?
 
@@ -103,13 +165,13 @@ Keep a complete switch at P3. Move profiling and a limited hot-block experiment 
 
 | Option | Potential benefit | Main cost | Recommendation |
 |---|---|---|---|
-| Specialize existing Unicorn code generation | Keep the current loader, scheduler, faults and code cache while improving measured loops | More upstream patch maintenance, limited block-wide register reuse | First choice for the next application performance change |
-| Improve the separate Dynarmic host | Test an existing optimizer and reuse the WSM investment | Authentication exits, memory slow paths, first-visit cost and semantic coverage | Keep as a challenger and differential test host |
+| Specialize existing Unicorn code generation | Keep the current loader, scheduler, faults and code cache while improving measured loops | More upstream patch maintenance, limited block-wide register reuse | First choice for changes in the default engine |
+| Improve the WSM fork probe | Retain the measured benefit from direct PAC callbacks | Memory slow paths, first-visit cost and semantic coverage | Test checked read-only views next |
 | Recompile selected hot regions | Amortize a more expensive optimizer over repeated frames | State maps, interruptible exits, code invalidation and crossings between engines | Prototype only after measuring stable regions |
 | Write a new A64 decoder, optimizer and x64 emitter | Full control over generated code | Duplicates instruction coverage and verification work before any application gain | Defer |
 
 1. **Measure where time is going.** Record time per exit category, generated bytes, cold and repeated translation, TLB misses and callback traffic. In Unity, separate menu transitions from sustained play. In UIKit, separate launch, first callback and settled paint. Keep logging out of timing runs. For Subway Surf, attribute scheduler work and Mach traps before setting an FPS expectation.
-2. **Run two small independent experiments.** In the probe, measure the cost of a register-only authenticated operation with resident state, then test a permission-aware read path. In Unicorn, try keeping consecutive widening or FMA operations in x64 vector registers across a hot basic block. Compare with the same guest values and FP flags. A selective optimizer must earn back compilation and state-transfer costs. If saving 5 ns per visit costs 20 μs to compile, at least 4,000 visits are needed before net savings. These are illustrative inputs. [HQEMU research](https://www.computer.org/csdl/journal/td/2014/03/ttd2014030622/13rRUxYIN3S) supports measuring translation overhead separately from code quality. Its x86 benchmarks do not predict WSApple performance.
+2. **Run two small independent experiments.** In the fork probe, add a permission-aware read path while holding the table width and callback policy constant. In Unicorn, try keeping consecutive widening or FMA operations in x64 vector registers across a hot basic block. Compare with the same guest values and FP flags. A selective optimizer must earn back compilation and state-transfer costs. If saving 5 ns per visit costs 20 μs to compile, at least 4,000 visits are needed before net savings. These are illustrative inputs. [HQEMU research](https://www.computer.org/csdl/journal/td/2014/03/ttd2014030622/13rRUxYIN3S) supports measuring translation overhead separately from code quality. Its x86 benchmarks do not predict WSApple performance.
 3. **Keep a single owner for guest state.** Choose the host before launch. For any later hot-region design, start with register-only blocks, end at unsupported operations and resume at a precise guest PC. Check signal and instruction budgets, executable-page revisions and FP state. Test self-modifying code, permission revocation, aliases, atomic ordering and fault restart before extending to memory. The [probe's CASP handling](../iNT/tools/wsm/bridge.rs) serializes within one guest CPU and does not establish cross-process atomicity.
 4. **Use application outcomes to decide.** For a broader trial, I would require two representative workloads to show at least 15% lower p95 frame or interaction time over 10 or more randomized pairs, with matched images and events, no functional failures and no more than 5% regression in launch time or peak commit. Measure identical-host variation first and increase the sample if that variation obscures the effect. These are proposed engineering thresholds. None has been met by this study. Keep system acceptance separate.
 
