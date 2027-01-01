@@ -118,7 +118,7 @@ bool backingMatches(const uint8_t* pixels, Color color) {
     return true;
 }
 
-std::vector<uint8_t> surfaceDictionary() {
+std::vector<uint8_t> surfaceDictionary(uint32_t w = width, uint32_t h = height, uint32_t pitch = stride) {
     std::vector<uint32_t> words{0xd3, 0x81000006};
     const auto key = [&](std::string_view name) {
         const uint32_t length = uint32_t(name.size() + 1);
@@ -132,11 +132,11 @@ std::vector<uint8_t> surfaceDictionary() {
         words.push_back(number);
         words.push_back(0);
     };
-    key("IOSurfaceWidth"); value(width);
-    key("IOSurfaceHeight"); value(height);
-    key("IOSurfaceBytesPerRow"); value(stride);
+    key("IOSurfaceWidth"); value(w);
+    key("IOSurfaceHeight"); value(h);
+    key("IOSurfaceBytesPerRow"); value(pitch);
     key("IOSurfacePixelFormat"); value(iuwp::surfaceBGRA);
-    key("IOSurfaceAllocSize"); value(allocation);
+    key("IOSurfaceAllocSize"); value(pitch * h);
     key("IOSurfaceBytesPerElement"); value(4, true);
     std::vector<uint8_t> bytes(words.size() * sizeof(uint32_t));
     std::memcpy(bytes.data(), words.data(), bytes.size());
@@ -455,11 +455,70 @@ bool testDrawable() {
     return true;
 }
 
+// WebKit reuses a padded tile across commits. A reader can keep both the
+// mapped IOSurfaceGetSeed word and a GPU view without opening a new port.
+bool testPaddedTile(gpu::Worker& worker) {
+    using Store = iuwp::IOSurfaceStore;
+    constexpr uint32_t w = 1170, h = 2097, pitch = 4736, row = 4 * w;
+    Guest producer, relay, consumer;
+    Store src, via, dst;
+    auto ids = std::make_shared<uint32_t>(0);
+    for (auto store : {&src, &via, &dst}) store->setSessionCounter(ids);
+    src.enableMetal(std::make_shared<gpu::Client>(worker.channel));
+    dst.enableMetal(std::make_shared<gpu::Client>(worker.channel));
+    Store::Output desc{};
+    CHECK(!src.create(producer, surfaceDictionary(w, h, pitch), desc));
+    auto id = Store::id(desc);
+    auto pixels = producer.mappedPixels(descriptorAddress(desc));
+    CHECK(pixels);
+    std::memset(pixels, 0xa5, pitch * h);
+    const auto writer = src.gpuCommand(IuwpSurfaceAttachment, id, 0, {}, w, h, {});
+    CHECK(writer);
+    std::shared_ptr<Store::Shared> port;
+    CHECK(!src.publish(id, port));
+    CHECK(!via.fromPort(relay, port, desc) && Store::id(desc) == id);
+    CHECK(!via.publish(id, port));
+    CHECK(!dst.fromPort(consumer, port, desc) && Store::id(desc) == id);
+    CHECK(!via.release(relay, id));
+    uint64_t status;
+    std::memcpy(&status, desc.data() + 8, sizeof status);
+    auto state = consumer.mappedPixels(status);
+    CHECK(state);
+    auto seed = [&] {
+        uint32_t value;
+        std::memcpy(&value, state + 12, sizeof value);
+        return value;
+    };
+    auto reader = dst.gpuCommand(IuwpSurfaceAttachment, id, IUWP_GPU_SURFACE_SRGB, {}, w, h, {});
+    CHECK(reader && seed() == 1);
+    std::vector<uint8_t> data(row * h), result(row * h);
+    for (size_t i = 0; i < data.size(); ++i) data[i] = uint8_t(i + i / row);
+    CHECK(src.gpuCommand(IuwpWriteAspect, writer, 0, {}, w, h, data));
+    CHECK(dst.gpuCommand(IuwpReadAspect, reader, 0, {}, w, h, result));
+    CHECK(bytesMatch(result, data));
+    CHECK(!src.publish(id, port));
+    for (uint32_t y = 0; y < h; ++y) {
+        CHECK(!std::memcmp(pixels + y * pitch, data.data() + y * row, row));
+        for (uint32_t x = row; x < pitch; ++x) CHECK(pixels[y * pitch + x] == 0xa5);
+    }
+    CHECK(seed() == 2);
+    CHECK(clearResident(src, writer, {1, 1, 1, 1}));
+    CHECK(seed() == 3);
+    CHECK(dst.gpuCommand(IuwpReadAspect, reader, 0, {}, w, h, result));
+    CHECK(std::ranges::all_of(result, [](uint8_t v) { return v == 255; }));
+    CHECK(!src.gpuCommand(IuwpDrawResident, writer, 2, {}, 0, 0, {}));
+    CHECK(seed() == 3);
+    CHECK(src.gpuCommand(IuwpRelease, writer, 0, {}, 0, 0, {}));
+    CHECK(dst.gpuCommand(IuwpRelease, reader, 0, {}, 0, 0, {}));
+    return true;
+}
+
 bool runTest() {
     CHECK(testDrawable());
     gpu::Worker worker;
     CHECK(worker.channel->box().luid != 0);
     worker.channel->box().scanout = true;
+    CHECK(testPaddedTile(worker));
 
     auto firstClient = std::make_shared<gpu::Client>(worker.channel);
     auto secondClient = std::make_shared<gpu::Client>(worker.channel);
@@ -570,7 +629,8 @@ bool runTest() {
     CHECK(!firstStore.gpuCommand(IuwpRelease, scratch, 0, {}, 0, 0, {}));
     CHECK(bytesMatch({firstStore.view(firstId)->backing.get(), pixelBytes}, initial));
     CHECK(firstStore.trap(firstGuest, 2, firstId, 0, seedOutA) == 0);
-    CHECK(firstGuest.seed(seedOutA) == 1);
+    uint32_t generation = 2; // Initial contents followed by the first resident clear.
+    CHECK(firstGuest.seed(seedOutA) == generation);
     CHECK(backingMatches(firstPixels, redColor));
     CHECK(!firstStore.view(firstId)->displayable);
     CHECK(!secondStore.view(secondId)->displayable);
@@ -588,7 +648,8 @@ bool runTest() {
     CHECK(!firstStore.publish(firstId, published) && published == firstBacking);
     CHECK(!firstStore.view(firstId)->displayable);
     CHECK(firstStore.trap(firstGuest, 3, firstId, 0, seedOutB) == 0);
-    CHECK(firstGuest.seed(seedOutB) == 2);
+    ++generation; // CPU write unlock.
+    CHECK(firstGuest.seed(seedOutB) == generation);
     CHECK(firstStore.view(firstId)->displayable);
     CHECK(readResident(secondStore, secondObject, gpuPixels));
     CHECK(bytesMatch(gpuPixels, cpu));
@@ -600,10 +661,11 @@ bool runTest() {
     CHECK(clearResident(secondStore, secondObject, greenColor));
     CHECK(bytesMatch({firstStore.view(firstId)->backing.get(), pixelBytes}, cpu));
     CHECK(firstStore.trap(firstGuest, 2, firstId, 0, seedOutA) == 0);
-    CHECK(firstGuest.seed(seedOutA) == 2);
+    ++generation; // Second client's clear.
+    CHECK(firstGuest.seed(seedOutA) == generation);
     CHECK(backingMatches(firstPixels, greenColor));
     CHECK(firstStore.trap(firstGuest, 3, firstId, 1, seedOutB) == 0);
-    CHECK(firstGuest.seed(seedOutB) == 2); // Option bit 1 skips upload and seed advance.
+    CHECK(firstGuest.seed(seedOutB) == generation); // Read-only unlock.
 
     // scanoutTicket is an immutable GPU snapshot. The live backing is changed
     // after ticket creation, while BootPanel carries and Worker.take redeems it.
@@ -703,10 +765,12 @@ bool runTest() {
     // first redeemed snapshot. A final explicit CPU lock/upload reconciles the
     // live backing and seed.
     CHECK(firstStore.trap(firstGuest, 2, firstId, 0, seedOutA) == 0);
-    CHECK(firstGuest.seed(seedOutA) == 2);
+    generation += 2; // Magenta and red draws, independent of ticket redemption.
+    CHECK(firstGuest.seed(seedOutA) == generation);
     CHECK(backingMatches(firstPixels, redColor));
     CHECK(firstStore.trap(firstGuest, 3, firstId, 0, seedOutB) == 0);
-    CHECK(firstGuest.seed(seedOutB) == 3);
+    ++generation;
+    CHECK(firstGuest.seed(seedOutB) == generation);
     CHECK(readResident(secondStore, secondObject, gpuPixels));
     CHECK(pixelsMatch(gpuPixels, redColor));
     CHECK(!secondStore.gpuCommand(IuwpSurfaceAttachment, secondId, 82, {}, width, height, {}));

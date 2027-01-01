@@ -1861,9 +1861,11 @@ static int mobileFramebuffer() {
     CHECK(!surfaceTrap(3, source) && !bind(source, 16) && !binds);
     CHECK(bind(source) == 42 && bind(source) == 42 && binds == 1 && uploads == 1 && resident == expected);
     CHECK(drop() && !releases && draw() && draws == 1 && !reads);
-    CHECK(!surfaceTrap(2, source, 1) && reads == 1 && !draw() && draws == 1);
+    CHECK(!surfaceTrap(2, source, 1, buffer) && msg[buffer / 4] == 3);
+    CHECK(reads == 1 && !draw() && draws == 1);
     CHECK(checkDraw());
-    CHECK(!surfaceTrap(3, source, 1) && uploads == 1 && !surfaceTrap(2, source) && reads == 1);
+    CHECK(!surfaceTrap(3, source, 1, buffer) && msg[buffer / 4] == 3);
+    CHECK(uploads == 1 && !surfaceTrap(2, source) && reads == 1);
     pixelsIn[64] ^= 1;
     guarded[64] ^= 1;
     CHECK(!surfaceTrap(3, source) && uploads == 2 && resident.front() == guarded[64]);

@@ -69,6 +69,13 @@ private:
         IOSurfaceValues values{};
     };
     static_assert(sizeof(Header) <= page);
+    // IOSurfaceGetSeed reads this aligned word directly, even in a task
+    // that never locks the surface again. Publish a completed GPU write
+    // before releasing the backing lock. Transfers just mirror that write.
+    static constexpr size_t seedOffset = 12;
+    static void gpuWrite(void* state) {
+        InterlockedIncrement(reinterpret_cast<LONG*>(static_cast<uint8_t*>(state) + seedOffset));
+    }
     static const Header* checked(const std::shared_ptr<void>& view, uint32_t length) {
         if (!view || uintptr_t(view.get()) % alignof(Header) || length < 3 * page ||
             length > maxShared || length % page) return nullptr;
@@ -373,7 +380,10 @@ public:
                 if (b & IUWP_GPU_CONTINUE_PASS) return 0;
             } else if (b || w != p.width || h != p.height) return 0;
             auto result = submit(op, a, b, data, w, h, pixels);
-            if (result && op != IuwpReadAspect) t.dirty = true;
+            if (result && op != IuwpReadAspect) {
+                t.dirty = true;
+                gpuWrite(entry->second.state.get());
+            }
             return result;
         }
         return submit(op, a, b, data, w, h, pixels);
@@ -413,7 +423,10 @@ public:
             SurfaceLock lock(*it->second);
             if (!lock.h) return 0;
             auto result = graphics->command(q, data, pixels).result;
-            if (result && op != IuwpReadAspect) lock.h->gpuDirty = true;
+            if (result && op != IuwpReadAspect) {
+                lock.h->gpuDirty = true;
+                gpuWrite(reinterpret_cast<uint8_t*>(lock.h) + page);
+            }
             return result;
         }
         auto result = graphics->command(q, data, pixels).result;
@@ -471,7 +484,7 @@ public:
                 }
             }
             put(e.state.get(), 0, e.shared ? e.header()->serial : traceBase + n);
-            put(e.state.get(), 12, 1u);
+            put(e.state.get(), seedOffset, 1u);
             put(e.state.get(), 45, uint8_t(1));
             return mapEntry(guest, n, e, out);
         }
@@ -848,7 +861,7 @@ public:
                 return busy;
             }
             uint32_t seed;
-            std::memcpy(&seed, state + 12, sizeof seed);
+            std::memcpy(&seed, state + seedOffset, sizeof seed);
             if (index == 3 && !(options & 1)) ++seed;
             if (seedOut) {
                 uint32_t error = unsupported;
@@ -860,7 +873,7 @@ public:
                 }
             }
             if (index == 3 && !(options & 1) && !transfer(e, true)) return busy;
-            put(state, 12, seed);
+            if (index == 3 && !(options & 1)) put(state, seedOffset, seed);
             if (index == 2) e.writer = !(options & 1);
             if (index == 3) e.unlock();
             return 0;
