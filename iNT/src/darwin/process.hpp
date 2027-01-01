@@ -380,11 +380,30 @@ class Process {
     // stable. Invalidate before erasing and never cache permission bits.
     using PageNode = decltype(pages)::value_type;
     std::array<PageNode*, 4096> recentPages{};
+    // Retain displaced nodes for alternating TLB refills. Keep ordinary
+    // syscall copies on the original single-lookup path.
+    // The secondary index uses the original page number, not the primary hash.
+    std::array<PageNode*, 64> displacedPages{};
+    PageNode*& displacedPage(uint64_t base) {
+        return displacedPages[(base / kPage) % displacedPages.size()];
+    }
     PageNode*& recentPage(uint64_t base) {
         // Fold the next page-index digits into the slot so that pages
         // colliding in the direct-mapped CPU TLB need not evict each other here.
         const auto page = base / kPage;
         return recentPages[(page ^ (page / recentPages.size())) % recentPages.size()];
+    }
+    PageNode* cachedPage(uint64_t base) {
+        auto* node = recentPage(base);
+        if (node && node->first == base) [[likely]] return node;
+        node = displacedPage(base);
+        return node && node->first == base ? node : nullptr;
+    }
+    void rememberPage(PageNode* node) {
+        auto& slot = recentPage(node->first);
+        if (slot == node) return;
+        if (slot) displacedPage(slot->first) = slot;
+        slot = node;
     }
     // Framework pages faulted in from dyld have their own bounded backing
     // store. Loading a framework must not consume the application's heap
@@ -4342,6 +4361,8 @@ class Process {
         for (auto it = first; it != last; ++it) {
             auto& recent = recentPage(it->first);
             if (recent == &*it) recent = nullptr;
+            auto& displaced = displacedPage(it->first);
+            if (displaced == &*it) displaced = nullptr;
             if (it->second.charge == Charge::privatePage) --chargedPages;
             if (!it->second.media) continue;
             --mediaPages;
@@ -5136,16 +5157,16 @@ public:
     }
     std::optional<unsigned> pageProtection(uint64_t addr, bool reading = false, bool writing = false) {
         auto base = round_down(addr);
-        auto& recent = recentPage(base);
-        if (!recent || recent->first != base) {
+        auto* it = cachedPage(base);
+        if (!it) {
             auto found = pages.find(base);
             if (found == pages.end()) {
                 if (!(reading || writing) || !faultAnonymous(base)) return {};
                 found = pages.find(base);
             }
-            recent = &*found;
+            it = &*found;
+            rememberPage(it);
         }
-        auto* it = recent;
         if (it->second.reservedOnly && (reading || writing)) materializeAnonymous(base, it->second);
         if (reading && (it->second.prot & 1) && it->second.source) loadMedia(it->first, it->second);
         if (membership.memoryLimitMB && (it->second.prot & 2)) {
@@ -5187,7 +5208,7 @@ public:
         // The TLB fill immediately asks for the live protection. Reuse the
         // insertion position and the same stable node as subsequent refills.
         auto inserted = pages.emplace_hint(it, base, std::move(rights));
-        recentPage(base) = &*inserted;
+        rememberPage(&*inserted);
         ++cachePages;
         if (ports.trace && !(cachePages % 1024))
             std::fprintf(stderr, " resident_pages=%zu cache_pages=%zu\n",

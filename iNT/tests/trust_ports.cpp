@@ -1990,6 +1990,53 @@ static int serviceThrottleAttributes() {
     return 0;
 }
 
+static int timerAndReceive(bool measure) {
+    using Clock = std::chrono::steady_clock;
+    Guest guest;
+    iuwp::Ports app(123);
+    auto trap = [&](int number, iuwp::Args args = {}) { return app.trap(guest, number, args); };
+    auto a = trap(M_mk_timer_create_trap), b = trap(M_mk_timer_create_trap);
+    CHECK(a && b && a != b && app.nextTimer() == Clock::time_point::max());
+    const auto first = idroid::commpage::absolute_time() + 6000000000ull;
+    const auto later = first + 1000000000ull;
+    CHECK(!trap(M_mk_timer_arm_trap, {a, first}));
+    CHECK(!trap(M_mk_timer_arm_leeway_trap, {b, 0, first, 0}));
+    CHECK(app.nextTimer() == iuwp::machDeadline(first));
+    CHECK(!trap(M_mk_timer_arm_trap, {a, later}));
+    CHECK(app.nextTimer() == iuwp::machDeadline(first));
+    CHECK(!trap(M_mk_timer_cancel_trap, {b, 0}));
+    CHECK(app.nextTimer() == iuwp::machDeadline(later));
+    CHECK(!trap(M_mk_timer_arm_trap, {b, first}));
+    CHECK(app.nextTimer() == iuwp::machDeadline(first));
+    CHECK(!trap(M_mk_timer_destroy_trap, {b}));
+    CHECK(app.nextTimer() == iuwp::machDeadline(later));
+    CHECK(!trap(M_mk_timer_arm_trap, {a, 0}));
+    CHECK(app.messageReady(a) && app.nextTimer() == Clock::time_point::max());
+    CHECK(!trap(M_mach_msg_trap, {0, 2, 0, sizeof guest.words, a}));
+    app.fireTimers();
+    CHECK(!app.messageReady(a));
+    if (!measure) return 0;
+    for (unsigned i = 0; i < 64; ++i) {
+        auto timer = trap(M_mk_timer_create_trap);
+        CHECK(timer && !trap(M_mk_timer_arm_trap, {timer, first + i}));
+    }
+    ULONG64 start, end;
+    CHECK(QueryThreadCycleTime(GetCurrentThread(), &start));
+    for (unsigned i = 0; i < 100000; ++i) {
+        app.fireTimers();
+        CHECK(app.nextTimer() == iuwp::machDeadline(first));
+    }
+    CHECK(QueryThreadCycleTime(GetCurrentThread(), &end));
+    std::printf("timer_poll,100000,%llu\n", end - start);
+    CHECK(QueryThreadCycleTime(GetCurrentThread(), &start));
+    for (unsigned i = 0; i < 100000; ++i)
+        CHECK(trap(M_mach_msg_trap, {0, 0x102, 0, sizeof guest.words, a, 0}) ==
+              idroid::ipc::MACH_RCV_TIMED_OUT);
+    CHECK(QueryThreadCycleTime(GetCurrentThread(), &end));
+    std::printf("empty_receive,100000,%llu\n", end - start);
+    return 0;
+}
+
 static int localReceiveWakeups() {
     using namespace idroid::ipc;
     using Clock = std::chrono::steady_clock;
@@ -5148,6 +5195,7 @@ static int passwordContext() {
 }
 
 int main(int argc, char **argv) {
+    if (argc == 2 && std::string_view(argv[1]) == "--bench-receive") return timerAndReceive(true);
     if (argc == 3 && std::string_view(argv[1]) == "--suspension-receiver") return suspensionReceiver(argv[2]);
     if (argc == 2 && std::string_view(argv[1]) == "--suspension") return bootWorkerLifecycle() || suspensionEvents();
     if (argc == 2 && std::string_view(argv[1]) == "--boot-statuses") return bootStatuses();
@@ -5160,6 +5208,7 @@ int main(int argc, char **argv) {
     CHECK(!bootWorkerLifecycle());
     CHECK(!suspensionEvents());
     CHECK(!serviceThrottleAttributes());
+    CHECK(!timerAndReceive(false));
     CHECK(!localReceiveWakeups());
     CHECK(!localPortReferences());
     CHECK(!localSendOnceDescriptors());

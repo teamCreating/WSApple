@@ -4303,14 +4303,29 @@ static void checkShortCopies(const Image& image, Bytes bytes, bool measure) {
     require(sentinel == UINT64_MAX);
     require(!process.syscall(B_mprotect, {next, kPage, 3}).error);
     require(!clock(next - 8).error);
-    // Same direct-mapped slot, different page and rights.
-    auto alias = base + 4096 * kPage;
+    // Preserve the folded slot index while changing both page digits.
+    auto page = base / kPage;
+    auto other = page + 8192;
+    auto alias = (other ^ (((page ^ other) >> 12) & 4095)) * kPage;
     fixed = process.syscall(B_mmap, {alias, kPage, 1, 0x1002 | MAP_FIXED_, UINT64_MAX});
     require(!fixed.error && fixed.value == alias);
     require(!clock(base).error);
     fault(clock(alias));
     require(!clock(base).error);
+    require(process.pageProtection(alias) == 1 && process.pageProtection(base) == 3);
+    require(!process.syscall(B_mprotect, {alias, kPage, 3}).error);
+    require(process.pageProtection(alias) == 3 && !clock(alias).error);
+    if (measure) {
+        ULONG64 start, end;
+        require(QueryThreadCycleTime(GetCurrentThread(), &start));
+        for (unsigned i = 0; i < 100000; ++i)
+            require(process.pageProtection(i & 1 ? base : alias, true) == 3);
+        require(QueryThreadCycleTime(GetCurrentThread(), &end));
+        std::printf("conflicting_refills,100000,%llu\n", end - start);
+    }
     require(!process.syscall(B_munmap, {alias, kPage}).error);
+    require(!process.pageProtection(alias) && process.pageProtection(base) == 3);
+    fault(clock(alias));
     if (measure) {
         auto cycles = [] {
             ULONG64 value = 0;

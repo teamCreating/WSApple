@@ -273,6 +273,27 @@ class Ports {
     };
     std::map<uint32_t, std::vector<SetMember>> sets;
     std::map<uint32_t, std::optional<uint64_t>> timers;
+    // Cache guest ticks only. Session, trust and send deadlines are independent.
+    mutable std::optional<uint64_t> firstTimer;
+    mutable bool timerDirty = false;
+    std::optional<uint64_t> earliestTimer() const {
+        if (timerDirty) {
+            firstTimer.reset();
+            for (const auto& [_, tick] : timers)
+                if (tick && (!firstTimer || *tick < *firstTimer)) firstTimer = tick;
+            timerDirty = false;
+        }
+        return firstTimer;
+    }
+    void setTimer(std::optional<uint64_t>& slot, std::optional<uint64_t> tick) {
+        if (slot == tick) return;
+        if (slot && slot == firstTimer) timerDirty = true;
+        slot = tick;
+        if (tick && (!firstTimer || *tick <= *firstTimer)) {
+            firstTimer = tick;
+            timerDirty = false;
+        }
+    }
     std::map<uint32_t, uint32_t> sendOnce;
     std::map<uint32_t, uint32_t> deadNames;
     struct NameRequest { uint32_t target = 0; bool sendPossible = false, armed = false; };
@@ -1287,7 +1308,10 @@ class Ports {
             std::replace(kernel.hostPorts.begin(), kernel.hostPorts.end(), dying, 0u);
             std::replace(kernel.registered.begin(), kernel.registered.end(), dying, 0u);
             if (!services.empty()) std::erase_if(services, [&](const auto& e) { return e.second == dying; });
-            timers.erase(dying);
+            if (auto timer = timers.find(dying); timer != timers.end()) {
+                setTimer(timer->second, std::nullopt);
+                timers.erase(timer);
+            }
             auto& old = detached.mapped();
             for (auto once = sendOnce.begin(); once != sendOnce.end();) {
                 if (once->second != dying) { ++once; continue; }
@@ -2345,10 +2369,19 @@ class Ports {
     uint32_t receive(Guest& guest, const idroid::ipc::MsgArgs& m,
                      uint64_t auxBuffer = 0, uint32_t auxCapacity = 0, bool linear = false) {
         using namespace idroid::ipc;
-        auto member = readyPort(m.rcv_name);
-        if (!member) return sets.contains(m.rcv_name) ? MACH_RCV_TIMED_OUT : MACH_RCV_INVALID_NAME;
-        fetchSharedHead(member);
+        auto member = m.rcv_name;
+        if (auto set = sets.find(member); set != sets.end()) {
+            member = readyMember(set->second);
+            if (!member) return MACH_RCV_TIMED_OUT;
+        }
+        // Resolve local receives once. Shared polling may change the port table.
         auto it = ports.find(member);
+        if (it == ports.end() || it->second.transit) return MACH_RCV_INVALID_NAME;
+        if (it->second.pendingMessages && it->second.queue.empty()) {
+            pollShared(member);
+            it = ports.find(member);
+            if (it == ports.end() || it->second.transit) return MACH_RCV_INVALID_NAME;
+        }
         auto& q = it->second.queue;
         if (q.empty()) return MACH_RCV_TIMED_OUT;
         auto& envelope = q.front();
@@ -2684,17 +2717,23 @@ public:
     Clock::time_point nextTimer() const {
         auto next = awaitingService() ? std::min(sessionPoll, pendingTrust.front().deadline) : sessionPoll;
         next = std::min(next, sendPoll);
-        for (auto& [_, deadline] : timers)
-            if (deadline) next = std::min(next, machDeadline(*deadline));
+        if (auto tick = earliestTimer()) next = std::min(next, machDeadline(*tick));
         return next;
     }
     void fireTimers() {
         if (sessionPoll != Clock::time_point::max()) pollShared();
         if (awaitingService()) collectTrust();
-        if (timers.empty()) return;
+        auto first = earliestTimer();
+        if (!first) return;
         auto now = idroid::commpage::absolute_time();
+        if (*first > now) return;
+        firstTimer.reset();
         for (auto& [name, deadline] : timers) {
-            if (!deadline || *deadline > now) continue;
+            if (!deadline) continue;
+            if (*deadline > now) {
+                if (!firstTimer || *deadline < *firstTimer) firstTimer = deadline;
+                continue;
+            }
             deadline.reset();
             // mk_timer_expire_msg_t is a Mach header followed by three
             // reserved uint64_t fields. Delivery uses the normal port queue.
@@ -3476,10 +3515,10 @@ public:
             if (number == M_mk_timer_destroy_trap) destroy(name);
             else if (number == M_mk_timer_cancel_trap) {
                 auto ticks = it->second.value_or(0);
-                it->second.reset();
+                setTimer(it->second, std::nullopt);
                 if (a[1] && !guest.copyOut(a[1], &ticks, sizeof ticks)) return 5;
             } else {
-                it->second = a[number == M_mk_timer_arm_trap ? 1 : 2];
+                setTimer(it->second, a[number == M_mk_timer_arm_trap ? 1 : 2]);
                 fireTimers();
             }
             return success;
