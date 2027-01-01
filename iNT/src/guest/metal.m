@@ -517,11 +517,12 @@ TRACE_MISSING_SELECTOR
 }
 @end
 
+enum { linearTextureAlignment = 16 };
 static id bufferTexture(id buffer, MTLTextureDescriptor *desc, UInt offset, UInt row) {
     IUWPGPUBuffer *b = buffer;
     TextureLayout l = {0};
     if (!desc || !makeLayout(&l, desc) || l.type != texture2D || l.blockWidth || l.count != 1 ||
-        l.storage || b.storageMode || (l.usage & renderTarget) || (offset | row) % 16 ||
+        l.storage || b.storageMode || (l.usage & renderTarget) || (offset | row) % linearTextureAlignment ||
         offset > b.length || row < l.level[0].pitch ||
         row > (b.length - offset) / l.level[0].height) return 0;
     l.level[0].pitch = row;
@@ -1360,6 +1361,7 @@ typedef struct {
     SamplerState sampler;
 } SampleBinding;
 _Static_assert(sizeof(SampleBinding) == 80, "WSM sample binding ABI");
+enum { fragmentSlots = 16 }; // Low bits of the IuwpFragmentTextures mask.
 enum { stageSlots = 31, stageCount = 2 };
 typedef struct {
     IUWPGPUBuffer *buffer;
@@ -1421,7 +1423,7 @@ _Static_assert(sizeof(Raster) == 136, "WSM raster ABI");
 typedef struct DrawItem {
     struct DrawItem *next;
     IUWPGPUPipeline *pipeline;
-    IUWPGPUTexture *sampled[16];
+    IUWPGPUTexture *sampled[fragmentSlots];
     StageBinding *deferred;
     unsigned deferredCount;
     DrawState state;
@@ -1440,9 +1442,9 @@ _Static_assert(offsetof(DrawItem, arguments) - offsetof(DrawItem, state) == size
     _Bool storeColor, samplesSurface, temporaryStages;
     uint32_t loadAction;
     IUWPGPUPipeline *pipeline;
-    IUWPGPUTexture *textures[16];
-    IUWPGPUSampler *samplers[16];
-    uint8_t pairedSampler[16]; // one-based, from the combined CA setter
+    IUWPGPUTexture *textures[fragmentSlots];
+    IUWPGPUSampler *samplers[fragmentSlots];
+    uint8_t pairedSampler[fragmentSlots]; // one-based, from the combined CA setter
     StageBinding stages[stageCount][stageSlots];
     uint32_t active[stageCount];
     UInt stageBytes[stageCount];
@@ -1487,7 +1489,7 @@ _Static_assert(offsetof(DrawItem, arguments) - offsetof(DrawItem, state) == size
     else raster.winding = winding;
 }
 - (void)setFragmentTexture:(IUWPGPUTexture *)value atIndex:(UInt)index {
-    if (ended || index >= 16 || (value && (![value isKindOfClass:[IUWPGPUTexture class]] ||
+    if (ended || index >= fragmentSlots || (value && (![value isKindOfClass:[IUWPGPUTexture class]] ||
         value.device != device || (value.usage && !(value.usage & shaderRead))))) {
         invalid = 1;
         return;
@@ -1498,7 +1500,7 @@ _Static_assert(offsetof(DrawItem, arguments) - offsetof(DrawItem, state) == size
     GPU_TRACE(8, "fragment texture index=%lu format=%lu size=%lux%lu\n", index, value.pixelFormat, value.width, value.height);
 }
 - (void)setFragmentSamplerState:(IUWPGPUSampler *)value atIndex:(UInt)index {
-    if (ended || index >= 16 || (value && (![value isKindOfClass:[IUWPGPUSampler class]] || value.device != device))) {
+    if (ended || index >= fragmentSlots || (value && (![value isKindOfClass:[IUWPGPUSampler class]] || value.device != device))) {
         invalid = 1;
         return;
     }
@@ -1619,7 +1621,7 @@ static UInt bindingSize(StageBinding slot) {
         return;
     }
     uint32_t vs = sizes[0], fs = sizes[1];
-    SampleBinding bindings[16];
+    SampleBinding bindings[fragmentSlots];
     unsigned samples = 0;
     // Reflection lists possible accesses, not required bindings. A shader
     // may test is_null_texture before sampling. Keep nil slots absent so
@@ -2138,7 +2140,7 @@ done:
         free(item);
     }
     if (keep) {
-        for (unsigned i = 0; i < 16; ++i) { [textures[i] release]; [samplers[i] release]; }
+        for (unsigned i = 0; i < fragmentSlots; ++i) { [textures[i] release]; [samplers[i] release]; }
         [pipeline release];
         [target release];
         [depth release];
@@ -2829,10 +2831,19 @@ TRACE_MISSING_SELECTOR
     return result;
 }
 #ifdef IUWP_SYSTEM_GPU
+// The base device has no Apple hardware profile. QuartzCore caches these
+// limits and rejects oversized layers before requesting their Metal views.
+- (UInt)maxTextureWidth2D { return IUWP_GPU_MAX_DIMENSION; }
+- (UInt)maxTextureHeight2D { return IUWP_GPU_MAX_DIMENSION; }
+- (UInt)maxFragmentTextures { return fragmentSlots; }
+- (UInt)maxFragmentSamplers { return fragmentSlots; }
+- (UInt)maxColorAttachments { return 1; }
+- (UInt)iosurfaceReadOnlyTextureAlignmentBytes { return linearTextureAlignment; }
 - (UInt)minimumLinearTextureAlignmentForPixelFormat:(UInt)format {
     // All supported linear formats fit the same 16-byte buffer allocation unit.
     switch (format) {
-        case a8: case r8: case r16: case rg8: case rgba16Float: case rgba8: case bgra8: return 16;
+        case a8: case r8: case r16: case rg8: case rgba16Float: case rgba8: case bgra8: case bgra8SRGB:
+            return linearTextureAlignment;
         default: return 0;
     }
 }

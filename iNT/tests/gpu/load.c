@@ -224,6 +224,45 @@ static int checkBufferView(void *device) {
     return valid && releases == 1;
 }
 
+// QuartzCore checks the device limits before asking for a read-only
+// IOSurface texture. Exercise those selectors through the firmware runtime.
+static int checkCompositorLimits(void *device) {
+    unsigned long w = priority(device, sel_registerName("maxTextureWidth2D"));
+    unsigned long h = priority(device, sel_registerName("maxTextureHeight2D"));
+    unsigned long a = priority(device, sel_registerName("iosurfaceReadOnlyTextureAlignmentBytes"));
+    if (w < 2097 || h < 2097 || !a || 4736 % a ||
+        !priority(device, sel_registerName("maxFragmentTextures")) ||
+        !priority(device, sel_registerName("maxFragmentSamplers")) ||
+        priority(device, sel_registerName("maxColorAttachments")) != 1) return 0;
+    void *linear = sel_registerName("minimumLinearTextureAlignmentForPixelFormat:");
+    void *desc = objc_msgSend(objc_getClass("MTLTextureDescriptor"), sel_registerName("new"));
+    setPriority(desc, sel_registerName("setUsage:"), 1);
+    setPriority(desc, sel_registerName("setStorageMode:"), 0);
+    void *make = sel_registerName("newTextureWithDescriptor:");
+    void *width = sel_registerName("setWidth:"), *height = sel_registerName("setHeight:");
+    for (unsigned format = 80; format <= 81; ++format) {
+        if (alignment(device, linear, format) != a) return 0;
+        setPriority(desc, sel_registerName("setPixelFormat:"), format);
+        setPriority(desc, width, 1170);
+        setPriority(desc, height, 2097);
+        void *tile = newTexture(device, make, desc);
+        if (!tile) return 0;
+        objc_release(tile);
+    }
+    // Probe one axis at a time to stay within the allocation byte limit.
+    for (unsigned axis = 0; axis < 2; ++axis) {
+        setPriority(desc, width, axis ? 1 : w);
+        setPriority(desc, height, axis ? h : 1);
+        void *edge = newTexture(device, make, desc);
+        if (!edge) return 0;
+        objc_release(edge);
+        setPriority(desc, axis ? height : width, (axis ? h : w) + 1);
+        if (newTexture(device, make, desc)) return 0;
+    }
+    objc_release(desc);
+    return 1;
+}
+
 static int checkTextures(void *device) {
     void *desc = objc_msgSend(objc_getClass("MTLTextureDescriptor"), sel_registerName("new"));
     if (!desc) return 0;
@@ -319,6 +358,7 @@ int main(void) {
     // Class registration alone does not exercise its authenticated isa.
     void *device = objc_msgSend(cls, sel_registerName("new"));
     if (!device) return 3;
+    if (!checkCompositorLimits(device)) return 27;
     if (!checkTextures(device)) return 11;
     if (!checkBufferView(device)) return 12;
     if (!checkATX(device)) return 26;
