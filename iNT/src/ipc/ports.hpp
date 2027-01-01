@@ -2973,7 +2973,8 @@ public:
         if (it == memoryEntries.end() || !kernelSends.contains(name)) return {};
         return it->second.policy;
     }
-    void enableIOKit(bool d27ap = false) {
+    void enableIOKit(bool d27ap = false, std::shared_ptr<uint32_t> surfaceCounter = {}) {
+        if (surfaceCounter) surfaces.setSessionCounter(std::move(surfaceCounter));
         kernel.ioMain = newName();
         kernel.amfiService = newName();
         kernel.amfiClient = newName();

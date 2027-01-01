@@ -5300,7 +5300,8 @@ public:
         if (paths.bootTrust && (paths.signing.flags & codesign::bootStatusPlatform)) {
             if (paths.systemMode() && paths.bootTrust->matchesSystemLaunchProfile())
                 hardware = Sysctls::Hardware::d27ap;
-            ports.enableIOKit(hardware == Sysctls::Hardware::d27ap);
+            ports.enableIOKit(hardware == Sysctls::Hardware::d27ap,
+                              children ? children->surfaceCounter() : nullptr);
             ports.kernel.trustedCodeHash = [trust = paths.bootTrust](Bytes bytes) {
                 codesign::CdHash hash{};
                 if (bytes.size() != hash.size()) return false;

@@ -206,6 +206,20 @@ private:
         return true;
     }
     uint32_t last = 0;
+    // iDroid assigns a single ID per backing. The shared counter only
+    // allocates names. Each task still requires its own imported lease.
+    std::shared_ptr<uint32_t> sessionCounter;
+    static constexpr uint64_t traceBase = 0x100001000ull;
+    uint32_t allocateId() {
+        if (!sessionCounter) return last == UINT32_MAX ? 0 : ++last;
+        static_assert(std::atomic_ref<uint32_t>::is_always_lock_free);
+        std::atomic_ref counter(*sessionCounter);
+        auto current = counter.load();
+        while (current != UINT32_MAX) {
+            if (counter.compare_exchange_weak(current, current + 1)) return current + 1;
+        }
+        return 0;
+    }
     bool retired = false;
     // Include page padding and state. A remap or a display lease can keep
     // storage charged after the last client reference is gone.
@@ -248,7 +262,7 @@ private:
         put(out.data(), 0x48, p.format);
         put(out.data(), 0x60, 0x01010000u | p.bytesPerElement);
         put(out.data(), 0x64, p.cacheMode);
-        put(out.data(), 0x78, e.shared ? e.header()->serial : 0x100001000ull + n);
+        put(out.data(), 0x78, e.shared ? e.header()->serial : traceBase + n);
         if (biPlanar(p.format)) {
             put(out.data(), 0x58, 2u);
             const auto& s = e.storage;
@@ -301,6 +315,7 @@ private:
     }
 public:
     IOSurfaceStore() = default;
+    void setSessionCounter(std::shared_ptr<uint32_t> counter) { sessionCounter = std::move(counter); }
     IOSurfaceStore(const IOSurfaceStore&) = delete;
     IOSurfaceStore& operator=(const IOSurfaceStore&) = delete;
 
@@ -426,9 +441,10 @@ public:
             auto p = ioSurfaceLayout(serialized, &storage);
             if (!p || capacity < (biPlanar(p->format) ? sizeof(Output) : singleSize)) return bad;
             const auto size = (p->allocSize + page - 1) & ~(page - 1);
-            if (last == UINT32_MAX || entries.size() >= 256 ||
+            if (entries.size() >= 256 ||
                 size + page > maxBytes - charged->load()) return noMemory;
-            const auto n = ++last;
+            const auto n = allocateId();
+            if (!n || entries.contains(n)) return noMemory;
             auto& e = entries[n];
             e.storage = storage;
             if constexpr (requires(uint64_t& a) { guest.sharedSurface(a, size); }) {
@@ -438,7 +454,8 @@ public:
                     auto view = guest.sharedSurface(address, length);
                     if (view && address && !(uintptr_t(view.get()) % alignof(Header))) {
                         std::memset(view.get(), 0, length);
-                        new (view.get()) Header{magic, GetCurrentProcessId(), ++serial, *p, 0, creatorTime()};
+                        auto identity = sessionCounter ? traceBase + n : ++serial;
+                        new (view.get()) Header{magic, GetCurrentProcessId(), identity, *p, 0, creatorTime()};
                         attach(e, std::make_shared<Shared>(Shared{std::move(view), address, length}));
                     }
                 }
@@ -452,7 +469,7 @@ public:
                     return noMemory;
                 }
             }
-            put(e.state.get(), 0, e.shared ? e.header()->serial : 0x100001000ull + n);
+            put(e.state.get(), 0, e.shared ? e.header()->serial : traceBase + n);
             put(e.state.get(), 12, 1u);
             put(e.state.get(), 45, uint8_t(1));
             return mapEntry(guest, n, e, out);
@@ -512,9 +529,15 @@ public:
                     return lookup(n, out);
                 }
             }
-            if (last == UINT32_MAX || entries.size() >= 256 || shared->length > maxBytes - charged->load())
+            if (entries.size() >= 256 || shared->length > maxBytes - charged->load())
                 return noMemory;
-            auto n = ++last;
+            uint32_t n;
+            if (sessionCounter) {
+                auto id = h->serial - traceBase;
+                if (!id || id > std::atomic_ref(*sessionCounter).load() || entries.contains(uint32_t(id)))
+                    return bad;
+                n = uint32_t(id);
+            } else if (!(n = allocateId())) return noMemory;
             auto& e = entries[n];
             attach(e, shared);
             return mapEntry(guest, n, e, out);

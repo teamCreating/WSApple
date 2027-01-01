@@ -1869,6 +1869,7 @@ class Table {
         file_extensions::Key fileExtensionKey;
         PosterTransfers posters;
         KeyboardTransfers keyboards;
+        uint32_t lastSurface;
     };
     Handle job;
     Handle pidMapping;
@@ -2007,6 +2008,7 @@ public:
 
     uint32_t allocateAuditVersion() { return allocateIdentity(&IdentityCounters::auditVersion); }
     uint32_t limit() const { return processLimit; }
+    std::shared_ptr<uint32_t> surfaceCounter() const { return {boot, &boot->lastSurface}; }
     void enableIdleExit(std::function<bool()> minimized, bool trace, bool idroidJetsam = false) {
         if (!job || manager) return;
         manager = std::make_unique<IdleManager>();

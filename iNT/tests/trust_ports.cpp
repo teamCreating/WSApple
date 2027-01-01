@@ -3073,8 +3073,9 @@ static int bootSurfacePorts(auto& tx, auto& rx, uint32_t inbox, auto receive, ui
         std::ranges::copy(body, msg + 6);
         return endpoint.trap(M_mach_msg_trap, {0, 3, size, capacity, endpoint.reply});
     };
+    auto counter = std::make_shared<uint32_t>();
     auto connect = [&](auto& endpoint, uint32_t& client) {
-        endpoint.ports.enableIOKit();
+        endpoint.ports.enableIOKit(false, counter);
         endpoint.ports.setDisplay({393, 852, 3});
         endpoint.guest.sessionLimit = 2;
         auto& msg = endpoint.guest.words;
@@ -3108,6 +3109,12 @@ static int bootSurfacePorts(auto& tx, auto& rx, uint32_t inbox, auto receive, ui
     auto& views = rx.guest.sessionViews;
     CHECK(!rpc(tx, source, linearSurface(format)) && descriptor(sent));
     const auto id = sent[16];
+    // The receiver has its own allocation history. An import must preserve
+    // the producer's identity without exposing any unimported surface.
+    CHECK(!rpc(rx, target, linearSurface(format)) && descriptor(msg) && msg[16] != id);
+    const auto other = msg[16];
+    CHECK(rx.trap(M_iokit_user_client_trap, {target, 2, id}) == iuwp::IOSurfaceStore::missing);
+    CHECK(!rx.trap(M_iokit_user_client_trap, {target, 5, other}) && views.empty());
     auto* from = pixels(tx);
     CHECK(from);
     from[0] = 0xff345678;
@@ -3159,7 +3166,7 @@ static int bootSurfacePorts(auto& tx, auto& rx, uint32_t inbox, auto receive, ui
     }
     CHECK(rpc(rx, target, take, MIG_io_connect_method, 24) == MACH_RCV_TOO_LARGE);
     CHECK(portRefs(rx.ports, rx.guest, rx.task, rx.reply, name, 0, 1) && views.empty());
-    CHECK(!rpc(rx, target, take) && descriptor(msg));
+    CHECK(!rpc(rx, target, take) && descriptor(msg) && msg[16] == id);
     lookup[4] = msg[16];
     auto* to = pixels(rx);
     CHECK(to && to[0] == from[0]);
