@@ -15,6 +15,8 @@ extern void method_getArgumentType(void *, unsigned, char *, unsigned long);
 extern const char *class_getImageName(Class);
 extern Class class_getSuperclass(Class);
 extern Class object_getClass(id);
+extern const char *class_getName(Class);
+extern int strcmp(const char *, const char *);
 extern int strncmp(const char *, const char *, unsigned long);
 extern int snprintf(char *, unsigned long, const char *, ...);
 extern id objc_getAssociatedObject(id, const void *);
@@ -164,7 +166,7 @@ static void (*addLink)(id, SEL, NSRunLoop *, id);
 static void (*removeLink)(id, SEL, NSRunLoop *, id);
 static void (*invalidateLink)(id, SEL);
 
-// Only schedule clients in the application mount, including its frameworks.
+// Schedule application callbacks and the SwiftUI view graph.
 // Leave QuartzCore and UIKit's own private scheduler callbacks alone.
 static unsigned clientArguments(id target, SEL action) {
     Class cls = object_getClass(target);
@@ -174,7 +176,12 @@ static unsigned clientArguments(id target, SEL action) {
     const char *image = 0;
     for (Class owner = cls; owner && !image; owner = class_getSuperclass(owner))
         image = class_getImageName(owner);
-    if (!image || strncmp(image, "/App/", 5)) return 0;
+    if (!image) return 0;
+    // SwiftUI schedules the app's view graph on a framework-owned link.
+    // Without pulses an entrance animation can remain at its initial opacity.
+    if (strncmp(image, "/App/", 5) &&
+        (strcmp(image, "/System/Library/Frameworks/SwiftUICore.framework/SwiftUICore") ||
+         strcmp(class_getName(cls), "SwiftUI.ViewGraphDisplayLink"))) return 0;
     void *method = class_getInstanceMethod(cls, action);
     if (!method) return 0;
     char type[8];

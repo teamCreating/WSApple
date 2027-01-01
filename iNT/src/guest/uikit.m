@@ -240,7 +240,7 @@ static void tick(CFRunLoopTimerRef timer, void *context) {
     static UIWindow *contact;
     static unsigned moves;
     static IuwpInput event;
-    static _Bool pending, yieldedWheel;
+    static _Bool pending, yieldedWheel, slowPaint;
     static _Bool deliveringKey;
     static double nextRefresh, holdUntil, motionUntil, panUntil, panLimit;
     // A synchronous UIKit call can run a nested loop. Do not consume the
@@ -452,7 +452,10 @@ static void tick(CFRunLoopTimerRef timer, void *context) {
         // An idle refresh can also become stale while UIKit lays out the list.
         // The queue only matches a wheel at the last consumed wheel position.
         _Bool yieldToWheel = !yieldedWheel && !refilled && (wheel || iuwp_capture_edges);
-        int result = iuwp_compose_windows(sample && !wheel ? &motion : 0, 0, yieldToWheel);
+        // On a slow software renderer, use the drag preview surface for
+        // immediate feedback. The final follow-up always paints at full scale.
+        _Bool preview = interactive && slowPaint && !contact && !wheel && followups == 2;
+        int result = iuwp_compose_windows(sample && !wheel ? &motion : 0, preview, yieldToWheel);
         if (result == IUWP_DEFER_WHEEL) yieldedWheel = 1;
         else if (!result) yieldedWheel = 0;
         iuwp_capture_edges = 0;
@@ -467,10 +470,14 @@ static void tick(CFRunLoopTimerRef timer, void *context) {
         } else TRACE("idle frame submitted");
         needsFrame = 0;
         // Like ioswine's snapshot.c, sample briefly after a user action.
-        // Bound that tail by frame count even on slow hosts. Scripted
-        // --wait-frames retains the original idle cadence.
+        // Bound that tail by frame count even on slow hosts.
         double finish = interactive ? CACurrentMediaTime() : CFAbsoluteTimeGetCurrent();
-        double delay = (wheel || followups == 2) ? .1 : followups ? .35 : .5 + 4 * (finish - start);
+        double cost = finish - start;
+        if (!preview && !motion) slowPaint = cost > .1;
+        // A scripted capture has a finite frame budget. Count render time
+        // toward its half-second interval instead of adding idle backoff.
+        double delay = (wheel || followups == 2) ? .1 : followups ? .35 : .5 + 4 * cost;
+        if (!interactive) delay = cost < .5 ? .5 - cost : 0;
         // A sampled frame never consumes a final refresh. Always allow a
         // model frame after the animation settles or sampling times out.
         // The first layout includes cold font and scene setup. Do not use

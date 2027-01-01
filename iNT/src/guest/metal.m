@@ -971,13 +971,11 @@ extern int usleep(unsigned);
 #endif
 }
 @property(nonatomic, retain) id device, label;
-#ifdef IUWP_SYSTEM_GPU
-// QuartzCore configures these before the first commit.
+// QuartzCore configures these before the first commit in both modes.
 @property(nonatomic, retain) id submissionQueue;
 // Retain QuartzCore's scheduling hints. The worker has one serial GPU queue.
 @property(nonatomic, getter=getGPUPriority) UInt GPUPriority;
 @property(nonatomic, getter=getBackgroundGPUPriority) UInt backgroundGPUPriority;
-#endif
 @property(nonatomic, retain) id completionQueue;
 @end
 
@@ -2707,9 +2705,7 @@ TRACE_MISSING_SELECTOR
     return desc ? [self commandsRetainingResources:desc.retainedReferences options:desc.errorOptions] : 0;
 }
 - (void)dealloc {
-#ifdef IUWP_SYSTEM_GPU
     [_submissionQueue release];
-#endif
     [_completionQueue release];
     [_label release];
     [_device release];
@@ -2828,7 +2824,6 @@ TRACE_MISSING_SELECTOR
     GPU_TRACE(12, "library data success=%d\n", !!result);
     return result;
 }
-#ifdef IUWP_SYSTEM_GPU
 - (UInt)minimumLinearTextureAlignmentForPixelFormat:(UInt)format {
     // All supported linear formats fit the same 16-byte buffer allocation unit.
     switch (format) {
@@ -2853,7 +2848,6 @@ TRACE_MISSING_SELECTOR
     if (error) *error = [NSError errorWithDomain:@"MTLLibraryErrorDomain" code:6 userInfo:0];
     return 0;
 }
-#endif
 // Route file and bundle libraries through the same AIR loader as dispatch data.
 // The inherited device implementation creates functions owned by the Apple driver.
 - (id)newLibraryWithURL:(NSURL *)url error:(id *)error {

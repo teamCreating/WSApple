@@ -93,7 +93,13 @@ class Firmware(unittest.TestCase):
                 output = b"TapLamp: scene connected (OFF)\n"
                 if options:
                     output += b"TapLamp: touchUpInside -> ON\n"
-                self.assertEqual((p.returncode, p.stdout, p.stderr), (0, output, b""))
+                self.assertEqual((p.returncode, p.stdout), (0, output), p.stderr)
+                # Complete x64 roots can launch the original notification daemon.
+                # Require a matching pair and reject any other diagnostics.
+                if p.stderr:
+                    self.assertTrue((SYSROOT / "usr/sbin/notifyd").is_file())
+                    self.assertRegex(p.stderr, rb"\Aservice-start pid=([1-9]\d*) name=org\.iuwp\.notifyd\r?\n"
+                                               rb"service-exit pid=\1 code=[01]\r?\n\Z")
                 with Image.open(frame, formats=["BMP"]) as image:
                     self.assertEqual(image.size, (320, 480))
                     self.assertEqual(image.getpixel((80, 120)), color)
