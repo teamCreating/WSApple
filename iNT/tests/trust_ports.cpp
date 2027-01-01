@@ -3157,6 +3157,16 @@ static int bootSurfacePorts(auto& tx, auto& rx, uint32_t inbox, auto receive, ui
     lookup[4] = msg[16];
     auto* to = pixels(rx);
     CHECK(to && to[0] == from[0]);
+    // IOSurfaceIsInUse reads two adjacent counters in the shared state page.
+    const auto status = msg[12] | (uint64_t(msg[13]) << 32);
+    const auto uses = static_cast<const uint32_t*>(views.at(status).owner.get()) + 6;
+    CHECK(!tx.trap(M_iokit_user_client_trap, {source, 0, id, 1}));
+    CHECK(uses[0] == 0 && uses[1] == 1);
+    CHECK(!rx.trap(M_iokit_user_client_trap, {target, 1, lookup[4], 1}));
+    CHECK(uses[0] == 0 && uses[1] == 1);
+    CHECK(!rx.trap(M_iokit_user_client_trap, {target, 0, lookup[4], 0}));
+    CHECK(!rx.trap(M_iokit_user_client_trap, {target, 0, lookup[4], 1}));
+    CHECK(uses[0] == 1 && uses[1] == 2);
     uint32_t saved[72];
     std::memcpy(saved, msg + 10, sizeof saved);
     // Both tasks observe the same purgeability even with task-local IDs.
@@ -3205,6 +3215,7 @@ static int bootSurfacePorts(auto& tx, auto& rx, uint32_t inbox, auto receive, ui
     to[0] = 0xff998877;
     CHECK(!tx.trap(M__kernelrpc_mach_port_deallocate_trap, {tx.task, port}));
     CHECK(!tx.trap(M_iokit_user_client_trap, {source, 5, id}) && tx.guest.sessionViews.empty());
+    CHECK(uses[0] == 1 && uses[1] == 1);
     CHECK(!rx.trap(M__kernelrpc_mach_port_deallocate_trap, {rx.task, name}));
     // A malformed reply must leave the send-once right alive. The valid
     // complex reply carries zero descriptors and no further reply right.
@@ -3236,15 +3247,30 @@ static int bootSurfacePorts(auto& tx, auto& rx, uint32_t inbox, auto receive, ui
     for (int i = 0; i < 2; ++i) {
         CHECK(!rx.trap(M_iokit_user_client_trap, {target, 5, lookup[4]}));
         CHECK(views.size() == 2 && to[0] == 0xff998877);
+        CHECK(uses[0] == 1 && uses[1] == 1);
     }
     CHECK(!rx.trap(M_iokit_user_client_trap, {target, 5, lookup[4]}) && views.empty());
+    const auto remaining = static_cast<const uint32_t*>(third.get()) + 0x4000 / sizeof(uint32_t) + 6;
+    CHECK(!remaining[0] && !remaining[1] && visible[2 * 32 + 16] == 0xffabcdef);
     CHECK(!rpc(rx, target, lookup) && msg[1] == 36 && msg[8]);
 
     // Two 9 MiB pixel buffers plus headers must fit together. A fourth
     // such descriptor exceeds the live batch quota without consuming refs.
     auto large = linearSurface(format);
-    large[15] = large[23] = 1536;
-    CHECK(!rpc(tx, source, large) && sent[1] == 340 && sent[16]);
+    // Match the WebKit page backing, including 56 padding bytes per row.
+    constexpr uint32_t width = 1170, height = 2097, stride = 4736;
+    large[15] = width;
+    large[23] = height;
+    CHECK(!rpc(tx, source, large) && sent[1] == 340 && sent[16] &&
+          sent[18] == stride * height && sent[24] == stride && sent[28] == format);
+    auto page = static_cast<uint32_t*>(tx.guest.sessionViews.at(sent[10] | (uint64_t(sent[11]) << 32)).owner.get());
+    CHECK(!tx.trap(M_iokit_user_client_trap, {source, 2, sent[16]}));
+    for (uint32_t y = 0; y < height; ++y) {
+        auto row = page + y * (stride / 4);
+        std::fill_n(row, width, 0xff000000u | y);
+        row[width - 1] ^= 0x00ffffffu;
+    }
+    CHECK(!tx.trap(M_iokit_user_client_trap, {source, 3, sent[16]}));
     make[4] = sent[16];
     CHECK(!rpc(tx, source, make) && sent[1] == 60 && sent[11]);
     auto big = sent[11];
@@ -3254,9 +3280,28 @@ static int bootSurfacePorts(auto& tx, auto& rx, uint32_t inbox, auto receive, ui
     const uint32_t pair[]{0x80000013, 52, tx.dest, 0, 0, 101, 2, big, 0, 19 << 16, big, 0, 17 << 16};
     CHECK(!tx.send(pair) && !receive(inbox) && msg[1] == 52 && msg[7] && msg[10]);
     auto first = msg[7], second = msg[10];
+    take[4] = first;
+    CHECK(!rpc(rx, target, take) && msg[1] == 340 && msg[16] && msg[24] == stride);
+    const auto imported = msg[16];
+    const uint32_t forwardPage[]{0x80000013, 40, rx.ports.kernel.bootstrapPort, 0, 0, 101, 1, second, 0, 19 << 16};
+    CHECK(!rx.send(forwardPage));
+    forwarded.resize(128);
+    CHECK(!supervisor.pollQueued(service, forwarded, attributes) && forwarded.size() == 44);
+    std::memcpy(&base, forwarded.data() + 28, sizeof base);
+    std::memcpy(&length, forwarded.data() + 40, sizeof length);
+    CHECK(length == 9977856);
+    auto finalView = supervisor.mapping(base, length);
+    CHECK(finalView);
+    CHECK(!rx.trap(M_iokit_user_client_trap, {target, 5, imported}));
     CHECK(!rx.trap(M__kernelrpc_mach_port_deallocate_trap, {rx.task, first}));
     CHECK(!rx.trap(M__kernelrpc_mach_port_deallocate_trap, {rx.task, second}));
     CHECK(!tx.trap(M_iokit_user_client_trap, {source, 5, make[4]}));
+    auto displayed = static_cast<const uint32_t*>(finalView.get()) + 2 * 0x4000 / sizeof(uint32_t);
+    for (uint32_t y = 0; y < height; ++y) {
+        auto row = displayed + y * (stride / 4);
+        CHECK(row[0] == (0xff000000u | y) && row[width - 1] == (row[0] ^ 0x00ffffffu));
+        CHECK(!row[width]);
+    }
     return 0;
 }
 

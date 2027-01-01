@@ -79,6 +79,7 @@ private:
         uint64_t base = 0, status = 0;
         uint32_t refs = 1, pending = 0;
         uint32_t localTarget = 0;
+        uint32_t localUses[2]{};
         bool locked = false;
         LONG privatePurgeability = 0;
         std::shared_ptr<Shared> shared;
@@ -96,7 +97,31 @@ private:
             if (locked && shared) InterlockedExchange(&header()->lock, 0);
             locked = false;
         }
-        ~Entry() { unlock(); }
+        // The state page is shared across tasks, but a task can only drop
+        // uses it acquired. Keep both categories coherent for 64-bit readers.
+        uint32_t changeUses(unsigned category, bool add, uint32_t amount = 1) {
+            auto& mine = localUses[category];
+            if (!add && !mine) return 0;
+            auto count = reinterpret_cast<LONG64*>(static_cast<uint8_t*>(state.get()) + 0x18);
+            const unsigned shift = 32 * category;
+            auto old = InterlockedCompareExchange64(count, 0, 0);
+            for (;;) {
+                const auto current = uint32_t(uint64_t(old) >> shift);
+                if (add && (current == UINT32_MAX || mine == UINT32_MAX)) return bad;
+                const auto delta = uint64_t(add ? 1u : std::min(current, amount)) << shift;
+                const auto next = add ? uint64_t(old) + delta : uint64_t(old) - delta;
+                const auto prior = InterlockedCompareExchange64(count, LONG64(next), old);
+                if (prior == old) break;
+                old = prior;
+            }
+            if (add) ++mine;
+            else mine -= amount;
+            return 0;
+        }
+        ~Entry() {
+            unlock();
+            for (unsigned i = 0; i < 2; ++i) changeUses(i, false, localUses[i]);
+        }
     };
     std::map<uint32_t, Entry> entries;
     std::shared_ptr<gpu::Client> graphics;
@@ -582,11 +607,7 @@ public:
         auto state = static_cast<uint8_t*>(e.state.get());
         if (index < 2) {
             if (options > 1 || seedOut) return bad;
-            auto count = reinterpret_cast<LONG64*>(state + 24);
-            auto value = uint64_t(InterlockedCompareExchange64(count, 0, 0));
-            if (index ? !value : value == UINT64_MAX) return bad;
-            auto previous = InterlockedCompareExchange64(count, index ? value - 1 : value + 1, value);
-            return uint64_t(previous) == value ? 0 : busy;
+            return e.changeUses(unsigned(options), index == 0);
         }
         if (index == 2 || index == 3) {
             if (options & ~3ull) return unsupported;
