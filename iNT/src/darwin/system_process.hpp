@@ -669,6 +669,76 @@ struct ProcessImage {
     }
 };
 
+// launchd often starts the same small executable with different arguments.
+// Only memoize immutable image facts. Reopen and compare the entire selected
+// slice on every spawn. Credential, persona and launch policy checks stay live.
+class ServiceImageCache {
+public:
+    struct Inspection {
+        ProcessImage image;
+        bool signedImage;
+        codesign::BootSigning signing;
+    };
+private:
+    struct Entry {
+        std::shared_ptr<const codesign::BootTrust> trust;
+        std::string path;
+        std::vector<uint8_t> bytes;
+        Inspection result;
+    };
+    std::unique_ptr<Entry> last;
+    mutations::MountRoots roots;
+public:
+    // The firmware mount belongs to this boot table. Keep only its validated
+    // host ancestry open. Every guest component and the executable itself
+    // are reopened relative to that root, including on an inspection hit.
+    Result openSystem(const std::filesystem::path& root, const std::filesystem::path& dataRoot,
+                      std::string_view guest, bool foregroundApp, bool service, inbox::Entry& program) {
+        using namespace idroid::darwin;
+        const auto image = Mounts::systemImagePath(guest);
+        if (service && !foregroundApp && !guest.starts_with(codesign::bundleRoot) &&
+            image.starts_with('/') && !root.relative_path().empty() && image.size() <= idroid::path::kMax) {
+            mutations::Path path;
+            int error = path.resolve(root, image.substr(1), &roots);
+            if (!error) {
+                BY_HANDLE_FILE_INFORMATION info{};
+                error = mutations::open(path.parent, path.leaf, GENERIC_READ, FILE_OPEN,
+                    FILE_NON_DIRECTORY_FILE, FILE_SHARE_READ, program.handle, info);
+            }
+            if (!error) return {0};
+            // Preserve the loader's distinction between malformed paths,
+            // reparse points and an unavailable executable. Never retry an
+            // unsuccessful handle open through the absolute path.
+            std::wstring unused;
+            if (error == ELOOP_) return {ELOOP_, true};
+            if (auto invalid = Mounts::resolve(root, image.substr(1), unused)) return {invalid, true};
+            return {ENOENT_, true};
+        }
+        std::filesystem::path target;
+        if (auto resolved = systemExecutable(root, dataRoot, guest, foregroundApp, target);
+            resolved.error) return resolved;
+        if (!openMountedImage(target, program)) return {ENOENT_, true};
+        return {0};
+    }
+
+    Inspection inspect(const std::vector<uint8_t>& file, LoadMode mode,
+                       const std::shared_ptr<const codesign::BootTrust>& trust,
+                       std::string_view guest, const std::filesystem::path& root, bool service) {
+        // Extension verification can also depend on an external bundle.
+        const bool eligible = service && mode == LoadMode::dynamic && trust &&
+                              file.size() <= (1u << 20) && !codesign::systemExtension(guest);
+        if (eligible && last && last->trust == trust && last->path == guest && last->bytes == file)
+            return last->result;
+        auto image = parse(file, mode);
+        Inspection result{ProcessImage::from(image.uuid, guest), image.hasCodeSignature,
+                          codesign::bootSigning(image, file, trust.get(), guest, root)};
+        if (eligible && result.signing.allowsSystemService(1)) {
+            last = std::make_unique<Entry>(Entry{trust, std::string(guest), file, result});
+        }
+        return result;
+    }
+};
+
 struct QueryIdentity {
     uint32_t flags = 0, identifierBytes = 0;
     std::string identifier;
@@ -1786,6 +1856,7 @@ class Table {
     Handle pidMapping;
     std::shared_ptr<BootState> boot;
     std::vector<Child> children;
+    ServiceImageCache serviceImages;
     ChildWatches watches;
     uint32_t processLimit;
     struct IdleManager {
@@ -2341,17 +2412,19 @@ public:
             if (trace) std::fprintf(stderr, " child-table-full=%zu/%u", children.size(), processLimit - 1);
             return {EAGAIN_, true};
         }
-        std::filesystem::path target;
+        inbox::Entry program;
+        const bool service = !application && state.parent == 1 && policy.systemService() &&
+                             !policy.systemApplication() && !policy.systemExtension;
         std::string_view installedHash;
         if (application) {
+            std::filesystem::path target;
             auto allowed = application->spawnHelpers.find(std::string(guest));
             if (allowed == application->spawnHelpers.end()) return {EACCES_, true};
             installedHash = allowed->second;
             if (auto resolved = applicationExecutable(application->bundle, guest, target); resolved.error) return resolved;
-        } else if (auto resolved = systemExecutable(root, dataRoot, guest, policy.systemApplication(), target);
+            if (!openMountedImage(target, program)) return {ENOENT_, true};
+        } else if (auto resolved = serviceImages.openSystem(root, dataRoot, guest, policy.systemApplication(), service, program);
                    resolved.error) return resolved;
-        inbox::Entry program;
-        if (!openMountedImage(target, program)) return {ENOENT_, true};
         const auto opened = stamp();
         Mounts::Signing signing;
         ProcessImage initialImage{};
@@ -2362,9 +2435,9 @@ public:
                 return {EACCES_, true};
             }
             auto mode = application && root.empty() ? LoadMode::embedded : LoadMode::dynamic;
-            auto image = parse(file, mode);
-            initialImage = ProcessImage::from(image.uuid, guest);
-            auto checked = codesign::bootSigning(image, file, trust.get(), guest, root);
+            auto inspected = serviceImages.inspect(file, mode, trust, guest, root, service);
+            initialImage = inspected.image;
+            auto& checked = inspected.signing;
             if (policy.systemApplication() &&
                 (application || !trust || !trust->matchesSystemLaunchProfile() || !wantsBootstrap ||
                  !validSystemLaunchRole(guest, false, state.foregroundApplication, state.membership.role) ||
@@ -2387,7 +2460,7 @@ public:
                 return {EACCES_, true};
             }
             signing = std::move(checked.identity);
-            if (image.hasCodeSignature && !(signing.flags & codesign::bootStatusSigned)) {
+            if (inspected.signedImage && !(signing.flags & codesign::bootStatusSigned)) {
                 if (trace) std::fprintf(stderr, " invalid-system-image-signature");
                 return {8, true}; // Darwin ENOEXEC.
             }
