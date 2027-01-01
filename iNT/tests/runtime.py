@@ -408,7 +408,11 @@ class Runtime(unittest.TestCase):
     def test_protected_thread_exceptions(self):
         p = run("exceptions")
         self.assertEqual((p.returncode, p.stdout, p.stderr), (0, b"", b""))
-        for mode in ("reject", "drop", "small"):
+        for mode in ("unified", "flat"):
+            with self.subTest(mode=mode):
+                p = run("exceptions", mode)
+                self.assertEqual((p.returncode, p.stdout, p.stderr), (0, b"", b""))
+        for mode in ("reject", "drop", "small", "bad-count"):
             with self.subTest(mode=mode):
                 p = run("exceptions", mode)
                 self.assertEqual(p.returncode, 125)

@@ -2208,11 +2208,14 @@ class Ports {
         if (destination == moveOnce && !remote) {
             // Only consume the kernel's send-once right for a MIG reply.
             // Rejection or abandonment propagates the original guest fault.
-            uint32_t words[3]{};
-            if (m.bits != moveOnce || m.send_size != 36 || m.id != exceptionMessage + 100)
-                return MACH_SEND_INVALID_HEADER;
-            if (!guest.copyIn(m.buf + sizeof(Header), words, sizeof words)) return MACH_SEND_INVALID_DATA;
-            exceptionWaits.at(m.remote).accepted = !words[0] && words[1] == 1 && !words[2];
+            auto& wait = exceptionWaits.at(m.remote);
+            uint32_t words[7 + stateWords]{};
+            if (m.bits != moveOnce || m.id != wait.message + 100 || m.send_size < 36 ||
+                m.send_size % 4 || m.send_size > sizeof(Header) + sizeof words ||
+                (wait.message == exceptionMessage && m.send_size != 36)) return MACH_SEND_INVALID_HEADER;
+            auto length = m.send_size - sizeof(Header);
+            if (!guest.copyIn(m.buf + sizeof(Header), words, length)) return MACH_SEND_INVALID_DATA;
+            wait.accepted = decodeExceptionReply(wait, {words, length / 4});
             sendOnce.erase(once);
             return success;
         }
@@ -2400,7 +2403,8 @@ class Ports {
             if (envelope.exceptionReply && !bodyError) {
                 // Zero identifies a kernel reply target with no user-space
                 // receive right. It cannot be exported as a local port.
-                copySendRight(identityToken);
+                if (exceptionWaits.at(envelope.exceptionReply).message == exceptionMessage)
+                    copySendRight(identityToken);
                 sendOnce.emplace(std::exchange(envelope.exceptionReply, 0u), 0u);
             }
             for (const auto& [name, grant] : brokerNames) {

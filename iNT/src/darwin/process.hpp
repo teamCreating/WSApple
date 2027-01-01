@@ -4734,7 +4734,7 @@ public:
     bool wakePending() const { return !locks.completed.empty() || ports.receiverReady() || ports.exceptionReady(); }
     bool badAccess(uint64_t code, uint64_t address, std::exception_ptr failure) {
         auto tid = threads[current].identifier ? threads[current].identifier : current + 1;
-        return ports.raiseException(current, tid, 1, code, address, std::move(failure));
+        return ports.raiseException(memory, current, tid, 1, code, address, std::move(failure));
     }
     template<class Resume>
     void resumeExceptions(Resume resume) { ports.resumeExceptions(resume); }
