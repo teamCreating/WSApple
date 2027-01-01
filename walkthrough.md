@@ -6111,3 +6111,7 @@ Local instruction microbenchmarks compared the previous two-lane build with this
 Musiver could still stop partway through its welcome animation on relaunch. Schedule and remove the view graph timer on the loop supplied to the display link, including the dedicated rendering loop. Keep other application and scroll callbacks restricted to the main loop and make the background flag atomic. Rebuilt the bridge and passed the two display link tests, paging and TapLamp.
 
 Verified all three local shortcuts. X reopened its login options and LangEasyLexis retained the guest plan. Musiver showed the complete welcome screen with software rendering. Two Add Server attempts did not expose a configuration form. Server setup, music playback and persistent credentials remain unverified.
+
+## 2027-01-02 00:43:37 +08:00 — Accelerate widening NEON image operations and skip expired transition previews
+
+Phase 5B Application Mode sampling showed vImage spending substantial time in byte expansion and halfword multiply-accumulate loops. Use SSE2 for UXTL and widening signed/unsigned 16-bit multiplies on x64, reading overlapping inputs before writing. When a slow preview exhausts the motion interval, schedule the full model immediately. A profiled 390x844 Musiver welcome tap took 9.04 s from release to settled versus 12.68 s previously (one sample per build, still slow, no page change). The x64 vector fixture and six UIKit firmware tests passed.

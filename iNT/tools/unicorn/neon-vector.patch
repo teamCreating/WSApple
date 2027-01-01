@@ -70,7 +70,30 @@
      } else {
          bool be = s->be_data == MO_BE;
          TCGv_i64 tcg_hiaddr;
-@@ -11416,6 +11439,21 @@
+@@ -10567,6 +10590,10 @@
+         return;
+     }
+
++    if (is_u && !size && !shift) {
++        gen_gvec_op3_ool(s, true, rd, rn, rn, is_q, gen_helper_iuwp_uxtl_b);
++        return;
++    }
+     /* For the LL variants the store is larger than the load,
+      * so if rd == rn we would overwrite parts of our input.
+      * So load everything right now and use shifts in the main loop.
+@@ -11145,6 +11172,11 @@
+             return;
+         }
+
++        if (size == 1 && (opcode == 8 || opcode == 10 || opcode == 12)) {
++            gen_gvec_op3_ool(s, true, rd, rn, rm, opcode | (is_u << 4) | is_q,
++                             gen_helper_iuwp_mull_h);
++            return;
++        }
+         handle_3rd_widening(s, is_q, is_u, size, opcode, rd, rn, rm);
+         break;
+     default:
+@@ -11416,6 +11448,21 @@
      case 0x7c: /* FCMGT */
          if (!fp_access_check(s)) {
              return;
@@ -94,10 +117,12 @@
          if (!size && (fpopcode == 0x1a || fpopcode == 0x3a || fpopcode == 0x5b)) {
 --- a/qemu/target/arm/helper.h
 +++ b/qemu/target/arm/helper.h
-@@ -610,6 +610,8 @@
+@@ -610,6 +610,10 @@
  DEF_HELPER_FLAGS_4(gvec_frsqrte_s, TCG_CALL_NO_RWG, void, ptr, ptr, ptr, i32)
  DEF_HELPER_FLAGS_4(gvec_frsqrte_d, TCG_CALL_NO_RWG, void, ptr, ptr, ptr, i32)
 
++DEF_HELPER_FLAGS_4(iuwp_uxtl_b, TCG_CALL_NO_RWG, void, ptr, ptr, ptr, i32)
++DEF_HELPER_FLAGS_4(iuwp_mull_h, TCG_CALL_NO_RWG, void, ptr, ptr, ptr, i32)
 +DEF_HELPER_FLAGS_5(iuwp_cmp_s, TCG_CALL_NO_RWG, void, ptr, ptr, ptr, ptr, i32)
 +DEF_HELPER_FLAGS_5(iuwp_fma_s, TCG_CALL_NO_RWG, void, ptr, ptr, ptr, ptr, i32)
  DEF_HELPER_FLAGS_5(iuwp_fadd_2s, TCG_CALL_NO_RWG, void, ptr, ptr, ptr, ptr, i32)
@@ -141,7 +166,7 @@
       * result is the initial results vector (either zeroes for TBL
 --- a/qemu/target/arm/vec_helper.c
 +++ b/qemu/target/arm/vec_helper.c
-@@ -704,6 +704,78 @@
+@@ -704,6 +704,103 @@
      __m128i lo = _mm_cmpgt_epi32(mag, _mm_set1_epi32((77 << 23) - 1));
      __m128i hi = _mm_cmpgt_epi32(_mm_set1_epi32(177 << 23), mag);
      return _mm_or_si128(zero, _mm_and_si128(lo, hi));
@@ -149,6 +174,31 @@
 +
 +#include <immintrin.h>
 +extern bool iuwp_have_fma;
++
++void HELPER(iuwp_uxtl_b)(void *vd, void *vn, void *unused, uint32_t desc)
++{
++    __m128i bytes = _mm_loadl_epi64((uint8_t *)vn + 8 * simd_data(desc));
++    _mm_storeu_si128(vd, _mm_unpacklo_epi8(bytes, _mm_setzero_si128()));
++}
++
++void HELPER(iuwp_mull_h)(void *vd, void *vn, void *vm, uint32_t desc)
++{
++    unsigned data = simd_data(desc), offset = (data & 1) * 8;
++    /* Read both sources before writing an overlapping destination. */
++    __m128i a = _mm_loadl_epi64((uint8_t *)vn + offset);
++    __m128i b = _mm_loadl_epi64((uint8_t *)vm + offset);
++    __m128i hi = (data & 16) ? _mm_mulhi_epu16(a, b) : _mm_mulhi_epi16(a, b);
++    __m128i product = _mm_unpacklo_epi16(_mm_mullo_epi16(a, b), hi);
++    switch (data & 14) {
++    case 8:
++        product = _mm_add_epi32(_mm_loadu_si128(vd), product);
++        break;
++    case 10:
++        product = _mm_sub_epi32(_mm_loadu_si128(vd), product);
++        break;
++    }
++    _mm_storeu_si128(vd, product);
++}
 +
 +static inline __m128i iuwp_read_s(void *p, unsigned size)
 +{

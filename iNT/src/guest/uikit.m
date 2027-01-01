@@ -475,6 +475,9 @@ static void tick(CFRunLoopTimerRef timer, void *context) {
         // Bound that tail by frame count even on slow hosts.
         double finish = interactive ? CACurrentMediaTime() : CFAbsoluteTimeGetCurrent();
         double cost = finish - start;
+        // When a preview alone consumed the motion budget, the next turn
+        // should resolve the final model instead of repeating the preview.
+        if (preview && followups == 2 && finish >= motionUntil) followups = 1;
         if (!preview && !motion) slowPaint = cost > .1;
         // A scripted capture has a finite frame budget. Count render time
         // toward its half-second interval instead of adding idle backoff.
@@ -485,7 +488,7 @@ static void tick(CFRunLoopTimerRef timer, void *context) {
         // The first layout includes cold font and scene setup. Do not use
         // its cost to throttle the next transaction: UIKit may only populate
         // text and other deferred views after returning to the main loop.
-        nextRefresh = (motion || activationFrame) ? finish : finish + delay;
+        nextRefresh = (motion || activationFrame || (preview && finish >= motionUntil)) ? finish : finish + delay;
         activationFrame = 0;
     }
 }

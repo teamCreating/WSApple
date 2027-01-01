@@ -161,7 +161,43 @@ static void mmio(void) {
     OK(uc_close(uc));
 }
 
+static void widening(void) {
+    uint32_t code[14] = {0x2f08a400, 0x6f08a400}; // UXTL, UXTL2 V0, V0
+    unsigned count = 2;
+    for (unsigned op = 8; op <= 12; op += 2)
+        for (unsigned u = 0; u < 2; ++u)
+            for (unsigned high = 0; high < 2; ++high)
+                code[count++] = 0x0e610000 | op << 12 | u << 29 | high << 30;
+    uc_engine *uc = open_engine(4096, code, sizeof(code));
+    const uint16_t a[] = {0xffff, 0, 0x8000, 42, 1, 0xfefe, 0x7fff, 0x8080};
+    const uint16_t b[] = {0x8001, 5, 0x8000, 0xffff, 0xfffa, 0xffff, 0x7fff, 33};
+    for (unsigned i = 0; i < count; ++i) {
+        unsigned high = i & 1;
+        OK(uc_reg_write(uc, UC_ARM64_REG_Q0, a));
+        OK(uc_reg_write(uc, UC_ARM64_REG_Q1, b));
+        execute(uc, i);
+        if (i < 2) {
+            uint16_t got[8];
+            OK(uc_reg_read(uc, UC_ARM64_REG_Q0, got));
+            for (unsigned j = 0; j < 8; ++j)
+                REQUIRE(got[j] == ((const uint8_t *)a)[8 * high + j]);
+        } else {
+            uint32_t got[4], acc[4];
+            memcpy(acc, a, sizeof(acc));
+            OK(uc_reg_read(uc, UC_ARM64_REG_Q0, got));
+            for (unsigned j = 0; j < 4; ++j) {
+                unsigned k = 4 * high + j;
+                uint32_t prod = ((i - 2) & 2) ? (uint32_t)a[k] * b[k] :
+                    (uint32_t)((int16_t)a[k] * (int16_t)b[k]);
+                REQUIRE(got[j] == (i < 6 ? acc[j] + prod : i < 10 ? acc[j] - prod : prod));
+            }
+        }
+    }
+    OK(uc_close(uc));
+}
+
 int main(void) {
+    widening();
     arithmetic(false);
     tables(false);
     printf("Host SSSE3=%d FMA=%d\n", iuwp_have_ssse3, iuwp_have_fma);
@@ -171,6 +207,6 @@ int main(void) {
     memory(4096);
     memory(16384);
     mmio();
-    puts("NEON comparisons, fused arithmetic, tables and Q transfers passed");
+    puts("NEON widening, comparisons, fused arithmetic, tables and Q transfers passed");
     return 0;
 }
