@@ -34,6 +34,12 @@ extern Ref kIOSurfaceColorSpace;
 extern void IOSurfaceSetValue(Ref, Ref, Ref), IOSurfaceRemoveValue(Ref, Ref);
 extern Ref IOSurfaceCopyValue(Ref, Ref);
 extern unsigned char CFEqual(Ref, Ref);
+extern void IOSurfaceInitDetachModeCode(Ref), IOSurfaceSetDetachModeCode(Ref, size_t, size_t);
+extern size_t IOSurfaceGetDetachModeCode(Ref);
+extern int IOSurfaceSetYCbCrMatrix(Ref, unsigned), IOSurfaceGetYCbCrMatrix(Ref, unsigned *);
+extern int IOSurfaceSetBulkAttachments2(Ref, const void *, size_t, size_t);
+extern int IOSurfaceGetBulkAttachments(Ref, void *, size_t *);
+extern Ref IOSurfaceQueryTransactionList(Ref, size_t, size_t, unsigned);
 
 // Exercise 24C69's real IOSurface client without launching Safari or booting
 // services. The numeric payload is synthetic, matching the 56-byte SetValue
@@ -55,6 +61,21 @@ static int checkPageAttachments(void) {
     }
     IOSurfaceRemoveValue(surface, kIOSurfaceColorSpace);
     if (IOSurfaceCopyValue(surface, kIOSurfaceColorSpace)) return 34;
+    IOSurfaceInitDetachModeCode(surface);
+    size_t original = IOSurfaceGetDetachModeCode(surface);
+    IOSurfaceSetDetachModeCode(surface, 0xff, 0x1234);
+    if (IOSurfaceGetDetachModeCode(surface) != ((original & ~255ul) | 0x34)) return 35;
+    unsigned matrix = 0;
+    if (IOSurfaceSetYCbCrMatrix(surface, 2) || IOSurfaceGetYCbCrMatrix(surface, &matrix) || matrix != 2) return 36;
+    unsigned char fields[132] = {0}, copy[132] = {0};
+    size_t length = sizeof copy;
+    fields[58] = 3;
+    fields[59] = 4;
+    if (IOSurfaceSetBulkAttachments2(surface, fields, sizeof fields, 1ul << 6) ||
+        IOSurfaceGetBulkAttachments(surface, copy, &length) || copy[58] != 2 || copy[59] != 4) return 37;
+    Ref list = IOSurfaceQueryTransactionList(surface, 1, 0, 0);
+    if (!list) return 38;
+    CFRelease(list);
     CFRelease(surface);
     return 0;
 }

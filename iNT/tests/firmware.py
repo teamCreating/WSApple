@@ -903,7 +903,7 @@ class Firmware(unittest.TestCase):
         self.assertEqual(p.returncode, 0, p.stderr[-2000:])
         self.assertIn(b"io-match=IOCoreSurfaceRoot", p.stderr)
         self.assertIn(b"surface-method=0 ", p.stderr)
-        for selector in (9, 10, 11):
+        for selector in (5, 9, 10, 11, 27, 43, 54, 58):
             calls = [line for line in p.stderr.splitlines() if f"surface-method={selector} ".encode() in line]
             self.assertTrue(calls, selector)
             for call in calls:

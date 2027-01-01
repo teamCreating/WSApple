@@ -12,6 +12,10 @@ namespace iuwp {
 // One canonical OSSerializeBinary dictionary in the host-only page. No
 // process-local pointers or guest-controlled addresses survive a transfer.
 struct IOSurfaceValues {
+    struct Unlock {
+        LONG& lock;
+        ~Unlock() { InterlockedExchange(&lock, 0); }
+    };
     LONG lock = 0;
     uint32_t seed = 0, size = 0;
     // An inline get_value reply also carries a 12-byte seed header.

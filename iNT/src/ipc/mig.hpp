@@ -239,6 +239,41 @@ public:
                 q.inlineCapacity != 40 || q.outputLength) return response(m, int32_t(IOSurfaceStore::bad));
             return response(m, 0, surfaceLimits);
         }
+        if (q.selector == 54) {
+            if (q.scalarCount || q.scalarCapacity || q.inputLength || q.outputLength || q.inlineCapacity)
+                return response(m, int32_t(IOSurfaceStore::bad));
+            if (auto kr = surfaces.registerBridgedKeys(q.input)) return response(m, int32_t(kr));
+            return response(m, 0, ioScalarOutput(std::array<uint64_t, 0>{}));
+        }
+        if (q.selector == 5 || q.selector == 27 || q.selector == 43 || q.selector == 58) {
+            const auto& s = q.scalars;
+            const unsigned inputs = q.selector == 5 ? 2 : q.selector == 27 ? 0 : q.selector == 43 ? 4 : 5;
+            if (q.scalarCount != inputs || q.inputLength || q.outputLength || q.inlineCapacity ||
+                q.scalarCapacity != (q.selector == 58 ? 3u : 0u) || s[0] > UINT32_MAX ||
+                q.input.size() != (q.selector == 27 ? 0xa0u : 0u))
+                return response(m, int32_t(IOSurfaceStore::bad));
+            const auto id = uint32_t(s[0]);
+            uint32_t kr;
+            if (q.selector == 58) {
+                // No transaction producer is registered. Leave the caller's
+                // record array untouched and return an empty transaction list.
+                if (!surfaces.view(id)) return response(m, int32_t(IOSurfaceStore::missing));
+                return response(m, 0, ioScalarOutput(std::array<uint64_t, 3>{}));
+            } else if (q.selector == 43) {
+                kr = surfaces.setDetachMode(id, s[1], s[2], s[3]);
+            } else if (q.selector == 5) {
+                if (s[1] > UINT8_MAX) return response(m, int32_t(IOSurfaceStore::bad));
+                std::array<uint8_t, 59> matrix{};
+                matrix[58] = uint8_t(s[1]);
+                kr = surfaces.bulkAttachments(id, matrix.data(), matrix.size(), 1u << 5);
+            } else {
+                const auto data = q.input.data();
+                kr = surfaces.bulkAttachments(field<uint32_t>(data + 0x98), data,
+                                             field<uint64_t>(data + 0x88), field<uint64_t>(data + 0x90));
+            }
+            if (kr) return response(m, int32_t(kr));
+            return response(m, 0, ioScalarOutput(std::array<uint64_t, 0>{}));
+        }
         if (q.selector >= 9 && q.selector <= 11) {
             if (q.scalarCount || q.scalarCapacity || q.inputLength || (q.outputLength && q.selector != 10))
                 return response(m, int32_t(IOSurfaceStore::bad));

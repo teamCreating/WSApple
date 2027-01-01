@@ -12,6 +12,7 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <string>
 #include <vector>
 
 namespace iuwp {
@@ -89,6 +90,16 @@ private:
         std::unique_ptr<IOSurfaceValues> privateValues;
         std::shared_ptr<Shared> shared;
         Header* header() const { return static_cast<Header*>(shared->view.get()); }
+        IOSurfaceValues& attachments() {
+            if (shared) return header()->values;
+            if (!privateValues) privateValues = std::make_unique<IOSurfaceValues>();
+            return *privateValues;
+        }
+        void publishValues(const IOSurfaceValues& values) {
+            auto status = static_cast<uint8_t*>(state.get());
+            InterlockedExchange(reinterpret_cast<LONG*>(status + 0x28), LONG(values.size * 4));
+            InterlockedExchange(reinterpret_cast<LONG*>(status + 0x20), LONG(values.seed));
+        }
         bool held() const { return refs > pending; }
         bool busy() const {
             return locked || (shared && InterlockedCompareExchange(&header()->lock, 0, 0));
@@ -129,6 +140,7 @@ private:
         }
     };
     std::map<uint32_t, Entry> entries;
+    std::vector<std::string> bridgedKeys;
     std::shared_ptr<gpu::Client> graphics;
     // A CPU compositor may lock an imported, GPU-dirty backing. This client
     // can only synchronize those pixels, never bind a texture or take a ticket.
@@ -514,6 +526,93 @@ public:
         ++it->second.refs;
         return 0;
     }
+    // CoreVideo registers the array once per client, without a surface ID.
+    uint32_t registerBridgedKeys(std::span<const uint8_t> input) {
+        if (input.size() < 20 || input.size() % 4) return bad;
+        input = input.subspan(12);
+        auto pop = [&] {
+            uint32_t word;
+            std::memcpy(&word, input.data(), 4);
+            input = input.subspan(4);
+            return word;
+        };
+        if (pop() != 0xd3) return bad;
+        auto array = pop();
+        if ((array >> 24) != 0x82) return bad;
+        std::vector<std::string> keys;
+        for (auto n = array & 0xffffff; n; --n) {
+            if (input.size() < 4) return bad;
+            auto tag = pop(), kind = (tag >> 24) & 127, length = tag & 0xffffff;
+            if (bool(tag >> 31) != (n == 1) || (kind != 8 && kind != 9) || length > input.size()) return bad;
+            std::string_view key(reinterpret_cast<const char*>(input.data()), length);
+            if (key.ends_with('\0')) key.remove_suffix(1);
+            if (key.empty() || key.find('\0') != key.npos) return bad;
+            keys.emplace_back(key);
+            input = input.subspan((length + 3) & ~3u);
+        }
+        if (!input.empty()) return bad;
+        bridgedKeys = std::move(keys);
+        return 0;
+    }
+    static constexpr uint64_t bulkSize = 0x84;
+    uint32_t bulkAttachments(uint32_t id, const uint8_t* bytes, uint64_t length, uint64_t mask,
+                             bool removeBridged = false) {
+        if (length > bulkSize) return bad;
+        auto it = entries.find(id);
+        if (it == entries.end() || !it->second.held()) return missing;
+        auto& e = it->second;
+        auto& values = e.attachments();
+        if (InterlockedCompareExchange(&values.lock, 1, 0)) return busy;
+        IOSurfaceValues::Unlock unlock{values.lock};
+        if (removeBridged && values.size && !bridgedKeys.empty()) {
+            IOSurfaceValues::Dictionary dict;
+            if (values.size > values.words.size() ||
+                !IOSurfaceValues::decode(std::span(values.words).first(values.size), dict)) return bad;
+            auto before = dict.size();
+            for (const auto& key : bridgedKeys) dict.erase(key);
+            if (dict.size() != before) {
+                if (!values.save(dict)) return noMemory;
+                e.publishValues(values);
+            }
+        }
+        // IOSurfaceClient compares individual fields. Mask order differs
+        // from storage order for the fields at bytes 101 and 102.
+        static constexpr struct { uint8_t offset, size; } fields[] = {
+            {0,32}, {32,16}, {48,8}, {56,1}, {57,1}, {58,1}, {59,1}, {60,1},
+            {61,1}, {62,1}, {63,1}, {64,24}, {88,4}, {92,8}, {100,1}, {104,8},
+            {112,4}, {101,1}, {102,1}, {116,12}, {128,2}, {130,2}
+        };
+        auto dst = static_cast<uint8_t*>(e.state.get()) + 0x34;
+        // QuartzCore expects CopyAllValues to return an empty dictionary
+        // when only the fixed-size attachments exist.
+        if (bytes && mask && length == bulkSize && !values.size) {
+            values.save({});
+            e.publishValues(values);
+        }
+        for (auto [offset, size] : fields) {
+            if ((mask & 1) && uint64_t(offset + size) <= length) {
+                if (bytes) std::memcpy(dst + offset, bytes + offset, size);
+                else std::memset(dst + offset, 0, size);
+            }
+            mask >>= 1;
+        }
+        return 0;
+    }
+    uint32_t setDetachMode(uint32_t id, uint64_t mask, uint64_t code, uint64_t stamp) {
+        auto it = entries.find(id);
+        if (it == entries.end() || !it->second.held()) return missing;
+        auto state2 = static_cast<uint8_t*>(it->second.state.get()) + 0x2000;
+        auto mode = reinterpret_cast<LONG64*>(state2 + 0x28);
+        auto old = InterlockedCompareExchange64(mode, 0, 0);
+        for (;;) {
+            auto next = (uint64_t(old) & ~mask) | (code & mask);
+            auto previous = InterlockedCompareExchange64(mode, LONG64(next), old);
+            if (previous == old) break;
+            old = previous;
+        }
+        if (stamp) InterlockedExchange64(reinterpret_cast<LONG64*>(state2 + 0x10), LONG64(stamp));
+        return 0;
+    }
     uint32_t valueMethod(uint32_t selector, std::span<const uint8_t> input, uint32_t capacity,
                          std::vector<uint32_t>& output) {
         if (input.size() <= 12 || (selector != 10 && capacity != 4)) return bad;
@@ -522,13 +621,9 @@ public:
         auto it = entries.find(id);
         if (it == entries.end() || !it->second.held()) return missing;
         auto& e = it->second;
-        if (!e.shared && !e.privateValues) e.privateValues = std::make_unique<IOSurfaceValues>();
-        auto& values = e.shared ? e.header()->values : *e.privateValues;
+        auto& values = e.attachments();
         if (InterlockedCompareExchange(&values.lock, 1, 0)) return busy;
-        struct Unlock {
-            LONG& lock;
-            ~Unlock() { InterlockedExchange(&lock, 0); }
-        } unlock{values.lock};
+        IOSurfaceValues::Unlock unlock{values.lock};
         IOSurfaceValues::Dictionary dict;
         if (values.size > values.words.size()) return bad;
         auto stored = std::span(values.words).first(values.size);
@@ -563,9 +658,7 @@ public:
             if (!values.save(dict)) return noMemory;
         }
         // Publish the dictionary byte count before invalidating client caches.
-        auto status = static_cast<uint8_t*>(e.state.get());
-        InterlockedExchange(reinterpret_cast<LONG*>(status + 0x28), LONG(values.size * 4));
-        InterlockedExchange(reinterpret_cast<LONG*>(status + 0x20), LONG(values.seed));
+        e.publishValues(values);
         output = {values.seed};
         return 0;
     }
@@ -727,6 +820,8 @@ public:
             if (index == 3) e.unlock();
             return 0;
         }
+        if (index == 8 || index == 9)
+            return bulkAttachments(n, nullptr, bulkSize, index == 8 ? 0xe0 : options, index == 8);
         if (index != 4 && index != 5) return unsupported;
         if (options || seedOut) return bad;
         // 4 precedes the final release. Only 5 drops a reference.

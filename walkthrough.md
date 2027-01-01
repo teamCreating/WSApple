@@ -5983,3 +5983,9 @@ The same standalone program now exits 0. Rebuilt the host and surface guest. Fro
 WebContent requested MIG 3405 flavor 22 with 93 words 15 times in sf11 and three in sf12. The isolated taskinfo guest reproduced kr=4 and exited 25 on the previous host. Added self-task VM accounting using mapped guest ranges, resident pages, private backing and remaining budget. Return revision-limited fields at iDroid's 24C69 offsets. Peak fields track observed maxima at query time. Restricted task-name rights are unchanged.
 
 Rebuilt the x64 host. Runtime.test_task_dyld_info now passes with the 38- and 93-word queries and Runtime.test_protected_thread_exceptions passes. No system boot. For the previously reported WebKit send timeouts, all timed-out dba0dba buffer/port/size tuples from sf10 WebContent and the sf11/sf12 Safari and WebKit workers had a later successful send. Preserved queue backpressure.
+
+## 2027-01-01 16:43:38 +08:00 — Implement IOSurface color metadata, detach state and transaction queries
+
+The old standalone ARM64 surface test failed at detach-mode readback (exit 35). Matched the 24C69 client call layouts to selectors 5, 27, 43, 54 and 58. Store the YCbCr matrix and masked bulk fields in the shared status page, update masked detach bits and timestamp in its second block, register CoreVideo's bridged keys and clear them on recycling. Validate the local reference before reporting an empty transaction list, as the runtime has no transaction producer. Use iDroid f8799cc5's bulk field layout and dictionary publication behavior.
+
+Firmware.test_application_iosurface passed in 0.828 seconds against the stock 24C69 frameworks without System Mode. The test checks successful replies for all eight tested attachment and transaction methods. Both trust_ports runs passed, including cross-task metadata, invalid length rollback, masked clearing and stale transaction IDs.

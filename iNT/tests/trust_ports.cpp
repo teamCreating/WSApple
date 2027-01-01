@@ -3195,6 +3195,35 @@ static int bootSurfacePorts(auto& tx, auto& rx, uint32_t inbox, auto receive, ui
     getValue[5] = id;
     getValue[17] = 128;
     CHECK(!rpc(tx, source, getValue) && !sent[8] && !sent[9]);
+    // Bulk color metadata and detach code are read directly by the other
+    // task from the two shared status blocks, not via a fresh lookup.
+    uint32_t bulk[55]{0, 1, 27, 0, 160};
+    auto bytes = reinterpret_cast<uint8_t*>(bulk + 5);
+    bytes[58] = 2;
+    bytes[59] = 3;
+    bytes[100] = 1;
+    bulk[39] = 132;
+    bulk[41] = 0x4060;
+    bulk[43] = id;
+    CHECK(!rpc(tx, source, bulk) && !sent[8]);
+    auto state = static_cast<const uint8_t*>(views.at(status).owner.get());
+    auto tags = state + 0x34;
+    CHECK(tags[58] == 2 && tags[59] == 3 && tags[100] == 1);
+    bulk[39] = 133;
+    bytes[58] = 7;
+    CHECK(!rpc(tx, source, bulk) && sent[8] == iuwp::IOSurfaceStore::bad && tags[58] == 2);
+    CHECK(!rx.trap(M_iokit_user_client_trap, {target, 9, lookup[4], 0x40}));
+    CHECK(tags[58] == 2 && !tags[59] && tags[100] == 1);
+    CHECK(!rx.trap(M_iokit_user_client_trap, {target, 8, lookup[4]}));
+    CHECK(!tags[58] && tags[100] == 1);
+    uint32_t mode[23]{0, 1, 43, 4, id, 0, 0xff, 0, 0x134, 0, 77};
+    CHECK(!rpc(tx, source, mode) && !sent[8] && state[0x2028] == 0x34 && state[0x2010] == 77);
+    uint32_t transactions[25]{0, 1, 58, 5, id};
+    transactions[20] = 3;
+    CHECK(!rpc(tx, source, transactions) && !sent[8] && sent[10] == 3 &&
+          !sent[11] && !sent[12] && !sent[13] && !sent[14] && !sent[15] && !sent[16]);
+    transactions[4] = 0;
+    CHECK(!rpc(tx, source, transactions) && sent[8] == iuwp::IOSurfaceStore::missing);
     // Both tasks observe the same purgeability even with task-local IDs.
     uint32_t purge[19]{0, 1, 20, 2, id, 0, 1};
     purge[14] = 1;
