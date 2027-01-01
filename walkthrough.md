@@ -6090,3 +6090,11 @@ Compared with the previous four-lane-only fast path on one logical CPU (affinity
 Musiver's background runtime duplicated a kqueue and submitted a wakeup registration with the same input and output buffer. The host rejected EV_RECEIPT with ENOTSUP. Return per-change EV_ERROR receipts for both event layouts without collecting pending readiness, preserve the caller's udata and stop at output capacity. Test mixed success and failure, in-place buffers, deferred user readiness and wide deletion.
 
 The updated kqread test and the kqvnode guest passed. The network suite passed 16 tests with 8 skipped without a system root. Musiver logged build.complete and initialized its server manager. The next issue was an entrance animation stuck at low opacity.
+
+## 2027-01-01 23:26:55 +08:00 — x64 ARM64 vector comparisons, table lookup, Q transfers and fused arithmetic
+
+Batch FP32 FCMEQ, FCMGE and FCMGT for .2S and .4S. Use SSSE3 shuffles with explicit high-nibble masks for TBL and TBX, including multi-register wraparound. Dispatch ordinary FP32 FMLA and FMLS to hardware FMA only when AVX state is enabled and rounding, sticky flags and operand bounds permit it. Preserve scalar paths for exceptional values and unsupported host features. Reuse paired memory checks for each 128-bit Q transfer in LDR, STR, LDP and STP, preserving two ordered 64-bit accesses on misses. Reload the high lane after a first-word MMIO callback.
+
+Linked the x64 host. The new vector test passed with paired memory enabled and disabled, including scalar result and FPSR comparisons, forced feature fallbacks, all byte indices, overlapping register tables, MMIO mutation, page crossings and restart on 4 KiB and 16 KiB pages. Ten existing x64 Unicorn probes passed (neon_f32, budget, pair_load, pair_store, compare, indirect, shared_tlb, svc, svc_result, store_exit).
+
+Local instruction microbenchmarks compared the previous two-lane build with this one. Each pinned run executed one million triplets. Two ABBA blocks yielded 16 samples per build after warmup. Median thread cycles fell 61.0% for FP32 comparison, 54.1% for single-register TBL/TBX, 33.2% for Q stores and loads, and 75.8% for fused arithmetic. These figures depend on the CPU and input mix. No game was launched.

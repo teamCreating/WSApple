@@ -1,0 +1,222 @@
+--- a/qemu/tcg/i386/tcg-target.inc.c
++++ b/qemu/tcg/i386/tcg-target.inc.c
+@@ -159,6 +159,7 @@
+    it there.  Therefore we always define the variable.  */
+ bool have_bmi1;
+ bool have_popcnt;
++bool iuwp_have_fma, iuwp_have_ssse3;
+ bool have_avx1;
+ bool have_avx2;
+
+@@ -3771,6 +3772,7 @@
+            need to probe for it.  */
+         have_movbe = (c & bit_MOVBE) != 0;
+         have_popcnt = (c & bit_POPCNT) != 0;
++        iuwp_have_ssse3 = (c & bit_SSSE3) != 0;
+
+         /* There are a number of things we must check before we can be
+            sure of not hitting invalid opcode.  */
+@@ -3788,6 +3790,7 @@
+ #endif
+             if ((xcrl & 6) == 6) {
+                 have_avx1 = (c & bit_AVX) != 0;
++                iuwp_have_fma = have_avx1 && (c & bit_FMA);
+                 have_avx2 = (b7 & bit_AVX2) != 0;
+             }
+         }
+--- a/qemu/target/arm/translate-a64.c
++++ b/qemu/target/arm/translate-a64.c
+@@ -941,6 +941,16 @@
+ /*
+  * Store from FP register to memory
+  */
++#ifdef IUWP_PAIR_LOAD
++static bool iuwp_pair_q(DisasContext *s)
++{
++    TCGContext *tcg_ctx = s->uc->tcg_ctx;
++    return !s->be_data && s->uc->iuwp_cache_end > s->uc->iuwp_cache_base &&
++           s->uc->iuwp_local_stop && !s->uc->no_exit_request &&
++           !tcg_ctx->delay_slot_flag && !tcg_uc_has_hookmem(tcg_ctx);
++}
++#endif
++
+ static void do_fp_st(DisasContext *s, int srcidx, TCGv_i64 tcg_addr, int size)
+ {
+     TCGContext *tcg_ctx = s->uc->tcg_ctx;
+@@ -950,6 +960,14 @@
+     if (size < 4) {
+         tcg_gen_qemu_st_i64(tcg_ctx, tmp, tcg_addr, get_mem_index(s),
+                             s->be_data + size);
++#ifdef IUWP_PAIR_STORE
++    } else if (size == 4 && iuwp_pair_q(s)) {
++        TCGv_i64 hi = tcg_temp_new_i64(tcg_ctx);
++        tcg_gen_ld_i64(tcg_ctx, hi, tcg_ctx->cpu_env, fp_reg_hi_offset(s, srcidx));
++        /* IDs 32..63 name the high D lane for a slow-path reload. */
++        tcg_gen_iuwp_stp(tcg_ctx, tmp, hi, tcg_addr, get_mem_index(s), 32 + srcidx);
++        tcg_temp_free_i64(tcg_ctx, hi);
++#endif
+     } else {
+         bool be = s->be_data == MO_BE;
+         TCGv_i64 tcg_hiaddr = tcg_temp_new_i64(tcg_ctx);
+@@ -980,6 +998,11 @@
+         MemOp memop = s->be_data + size;
+         tmphi = tcg_const_i64(tcg_ctx, 0);
+         tcg_gen_qemu_ld_i64(tcg_ctx, tmplo, tcg_addr, get_mem_index(s), memop);
++#ifdef IUWP_PAIR_LOAD
++    } else if (size == 4 && iuwp_pair_q(s)) {
++        tmphi = tcg_temp_new_i64(tcg_ctx);
++        tcg_gen_iuwp_ldp(tcg_ctx, tmplo, tmphi, tcg_addr, get_mem_index(s));
++#endif
+     } else {
+         bool be = s->be_data == MO_BE;
+         TCGv_i64 tcg_hiaddr;
+@@ -11416,6 +11439,21 @@
+     case 0x7c: /* FCMGT */
+         if (!fp_access_check(s)) {
+             return;
++        }
++        if (!size) {
++            switch (fpopcode) {
++            case 0x1c: /* FCMEQ */
++            case 0x5c: /* FCMGE */
++            case 0x7c: /* FCMGT */
++                gen_gvec_op3_fpst(s, is_q, rd, rn, rm, false, fpopcode,
++                                  gen_helper_iuwp_cmp_s);
++                return;
++            case 0x19: /* FMLA */
++            case 0x39: /* FMLS */
++                gen_gvec_op3_fpst(s, is_q, rd, rn, rm, false, fpopcode == 0x39,
++                                  gen_helper_iuwp_fma_s);
++                return;
++            }
+         }
+         /* Keep vector operands together instead of emitting one call per lane. */
+         if (!size && (fpopcode == 0x1a || fpopcode == 0x3a || fpopcode == 0x5b)) {
+--- a/qemu/target/arm/helper.h
++++ b/qemu/target/arm/helper.h
+@@ -610,6 +610,8 @@
+ DEF_HELPER_FLAGS_4(gvec_frsqrte_s, TCG_CALL_NO_RWG, void, ptr, ptr, ptr, i32)
+ DEF_HELPER_FLAGS_4(gvec_frsqrte_d, TCG_CALL_NO_RWG, void, ptr, ptr, ptr, i32)
+
++DEF_HELPER_FLAGS_5(iuwp_cmp_s, TCG_CALL_NO_RWG, void, ptr, ptr, ptr, ptr, i32)
++DEF_HELPER_FLAGS_5(iuwp_fma_s, TCG_CALL_NO_RWG, void, ptr, ptr, ptr, ptr, i32)
+ DEF_HELPER_FLAGS_5(iuwp_fadd_2s, TCG_CALL_NO_RWG, void, ptr, ptr, ptr, ptr, i32)
+ DEF_HELPER_FLAGS_5(iuwp_fsub_2s, TCG_CALL_NO_RWG, void, ptr, ptr, ptr, ptr, i32)
+ DEF_HELPER_FLAGS_5(iuwp_fmul_2s, TCG_CALL_NO_RWG, void, ptr, ptr, ptr, ptr, i32)
+--- a/qemu/target/arm/helper-a64.c
++++ b/qemu/target/arm/helper-a64.c
+@@ -178,9 +178,33 @@
+     return float64_mul(a, b, fpst);
+ }
+
++#include <tmmintrin.h>
++extern bool iuwp_have_ssse3;
++
++/* PSHUFB takes a four-bit index. Select one register per lane before
++ * merging so out-of-range indices retain the original TBX byte. */
++static __attribute__((target("ssse3"))) uint64_t
++iuwp_shuffle(CPUARMState *env, uint64_t result, uint64_t indices,
++             unsigned rn, unsigned count)
++{
++    __m128i idx = _mm_cvtsi64_si128(indices);
++    __m128i out = _mm_cvtsi64_si128(result);
++    for (unsigned i = 0; i < count; ++i) {
++        __m128i table = _mm_loadu_si128((void *)aa64_vfp_qreg(env, (rn + i) & 31));
++        __m128i valid = _mm_cmpeq_epi8(_mm_and_si128(idx, _mm_set1_epi8(-16)),
++                                       _mm_set1_epi8(i * 16));
++        out = _mm_or_si128(_mm_andnot_si128(valid, out),
++                           _mm_and_si128(valid, _mm_shuffle_epi8(table, idx)));
++    }
++    return _mm_cvtsi128_si64(out);
++}
++
+ uint64_t HELPER(simd_tbl)(CPUARMState *env, uint64_t result, uint64_t indices,
+                           uint32_t rn, uint32_t numregs)
+ {
++    if (iuwp_have_ssse3) {
++        return iuwp_shuffle(env, result, indices, rn, numregs);
++    }
+     /* Helper function for SIMD TBL and TBX. We have to do the table
+      * lookup part for the 64 bits worth of indices we're passed in.
+      * result is the initial results vector (either zeroes for TBL
+--- a/qemu/target/arm/vec_helper.c
++++ b/qemu/target/arm/vec_helper.c
+@@ -704,6 +704,78 @@
+     __m128i lo = _mm_cmpgt_epi32(mag, _mm_set1_epi32((77 << 23) - 1));
+     __m128i hi = _mm_cmpgt_epi32(_mm_set1_epi32(177 << 23), mag);
+     return _mm_or_si128(zero, _mm_and_si128(lo, hi));
++}
++
++#include <immintrin.h>
++extern bool iuwp_have_fma;
++
++static inline __m128i iuwp_read_s(void *p, unsigned size)
++{
++    return size == 8 ? _mm_loadl_epi64(p) : _mm_loadu_si128(p);
++}
++
++static inline void iuwp_write_s(void *p, __m128 x, unsigned size)
++{
++    if (size == 8) {
++        _mm_storel_epi64(p, _mm_castps_si128(x));
++    } else {
++        _mm_storeu_ps(p, x);
++    }
++}
++
++void HELPER(iuwp_cmp_s)(void *vd, void *vn, void *vm, void *stat, uint32_t desc)
++{
++    unsigned size = simd_oprsz(desc), op = simd_data(desc);
++    __m128i a = iuwp_read_s(vn, size), b = iuwp_read_s(vm, size);
++    __m128i ok = _mm_and_si128(iuwp_ordinary_f32(a), iuwp_ordinary_f32(b));
++    if (_mm_movemask_epi8(ok) == 0xffff) {
++        __m128 x = _mm_castsi128_ps(a), y = _mm_castsi128_ps(b);
++        __m128 r = op == 0x1c ? _mm_cmpeq_ps(x, y) :
++                   op == 0x5c ? _mm_cmple_ps(y, x) : _mm_cmplt_ps(y, x);
++        iuwp_write_s(vd, r, size);
++    } else {
++        uint32_t *d = vd, *n = vn, *m = vm;
++        for (unsigned i = 0; i < size / 4; ++i) {
++            d[i] = op == 0x1c ? HELPER(neon_ceq_f32)(n[i], m[i], stat) :
++                   op == 0x5c ? HELPER(neon_cge_f32)(n[i], m[i], stat) :
++                                HELPER(neon_cgt_f32)(n[i], m[i], stat);
++        }
++    }
++    clear_tail(vd, size, simd_maxsz(desc));
++}
++
++/* Inputs in the ordinary range have products below 2^100. Cancellation
++ * against a nonzero accumulator requires a product near or above 2^-51,
++ * whose 48-bit significand cannot leave a subnormal difference. */
++static __attribute__((target("avx,fma"))) bool
++iuwp_fused(void *vd, void *vn, void *vm, unsigned size, bool sub)
++{
++    __m128i a = iuwp_read_s(vn, size), b = iuwp_read_s(vm, size);
++    __m128i c = iuwp_read_s(vd, size);
++    __m128i ok = _mm_and_si128(iuwp_ordinary_f32(a), iuwp_ordinary_f32(b));
++    if (_mm_movemask_epi8(_mm_and_si128(ok, iuwp_ordinary_f32(c))) != 0xffff) {
++        return false;
++    }
++    __m128 x = _mm_castsi128_ps(a), y = _mm_castsi128_ps(b), z = _mm_castsi128_ps(c);
++    iuwp_write_s(vd, sub ? _mm_fnmadd_ps(x, y, z) : _mm_fmadd_ps(x, y, z), size);
++    return true;
++}
++
++void HELPER(iuwp_fma_s)(void *vd, void *vn, void *vm, void *stat, uint32_t desc)
++{
++    float_status *fp = stat;
++    unsigned size = simd_oprsz(desc);
++    bool sub = simd_data(desc);
++    if (!(iuwp_have_fma && (fp->float_exception_flags & float_flag_inexact) &&
++          fp->float_rounding_mode == float_round_nearest_even &&
++          (_mm_getcsr() & 0x7f80) == 0x1f80 && iuwp_fused(vd, vn, vm, size, sub))) {
++        float32 *d = vd, *n = vn, *m = vm;
++        for (unsigned i = 0; i < size / 4; ++i) {
++            float32 x = sub ? float32_chs(n[i]) : n[i];
++            d[i] = float32_muladd(x, m[i], d[i], 0, fp);
++        }
++    }
++    clear_tail(vd, size, simd_maxsz(desc));
+ }
+
+ #define IUWP_F32_OP(NAME, FUNC, SIMD, NARROW)                                      \

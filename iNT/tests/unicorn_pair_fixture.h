@@ -60,7 +60,7 @@ static uc_engine *open_engine(unsigned page, const uint32_t *code, size_t bytes)
     return open_fixture(page, code, bytes, true);
 }
 
-static uint64_t cycles(void) {
+static inline uint64_t cycles(void) {
     ULONG64 result;
     REQUIRE(QueryThreadCycleTime(GetCurrentThread(), &result));
     return result;

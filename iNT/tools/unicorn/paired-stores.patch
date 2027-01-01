@@ -2,7 +2,7 @@ diff --git a/qemu/accel/tcg/tcg-runtime.c b/qemu/accel/tcg/tcg-runtime.c
 index c23793e..be75e5d 100644
 --- a/qemu/accel/tcg/tcg-runtime.c
 +++ b/qemu/accel/tcg/tcg-runtime.c
-@@ -286,4 +286,14 @@ void iuwp_stq_le_mmu(CPUArchState *env, target_ulong addr, uint64_t value,
+@@ -286,4 +286,15 @@ void iuwp_stq_le_mmu(CPUArchState *env, target_ulong addr, uint64_t value,
      }
  }
 +
@@ -12,8 +12,9 @@ index c23793e..be75e5d 100644
 +                     TCGMemOpIdx oi, uintptr_t retaddr, unsigned rt2)
 +{
 +    iuwp_stq_le_mmu(env, addr, lo, oi, retaddr);
-+    /* A first-word MMIO callback may have replaced the second GPR. */
-+    iuwp_stq_le_mmu(env, addr + 8, env->xregs[rt2], oi, retaddr);
++    /* Reload after MMIO, including the upper half of a Q register. */
++    uint64_t hi = rt2 < 32 ? env->xregs[rt2] : aa64_vfp_qreg(env, rt2 - 32)[1];
++    iuwp_stq_le_mmu(env, addr + 8, hi, oi, retaddr);
 +}
  #endif
 

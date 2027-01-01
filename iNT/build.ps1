@@ -114,6 +114,9 @@ try {
                 $neonTest = "build/$architecture/unicorn_neon_f32.exe"
                 Invoke-BuildTool $zig cc -target $target -O2 -Wall -Wextra "-Ibuild/$architecture/include" tests/unicorn_neon_f32.c "build/$architecture/unicorn.a" -o $neonTest
                 Invoke-BuildTool "./$neonTest"
+                $vectorTest = "build/$architecture/unicorn_vector.exe"
+                Invoke-BuildTool $zig cc -target $target -O2 -Wall -Wextra "-Ibuild/$architecture/include" tests/unicorn_vector.c "build/$architecture/unicorn.a" -o $vectorTest
+                Invoke-BuildTool "./$vectorTest"
                 $registrationTest = "build/$architecture/unicorn_launchd.exe"
                 Invoke-BuildTool $zig c++ -target $target -std=c++20 -O2 -Wall -Wextra -Isrc "-Ibuild/$architecture/include" tests/unicorn_launchd.cpp "build/$architecture/unicorn.a" -o $registrationTest
                 Invoke-BuildTool "./$registrationTest"

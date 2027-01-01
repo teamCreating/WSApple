@@ -48,6 +48,8 @@ if ($Architecture -eq 'x64') {
     $key += " $((Get-FileHash -LiteralPath $compareRegister).Hash)"
     $entryPoll = "$PSScriptRoot/unicorn/x64-entry-poll.patch"
     $neonF32 = "$PSScriptRoot/unicorn/neon-f32.patch"
+    $neonVector = "$PSScriptRoot/unicorn/neon-vector.patch"
+    $key += " $((Get-FileHash -LiteralPath $neonVector).Hash)"
     $key += " $((Get-FileHash -LiteralPath $neonF32).Hash)"
     $key += " $((Get-FileHash -LiteralPath $entryPoll).Hash)"
     $revokeExec = "$PSScriptRoot/unicorn/revoke-exec.patch"
@@ -177,6 +179,9 @@ try {
         (Get-Content -LiteralPath $neonF32 -Raw).Replace("`r`n", "`n") |
             git -C $repo apply --cached --whitespace=error -
         if ($LASTEXITCODE) { throw 'Cannot lower ARM64 vector floating-point arithmetic' }
+        (Get-Content -LiteralPath $neonVector -Raw).Replace("`r`n", "`n") |
+            git -C $repo apply --cached --whitespace=error -
+        if ($LASTEXITCODE) { throw 'Cannot lower ARM64 vector comparisons, table lookups, FMA and Q accesses' }
         (Get-Content -LiteralPath $revokeExec -Raw).Replace("`r`n", "`n") |
             git -C $repo apply --cached --whitespace=error -
         if ($LASTEXITCODE) { throw 'Cannot invalidate translated code on execute permission removal' }
@@ -270,6 +275,8 @@ $config
                "-I$stage/qemu/include", "-I$stage/include", "-I$stage/qemu/tcg", "-I$stage/qemu/tcg/$backend")
     if ($Architecture -eq 'x64') {
         $flags += '-O3', '-mcx16'
+        if ($PairedLoads) { $flags += '-DIUWP_PAIR_LOAD' }
+        if ($PairedStores) { $flags += '-DIUWP_PAIR_STORE' }
     } else {
         $flags += '-O2'
         # Zig's Windows ARM64 runtime does not supply Clang's cache flush helper.
