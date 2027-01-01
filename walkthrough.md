@@ -5430,3 +5430,20 @@ Compared this branch with 94d840c in separate x64 release builds on Windows. Eac
 A then B reached spawn 64 in 22.946 and 21.041 seconds. The first samples contained 48 and 47 hosts with 4,340.19 and 4,360.06 MiB private commit. Both runs had 45 observed proxy launches among the first 64. Their median check_us fell from 188 to 154 microseconds and the total fell from 8.83 to 7.77 ms. That difference accounts for only about one millisecond. Scheduling variability dominates the overall time comparison.
 
 Ran tests/service_image_cache.cpp with the prepared root and /usr/libexec/xpcproxy. The fixture rejects stale trust and changed content. Five repetitions yielded 25 batches of 128 opens per arm. Median batch time was 128.785 ms for original parse and verification and 126.109 ms with reuse. Smaller trial batches changed direction under different loads. This is a small local saving. The underlying guest service exits still need separate diagnosis.
+
+## 2027-01-01 13:09:10 +08:00 | Phase 5A Perf 2 service opens relative to the firmware mount
+
+The first Perf 2 change reused verification results but still walked the host path from the drive root for each launch. The boot child table now uses the existing MountRoots and Path resolver for launchd services on the firmware mount. The validated host directory handles stay open for the table lifetime. Guest directories and the file are opened afresh relative to the root, with reparse and alias checks on the selected handles. The child still receives the pinned file. Every inspection hit still requires the entire selected image to match under the same trust object and guest path. Application helpers, application containers, extensions and ordinary launches retain their existing paths. No guest executable names select this optimization.
+
+Added a standalone service_image_cache check to the test build. It exercises missing mounts, root changes, replacement of a guest directory, invalid components, aliases and recovery after an alias is removed. The optional signed-image fixture also checks changed bytes and missing trust. Pass a prepared firmware root and a service path to compare the old and new open paths with identical inspection reuse. Across three ABBA cycles of 128 opens per batch, median batch times in ms were 111.44 to 31.78 for xpcproxy, 96.66 to 20.61 for dirs_cleaner and 201.06 to 121.63 for usermanagerd. The 39 ARM64 runtime tests passed on each host.
+
+Compared the previous Perf 2 x64 release host at 8607003 (A) with this branch (B), independently of newer main changes. Used 24C69 and four fresh copies of the same stopped volume, rebinding 9,357 live owner records on each. Kept 192 slots, idle exit, clock divisor 3, network off and a 390x844@3 GPU window. Timed the first launchd clock to metric-spawn 64. Summed open_us for the first 64 launches including 45 proxy launches per run. All runs closed normally and no other iuwp host was observed.
+
+| Run | Seconds to spawn 64 | Open total (ms) | Median open (us) | Sample spawns / live hosts | Private commit (MiB) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| A1 | 19.592 | 144.421 | 2355.5 | 64 / 47 | 4314.74 |
+| B1 | 18.839 | 38.648 | 527.5 | 64 / 48 | 4245.38 |
+| B2 | 19.982 | 34.948 | 524.5 | 65 / 48 | 4383.14 |
+| A2 | 20.159 | 142.178 | 2294.5 | 65 / 48 | 4452.65 |
+
+Mean open time across 64 launches fell from 143.30 to 36.80 ms (74.3%). Mean time to launch 64 fell from 19.876 to 19.410 seconds (2.3%). The open savings explain only part of that difference. Summed create_us rose from 1,921 to 2,013 ms. Two pairs cannot establish a reliable overall speedup. The first host poll at or after the marker averaged 4,383.70 versus 4,314.26 MiB, with varying live counts. These early samples do not measure steady-state memory, first-frame time or input latency.
