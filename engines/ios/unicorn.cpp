@@ -22,6 +22,7 @@ extern "C" void iuwp_enable_identity_ram(uc_engine*);
 extern "C" uc_err iuwp_paged_unmap(uc_engine*, uint64_t, uint64_t);
 extern "C" size_t iuwp_native_bytes();
 extern "C" void iuwp_native_attach(uc_engine*, const void*, void*, uint64_t[2]);
+extern "C" void iuwp_native_peers(uc_engine*, const void*, const void*, uint64_t[2]);
 extern "C" void iuwp_svc_result(uc_engine*, uint64_t, bool, bool, uint32_t);
 #endif
 extern "C" uint32_t* iuwp_attach_budget(uc_engine*, uint32_t, uint64_t, uint64_t, bool);
@@ -51,15 +52,34 @@ class Engine final : public Memory {
 #if defined(__x86_64__) || defined(_M_X64)
     system_process::View bodies;
     uint64_t nativeStats[2]{};
+    std::array<system_process::View, 2> peerViews;
+    uint64_t peerStats[2]{};
+    uint32_t producerSlot = 0;
+
+    static void reservePeer(system_process::Handle& read, system_process::Handle& write, DWORD bytes) {
+        system_process::Handle section(CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr,
+            PAGE_READWRITE, 0, bytes, nullptr));
+        if (!section) return;
+        HANDLE copy = nullptr;
+        if (!DuplicateHandle(GetCurrentProcess(), section.get(), GetCurrentProcess(),
+                             &copy, FILE_MAP_READ, FALSE, 0)) return;
+        system_process::Handle reader(copy);
+        if (!DuplicateHandle(GetCurrentProcess(), section.get(), GetCurrentProcess(),
+                             &copy, FILE_MAP_WRITE, FALSE, 0)) return;
+        read = std::move(reader);
+        write.reset(copy);
+    }
+
     void attachBodies(const Mounts& paths) {
         if (!paths.systemChildren) return;
-        auto& reader = paths.systemChildren->nativeReader;
+        auto& table = *paths.systemChildren;
+        auto& reader = table.nativeReader;
         const auto bytes = iuwp_native_bytes();
         if (paths.init) {
             auto setting = std::getenv("IUWP_BOOT_NATIVE_BODIES");
             if (!setting || std::string_view(setting) != "1") return;
-            // Only the root maps writable pages. Its mapping handle is
-            // never inherited and no guest receives the section.
+            // Only the root can write this section. No mapping is exposed
+            // to a guest. The optional peer sections use distinct handles.
             system_process::Handle section(CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr,
                 PAGE_READWRITE, 0, DWORD(bytes), nullptr));
             HANDLE copy = nullptr;
@@ -71,9 +91,38 @@ class Engine final : public Memory {
             bodies.reset(writer);
             reader = std::move(restricted);
             iuwp_native_attach(uc, nullptr, writer, nativeStats);
+            auto peers = std::getenv("IUWP_BOOT_NATIVE_PRODUCERS");
+            if (peers && std::string_view(peers) == "1" && paths.signing.systemServiceLauncher)
+                for (size_t i = 0; i < table.nativePeers.size(); ++i)
+                    reservePeer(table.nativePeers[i], table.nativePublishers[i], DWORD(bytes));
         } else if (reader && paths.systemParent == 1) {
+            // Recheck on every exec, before mapping anything. A proxy can
+            // transition to an application or extension in the same host.
+            constexpr auto trusted = codesign::bootStatusPlatform | codesign::bootStatusSigned |
+                                     codesign::bootStatusValid;
+            if (table.nativeProducer && (!paths.systemService || paths.systemApplication ||
+                paths.systemWidget || (paths.signing.flags & trusted) != trusted)) {
+                table.nativePeers[table.nativeProducer - 1].reset();
+                table.nativeProducer = 0;
+            }
             bodies.reset(MapViewOfFile(reader.get(), FILE_MAP_READ, 0, 0, bytes));
-            if (bodies) iuwp_native_attach(uc, bodies.get(), nullptr, nativeStats);
+            if (!bodies) return;
+            void* writer = nullptr;
+            const void* inputs[2]{};
+            for (size_t i = 0; i < table.nativePeers.size(); ++i) {
+                auto& peer = table.nativePeers[i];
+                if (!peer) continue;
+                if (table.nativeProducer == i + 1) {
+                    writer = MapViewOfFile(peer.get(), FILE_MAP_WRITE, 0, 0, bytes);
+                    peerViews[i].reset(writer);
+                    if (writer) producerSlot = table.nativeProducer;
+                } else {
+                    peerViews[i].reset(MapViewOfFile(peer.get(), FILE_MAP_READ, 0, 0, bytes));
+                    inputs[i] = peerViews[i].get();
+                }
+            }
+            iuwp_native_attach(uc, bodies.get(), writer, nativeStats);
+            if (inputs[0] || inputs[1]) iuwp_native_peers(uc, inputs[0], inputs[1], peerStats);
         }
     }
 #endif
@@ -844,6 +893,9 @@ public:
 #if defined(__x86_64__) || defined(_M_X64)
         if (bodies && (trace || system_process::bootMetrics()))
             std::fprintf(stderr, "native-bodies published=%llu reused=%llu\n", nativeStats[0], nativeStats[1]);
+        if ((peerViews[0] || peerViews[1]) && (trace || system_process::bootMetrics()))
+            std::fprintf(stderr, "native-producers slot=%u hits0=%llu hits1=%llu\n",
+                         producerSlot, peerStats[0], peerStats[1]);
 #endif
     }
     Engine(const Engine&) = delete;

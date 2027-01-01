@@ -5777,3 +5777,38 @@ Both isolated boots used 192 process slots, the GPU bridge, a 390x844@3 logical 
 - The times are individual observations on a busy host. Neither run establishes Home Screen readiness, interaction, or a repeatable queue improvement. No guest credentials or passcode input were used.
 
 The main x64 build completed with pwsh -NoProfile -File iNT/build.ps1 -Test (exit 0, .local/first-index-build.log). Its network and installation suites skipped 8 and 4 tests respectively. All 70 cache/system-root tests passed. The separate Phase 5A offline suite passed all 94 tests.
+
+## 2027-01-01 03:05:39 +08:00 — JIT 2, share additional native bodies from verified boot workers
+
+Added IUWP_BOOT_NATIVE_PRODUCERS as an optional companion to IUWP_BOOT_NATIVE_BODIES. The verified launchd translator keeps its original section. Two independent 16,384-slot anonymous sections add 12 MiB of bounded mapping capacity. The first eligible signed direct service and the first verified proxy worker each get a single write grant. Other worker views stay read-only. The host removes inheritance from peer handles and drops the grant if exec leaves the verified service role. An exited producer's section is never reassigned. Readers check launchd first and then exact-match peer records without waiting for incomplete slots. Per-engine hit counts identify the source and remain a subset of reuse totals. Production defaults are unchanged.
+
+Ran nine x64 fixtures against the private instrumented experiment archive with a separate test-only no-op observer object for the stock counter ABI. The native fixture used four real Windows processes to verify restricted write access, distinct A64 instructions at identical PCs in all three sections, peer selection, mismatch handling, hook fallback, budgets, branch results and execute revocation. Regions, budget, SVC, SVC result, store exit, comparisons, indirect branches and shared TLB also passed. These are functional checks. Full System Mode results are recorded separately.
+
+## 2027-01-01T04:18:45+08:00 — JIT 2 full-service A/B on 24C69
+
+Ran B then A with fixed dyld history, launchd body sharing, fresh data and the full service inventory. Added reproducible test-only counters, paired worker analysis and records under iNT/docs/jit-2. Generated code changed from 11258.3 to 12915.65 MiB, rotations from 1199 to 1370 and the native copy rate from 3.454% to 7.908%. Both runs loaded SpringBoard but reached the 180-second time limit without a frame. Memory pressure, a saturated host table and heterogeneous core placement limit timing conclusions. No merge or production default change.
+
+## 2027-01-01T04:47:19+08:00 — JIT 2 supplementary system panel pair
+
+Isolated the 300-second GPU panel pair from the original full-service runs.
+Checked the seed digest, live record count, service policy, guest clock and GPU selection.
+Updated reporting for the guest clock divisor and recorded panel file timing and pixel range.
+The two new publishers raised reuse from 0.230% to 6.058%, but the first panel file appeared 4.5 s later and both captures were nearly black (maximum RGB component 2 and 1). Even among the 195 matched proxy transfers, higher reuse coincided with a higher median elapsed time per block. P-core share also differed by 4.2 percentage points. The data support broader reuse without establishing any startup speedup. Neither run verifies an interactive desktop. Details and counters are in iNT/docs/jit-2.
+
+## 2027-01-01T11:41:18+08:00 — JIT 2 compact native directory and x64 unit verification
+
+Moved publication tags into a 64 KiB directory per session section to avoid pulling payload pages into a worker on ordinary misses. Check block eligibility before touching a reader view and skip the instruction and IR scan for occupied publication slots. Release publication, acquire reads, exact guest word checks, local IR validation and single-writer rights remain in place. Defaults are unchanged. Use matching builds across workers because the anonymous section layout changed.
+
+Built regular x64 archives for c898165 and this change. All ten functional fixtures passed on the new archive, covering native sharing, launchd, budget, SVC, SVC result, comparisons, indirect branches, shared TLB, regions and store exit. New guards exercise inaccessible payloads, ineligible blocks, tag collisions, length and an initially zero tag. Ran the optional unit probe in 12 alternating pairs on each of LP 10 and LP 4. Both versions reused 612 out of 8,192 mixed requests. Fresh view resident pages fell from 4,608 to 600. Median mixed request thread cycles fell by 45.3% and 44.7% on fresh views and 22.9% and 18.2% on warm views. The warm root path was inconclusive on the P-core. See iNT/docs/jit-2/directory.md for methods and raw data. No system boot or merge in this step.
+
+## 2027-01-01T12:32:26+08:00 — JIT 2 iDroid Lite system A/B
+
+Put full-service tests on hold. Excluded the incompatible version 9 pilot and the interrupted full-service cold run. Extended the private bench to compare two JIT 2 executables with both peer publishers enabled, per-run volume clones, GPU output and trace verification. Added volume compatibility checks and optional worker engine timestamps. Verified the input guards and reproduced the historical metrics report.
+
+Completed four serial iDroid Lite boots in ABBA order on 24C69 with the same version 8 seed, history, GPU bridge, service policy and 360 s budget. Both pairs captured the first nearly black backboardd panel earlier with the compact directory. Mean file creation fell from 309.35 to 236.63 seconds. Mean translation elapsed per block fell 8.46% while sampled CPU over the full interval rose 0.52%. All runs ended at the budget. No interactive desktop or window paint was verified. Available RAM was lower in both baselines. Recorded core placement, background work, commit pressure and disk minima in iNT/docs/jit-2/lite.md and accompanying CSVs. Left the branch separate with unchanged defaults.
+
+## 2027-01-01T13:03:00+08:00 — Merge JIT 2 into main
+
+Merged perf/jit-2 at 368b056 into main at 6aa1e1d. Preserved both histories in this log and retained the current scheduling, JIT commitment and paired load/store defaults. The shared native body directory filters misses before reading slot payloads. IUWP_BOOT_NATIVE_BODIES and IUWP_BOOT_NATIVE_PRODUCERS remain opt-in. No other experimental branches were merged.
+
+The Windows x64 iNT build and offline regression passed with the existing four imeCaret diagnostics. Eight network cases requiring a system root, four external IPA cases and the system clipboard check (CreateWindowStationW error 183) were skipped. Native sharing, protected-page guards, tag collisions, JIT commitment, paired memory operations and 94 Phase 5A collector cases passed. The separate native probe retained 612 mixed reuses per 8,192 requests and the compare fixture passed 14,000 cases. Recomputed all three historical Lite reports from stored captures. No system boot was run for this merge, and full-service testing remains on hold.
