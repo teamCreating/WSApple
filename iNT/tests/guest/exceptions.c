@@ -5,6 +5,24 @@
 static unsigned task, handler, tid, mode;
 static word page;
 
+static void policies(unsigned thread, unsigned reply) {
+    unsigned fifo[16] = {0x1513, 48, thread, reply, 0, 3616, 0, 1, 4, 1, 45, 1};
+    CHECK(!call(-31, (word)fifo, 3, 48, sizeof fifo, reply, 0) && !fifo[8]);
+    for (unsigned i = 0; i < 3; ++i) {
+        unsigned get[16] = {0x1513, 44, thread, reply, 0, 3618, 0, 1, 1, 1, i == 1};
+        CHECK(!call(-31, (word)get, 3, 44, sizeof get, reply, 0));
+        CHECK(!get[8] && get[9] == 1 && get[10] == (i != 0) && get[11] == (i == 1));
+        if (i == 1) {
+            unsigned set[16] = {0x1513, 44, thread, reply, 0, 3617, 0, 1, 1, 1, 1};
+            CHECK(!call(-31, (word)set, 3, 44, sizeof set, reply, 0) && !set[8]);
+        }
+    }
+    unsigned normal[16] = {0x1513, 48, thread, reply, 0, 3616, 0, 1, 1, 1, 31, 0};
+    CHECK(!call(-31, (word)normal, 3, 48, sizeof normal, reply, 0) && !normal[8]);
+    unsigned invalid[16] = {0x1513, 48, thread, reply, 0, 3616, 0, 1, 1, 1, 128, 0};
+    CHECK(!call(-31, (word)invalid, 3, 48, sizeof invalid, reply, 0) && invalid[8] == 4);
+}
+
 static int install(unsigned thread, unsigned reply, unsigned port, unsigned mask, unsigned behavior, unsigned flavor) {
     unsigned req[15] = {0x80001513, 60, thread, reply, 0, 3613, 1, port, 0, 19u << 16, 0, 1, mask, behavior, flavor};
     CHECK(!call(-31, (word)req, 3, 60, sizeof req, reply, 0));
@@ -88,6 +106,7 @@ int main(int argc, char **argv) {
     task = call(-28, 0, 0, 0, 0, 0, 0);
     tid = call(372, 0, 0, 0, 0, 0, 0);
     unsigned self = call(-27, 0, 0, 0, 0, 0, 0), reply = call(-26, 0, 0, 0, 0, 0, 0);
+    policies(self, reply);
     CHECK(!call(-16, task, 1, (word)&handler, 0, 0, 0));
     CHECK(install(self, reply, handler, 0x22, 0x80000004, 7) == 17);
     CHECK(!call(-21, task, handler, handler, 20, 0, 0));

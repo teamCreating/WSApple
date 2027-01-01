@@ -601,7 +601,8 @@ public:
         }
         if ((m.remote == armIO || m.remote == displayNode) &&
             (m.id == MIG_io_registry_entry_get_name || m.id == MIG_io_object_get_class)) return true;
-        if (m.remote == armIO) return m.id == MIG_io_registry_entry_get_child_iterator;
+        if (m.remote == armIO) return m.id == MIG_io_registry_entry_get_child_iterator ||
+            m.id == MIG_io_registry_entry_get_property_bin || m.id == MIG_io_registry_entry_get_property_bin_buf;
         if ((m.remote == framebuffer || m.remote == surfaceRoot) && m.id == MIG_io_service_open_extended)
             return true;
         return (m.remote == displayNode || m.remote == framebuffer) &&
@@ -771,6 +772,10 @@ public:
                 property = light ? ioBacklightProperty(q->key) :
                                    ioDigitizerProperty(q->key, IODataQueue::capacity, button);
                 data = property;
+            } else if (m.remote == armIO) {
+                if (!q->plane.empty() && q->plane != "IODeviceTree") return response(m, notFound);
+                static constexpr auto name = ioNodeData("arm-io");
+                if (q->key == "name") data = name;
             } else data = ioDisplayProperty(m.remote == framebuffer, q->key);
             if (data.empty()) return response(m, notFound);
             uint32_t written = 0;
@@ -1246,6 +1251,7 @@ public:
     // inferred from these virtual credentials.
     uint32_t uid = 501, gid = 501, pid = 0, parentPid = 1, auditVersion = 0;
     uint32_t bootstrapPort = bootstrap;
+    uint32_t debugControlPort = 0;
     // XNU host_special_ports.h reserves 0..7 for the kernel.
     static constexpr uint32_t lastKernelPort = 7;
     std::array<uint32_t, 36> hostPorts{};
@@ -1620,6 +1626,7 @@ public:
             auto which = field<uint32_t>(request.data() + 48);
             auto name = field<uint32_t>(request.data() + 28);
             if (m.remote == kTaskName) {
+                if (which == 10) return response(m, replace(debugControlPort, name));
                 if (which != 4) return response(m, invalidArgument);
                 return response(m, replace(bootstrapPort, name));
             }
@@ -1630,6 +1637,8 @@ public:
             if (request.size() != 40 || request[28] != 1) return response(m, badArguments);
             auto node = field<int32_t>(request.data() + 32);
             auto which = field<uint32_t>(request.data() + 36);
+            // HOST_PORT is the ordinary host_self right, not HOST_PRIV_PORT.
+            if (node == -1 && which == 1) return portReply(m, kHostName);
             if (uid || node != -1 || which <= lastKernelPort || which >= hostPorts.size())
                 return response(m, invalidArgument);
             return portReply(m, hostPorts[which]);
@@ -1640,7 +1649,7 @@ public:
             case 1: return portReply(m, kTaskName);
             case 2: return portReply(m, kHostName);
             case 4: return portReply(m, bootstrapPort);
-            case 10: return portReply(m, 0); // No TASK_DEBUG_CONTROL_PORT installed
+            case 10: return portReply(m, debugControlPort);
             default: return response(m, invalidArgument);
             }
         }

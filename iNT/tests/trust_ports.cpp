@@ -1150,6 +1150,12 @@ static int mobileFramebuffer() {
         return p[0] == 0xd3 && p[1] == 0x8a000012 && !std::memcmp(p + 2, "display-subsystem", 18);
     };
     constexpr uint32_t buffer = 4096;
+    uint32_t armProperty[14]{0, 1, 0, 1, 0, 0, 5, 0, 0, 0, buffer, 0, 32, 0};
+    std::memcpy(armProperty + 7, "name", 5);
+    CHECK(!rpc(arm, MIG_io_registry_entry_get_property_bin_buf, armProperty) &&
+          msg[1] == 64 && msg[13] == 16 && !std::memcmp(msg + buffer / 4 + 2, "arm-io", 7));
+    armProperty[7] ^= 1;
+    CHECK(!rpc(arm, MIG_io_registry_entry_get_property_bin_buf, armProperty) && msg[8] == 0xe00002f0);
     msg[buffer / 4] = 0xabcdef;
     CHECK(!property(true, buffer, 27) && msg[0] == 0x80001200 && msg[1] == 64 && msg[6] == 1 &&
           msg[7] == 8192 && !msg[8] && msg[9] == 0x01000101 && msg[10] == 28 && !msg[11] && msg[12] == 1 &&

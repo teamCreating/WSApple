@@ -89,6 +89,25 @@ int main(int argc, char **argv) {
     if (query(m, bootstrap, 406, 24, 0) || m[7] != bootstrap) return 13;
     m[8] = 10;
     if (query(m, task, 3409, 36, 0) || m[6] != 1 || m[7]) return 25;
+    // The public host port is available without host-privileged access.
+    m[8] = ~0u; m[9] = 1;
+    if (query(m, host, 412, 40, 0) || m[6] != 1 || m[7] != host ||
+        call(-18, task, host, 0, 0, 0, 0)) return 40;
+    m[8] = ~0u; m[9] = 2;
+    if (query(m, host, 412, 40, 0) || m[8] != 4) return 41;
+    // Safari installs a guarded, strict receive right with an initial send.
+    u32 opts[4] = {0x31}, debug = 0;
+    if (call(-24, task, (word)opts, 1234, (word)&debug, 0, 0) || !debug) return 42;
+    for (int clear = 0; clear <= 1; ++clear) {
+        m[6] = 1; m[7] = clear ? 0 : debug; m[8] = 0; m[9] = 19 << 16;
+        m[10] = 0; m[11] = 1; m[12] = 10;
+        if (query(m, task, 3410, 52, 1) || m[8]) return 43;
+        if (!clear && call(-18, task, debug, 0, 0, 0, 0)) return 44;
+        m[8] = 10;
+        if (query(m, task, 3409, 36, 0) || m[6] != 1 || m[7] != (clear ? 0 : debug)) return 45;
+        if (!clear && call(-18, task, debug, 0, 0, 0, 0)) return 46;
+    }
+    if (call(-25, task, debug, 0, 1234, 0, 0)) return 47;
     word first, next;
     if (call(-43, task, 4, (word)&first, 0, 0, 0) || !first ||
         call(-43, task, 1, (word)&next, 0, 0, 0) || next != first + 4) return 26;

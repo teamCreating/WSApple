@@ -1283,6 +1283,7 @@ class Ports {
             if (digitizer.wake == dying) digitizer.unsubscribe([](uint32_t) {});
             if (powerButton.wake == dying) powerButton.unsubscribe([](uint32_t) {});
             if (kernel.bootstrapPort == dying) kernel.bootstrapPort = 0;
+            if (kernel.debugControlPort == dying) kernel.debugControlPort = 0;
             std::replace(kernel.hostPorts.begin(), kernel.hostPorts.end(), dying, 0u);
             std::replace(kernel.registered.begin(), kernel.registered.end(), dying, 0u);
             if (!services.empty()) std::erase_if(services, [&](const auto& e) { return e.second == dying; });
@@ -2059,7 +2060,13 @@ class Ports {
                 outOfLine = std::move(snapshot);
                 return replyBytes;
             };
+            auto policyReply = [&] {
+                if constexpr (requires { guest.threadPolicy(m, request); }) return guest.threadPolicy(m, request);
+                return KernelMessages::response(m, -303);
+            };
             auto bytes = identityToken && m.remote == identityToken ? identityReply(m, request) :
+                (m.id == idroid::gen::MIG_thread_policy || m.id == idroid::gen::MIG_thread_policy_set ||
+                 m.id == idroid::gen::MIG_thread_policy_get) ? policyReply() :
                 (m.remote == idroid::ipc::kTaskName && m.id == idroid::gen::MIG_mach_vm_read) ? readSelf() :
                 (m.id == idroid::gen::MIG_thread_get_exception_ports_from_user ||
                  m.id == idroid::gen::MIG_thread_set_exception_ports) ? threadExceptions() :

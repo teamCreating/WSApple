@@ -194,6 +194,10 @@ class Process {
         std::array<char, 64> name{}; // XNU MAXTHREADNAMESIZE, including the terminator
         uint32_t signalMask = 0;
         bool bsdSemaphore = false, signalWait = false;
+        // Advisory Mach policy belongs to this guest thread, not to the
+        // Windows thread which runs all guest contexts in turn.
+        bool timeshare = true;
+        int32_t importance = 0;
     };
     // Only blocked wait4 callers need an argument bank. Keep the former
     // ascending slot order when multiple threads can reap the same child.
@@ -5002,6 +5006,42 @@ public:
         for (size_t i = 0; i < threads.size(); ++i)
             if (name == (i == current ? ports.currentThread() : threads[i].port)) return i;
         return {};
+    }
+    std::vector<uint8_t> threadPolicy(const idroid::ipc::MsgArgs& m, Bytes request) {
+        using namespace idroid::gen;
+        auto index = threadIndex(m.remote);
+        if (!index) return KernelMessages::response(m, -303);
+        auto& state = threads[*index];
+        auto reply = [&](int32_t kr) { return KernelMessages::response(m, kr); };
+        if (request.size() < 40 || (m.bits & 0x80000000u) ||
+            field<uint32_t>(request.data() + 24) || field<uint32_t>(request.data() + 28) != 1)
+            return reply(-304);
+        auto flavor = field<uint32_t>(request.data() + 32);
+        auto count = field<uint32_t>(request.data() + 36);
+        if (m.id == MIG_thread_policy_get) {
+            if (request.size() != 44) return reply(-304);
+            auto defaults = field<uint32_t>(request.data() + 40);
+            if (!count || (flavor != 1 && flavor != 3)) return reply(4);
+            uint32_t value = flavor == 1 ? uint32_t(defaults || state.timeshare) :
+                                          uint32_t(defaults ? 0 : state.importance);
+            return KernelMessages::response(m, 0, std::array<uint32_t, 3>{1, value, defaults});
+        }
+        const bool legacy = m.id == MIG_thread_policy;
+        if (count > 16 || request.size() != (legacy ? 44u : 40u) + 4 * count) return reply(-304);
+        auto value = count ? field<int32_t>(request.data() + 40) : 0;
+        if (legacy) {
+            // Timeshare, round-robin and FIFO. Darwin limits user priority to 63.
+            if (flavor != 1 && flavor != 2 && flavor != 4) return reply(28);
+            if (count != (flavor == 2 ? 2u : 1u) || value < 0 || value > 127) return reply(4);
+            state.timeshare = flavor == 1;
+            state.importance = std::min(value, 63) - 31;
+        } else if (flavor == 1 && count <= 1) {
+            state.timeshare = !count || value;
+            if (state.timeshare) state.importance = 0;
+        } else if (flavor == 3 && count == 1) {
+            state.importance = std::clamp(value, -127, 127);
+        } else return reply(4);
+        return reply(0);
     }
     int32_t getThreadState(uint32_t name, ArmThreadState64& state) {
         auto index = threadIndex(name);
