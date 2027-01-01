@@ -1,5 +1,7 @@
 # Windows x64 iOS startup measurements
 
+Use [Lite (iDroid)](ios-system-mode.md) for both sides of every System Mode comparison. Check that each boot report records `serviceProfile` as `idroid`. Full service measurements are historical and excluded from the Lite baseline.
+
 Run from the repository root after building the Rust workspace tools, the
 iNT test host and the system bridge. Pass the same local inputs to both builds.
 Use an application workspace prepared from the same firmware build as the

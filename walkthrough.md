@@ -5812,3 +5812,9 @@ Completed four serial iDroid Lite boots in ABBA order on 24C69 with the same ver
 Merged perf/jit-2 at 368b056 into main at 6aa1e1d. Preserved both histories in this log and retained the current scheduling, JIT commitment and paired load/store defaults. The shared native body directory filters misses before reading slot payloads. IUWP_BOOT_NATIVE_BODIES and IUWP_BOOT_NATIVE_PRODUCERS remain opt-in. No other experimental branches were merged.
 
 The Windows x64 iNT build and offline regression passed with the existing four imeCaret diagnostics. Eight network cases requiring a system root, four external IPA cases and the system clipboard check (CreateWindowStationW error 183) were skipped. Native sharing, protected-page guards, tag collisions, JIT commitment, paired memory operations and 94 Phase 5A collector cases passed. The separate native probe retained 612 mixed reuses per 8,192 requests and the compare fixture passed 14,000 cases. Recomputed all three historical Lite reports from stored captures. No system boot was run for this merge, and full-service testing remains on hold.
+
+## 2027-01-01 13:04:46 UTC+08:00 · Use Lite for all iOS System Mode work
+
+Made Lite (iDroid) the sole active service profile for development, debugging, benchmarks, regression tests and acceptance. Full is on hold until explicitly resumed. Added project guidance for future agents, updated both entry guides, launcher notes and Phase 5A documentation, and kept past Full measurements separate from Lite evidence. Documented explicit profile selection for the JIT runner, the independent GPU setting and the legacy Full requirement in boot_acceptance.py.
+
+Checked the documented flags, report field and new local links against the repository. Documentation only. No executable defaults, guest data or test results changed.

@@ -98,13 +98,13 @@ $data = Join-Path $PWD '.local/ios-24C69/data-idroid'
 检查通过后，在同一个 PowerShell 窗口启动系统。
 
 ```powershell
-./wsapple.ps1 ios --boot --sysroot $bootRoot --system-data $data `
+./wsapple.ps1 ios --boot --sysroot $bootRoot --system-data $data --service-profile idroid `
     --network off --boot-process-limit 192 --boot-clock-divisor 6 `
     --display 390x844@3 --window
 ```
 
-- **默认服务配置**　入口使用 [iDroid 策略](iNT/docs/TESTING.md#idroid-服务配置)，跳过设置向导并关闭客体锁屏，目标是直接进入 SpringBoard。
-- **数据保留**　首次将 `--system-data` 指向新路径或空目录，后续沿用同一目录。已有完整服务卷需指定 `--service-profile full`，与 iDroid 分卷使用。
+- **系统模式只用 [Lite（iDroid）](docs/ios-system-mode.md)**。开发、测试、性能对比和验收统一使用 Lite，Full 已搁置。Lite 默认跳过设置向导并关闭客体锁屏。
+- **数据保留**　首次将 `--system-data` 指向新路径或空目录，后续沿用同一目录。历史 Full 数据卷和测试结果单独保留。
 - **资源与时钟**　`192` 是本例的进程上限。`--boot-clock-divisor 6` 在断网时放慢客体时钟，适合启动压力较大的机器。使用正常时钟时移除此参数。
 
 ## 独立应用

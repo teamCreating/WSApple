@@ -1,5 +1,7 @@
 # Phase 5A Windows 宿主 P0 性能复核
 
+**适用范围**　当前系统模式只用 [Lite（iDroid）](ios-system-mode.md)。本文涉及完整作业的目标、复测命令和数据仅作历史记录。Full 已搁置，相关结果不计入 Lite 验收。
+
 2026-12-29 · UTC+08:00 · `perf/phase5a-host`
 
 ## 当前阶段 · P0-2 进程启动与宿主承载（进行中）

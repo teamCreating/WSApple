@@ -109,7 +109,9 @@ $guestModel = Read-Host 'Guest device, board and iOS build'
 
 iDroid 默认跳过 Setup，关闭客体锁屏，由 SpringBoard 直接进入主屏幕。准备器在独立数据卷写入 `com.apple.purplebuddy.plist` 的完成标记和 `ForceNoBuddy`，在 `Managed Preferences/mobile/com.apple.springboard.plist` 设置 `SBDontLockEver`。日常入口会同步这些标记，保留已有语言、地区和迁移记录。新卷默认使用 `en-US` 和 `en_US`。这些设置不影响 Windows 锁屏。
 
-Phase 5A 新卷也默认使用 iDroid 和 `skip-setup`。报告中的 `preparedIdroidHome` 和 `preparedSkipSetup` 表示本次已准备偏好，实际显示仍需查看窗口。完整设置向导使用独立新卷和 `--service-profile full --boot-mode manual`。单独指定 `--boot-mode manual` 会保留 iDroid 的精简服务，仅用于诊断。完整服务验收可在 `./test.ps1 -Suite Phase5A-iOS` 采集时指定 `-ServiceProfile full`。精简配置不参与完整服务验收。显式的 `--disable-missing-jobs` 仍使用独立诊断清单，不能与显式的 `--service-profile idroid` 混用。
+**系统模式的开发、采集、性能比较和验收只用 [Lite（iDroid）](../../docs/ios-system-mode.md)。Full 已搁置。** 使用 `phase5a.py` 时指定 `--service-profile idroid`，通过 `./test.ps1 -Suite Phase5A-iOS` 采集时指定 `-ServiceProfile idroid`。核对报告中的 `serviceProfile` 为 `idroid`。图形策略 `gpuMode=full` 可以与 Lite 同时使用。
+
+新卷默认使用 `skip-setup`。`preparedIdroidHome` 和 `preparedSkipSetup` 只记录偏好准备情况，实际显示仍需核对窗口。历史 Full 数据、复测流程和验收结论单独保留。`boot_acceptance.py` 的 `singleRunPass` 仍要求 Full，不能用于判定 Lite 是否可操作。Lite 报告分别记录面板、窗口绘制、真实输入和客体响应。
 
 新卷在 `iUWP/ios-boot-mode` 记录选择。日常入口复用 `manual` 或 `diagnostic-home` 卷时保留原有向导和锁屏状态。旧版已标记 iDroid 卷缺少模式文件时，日常入口继续按默认主屏配置同步。日常入口也会恢复缺失的服务覆盖项，清理上游已重新启用的旧禁用项。`--boot-mode reuse-data` 仅检查原有配置，不补写。报告的 `idroidVolumeMode` 是创建时的模式，历史卷可能为 `null`。`idroidSetupFlags` 列出启动前实际存在的布尔值，空字典表示没有读到这些标记。
 
@@ -128,25 +130,25 @@ iDroid 在托管全局偏好中补齐 `CAEnableDeepFramebuffer=false` 和 `com.a
 
 精简配置自动启用 `--idle-exit`。PID 1 依照进程数、空闲时长和内存压力分配退出请求。Worker 在等待点复核忙闲、消息、角色及断言，退出后仍由父进程 wait4 回收。查看 `idleExitRequests` 和 `idleExitReaps` 区分退出请求和实际回收。
 
-#### 完整服务采集
+#### Lite 整机采集
 
-使用 `--service-profile full` 和 `--display` 时，Phase 5A 和 `wsapple.ps1` 会在新卷上设置 `CAEnableDeepFramebuffer=false`，让系统合成器使用显示桥支持的 BGRA8。直接启动器还会准备日志和用户目录。此设置不跳过设置向导，也不安装精简服务策略。已有卷保持原样。如果旧卷反复申请 `b3a8`（像素格式 1647534392）失败，请用独立新卷复测。F9 可在首帧前正常熄屏后请求唤醒，空白清层和按键事件都不计作首帧。
+Lite 在新卷中设置 `CAEnableDeepFramebuffer=false`，使用显示桥支持的 BGRA8。F9 可在首帧前正常熄屏后请求唤醒，空白清层和按键事件都不计作首帧。
 
 ```powershell
 ./iNT/.venv/Scripts/python.exe -B iNT/tests/phase5a.py $bootRoot --host iNT/build/iuwp.exe `
     --host-model $hostModel --guest-model $guestModel `
     --evidence-dir build/ios-5a --boot-process-limit 64 --display 393x852@3 `
-    --prepare-log-dirs --prepare-user-dirs --timeout-ms 225000 --instruction-limit 2500000000
+    --service-profile idroid --timeout-ms 225000 --instruction-limit 2500000000
 ```
 
-要复测 24C69 的 D27AP 触摸路径，在具备该版系统文件和 `tools/firmware/phase5a.paths` 所列资源的本地系统根上运行以下诊断。此命令会停用缺少可执行文件的作业并调慢客体时钟。另用上面的默认时钟保留未筛选的启动记录。
+以下示例用同一 Lite 配置采集 24C69 D27AP 的窗口和首帧。示例调慢客体时钟，单独保留正常时钟结果。
 
 ```powershell
 $evidence = Join-Path 'build' ('ios-5a-window-' + (Get-Date -Format yyyyMMdd-HHmmss))
 ./iNT/.venv/Scripts/python.exe -B iNT/tests/phase5a.py $bootRoot --host iNT/build/iuwp.exe `
     --host-model $hostModel --guest-model $guestModel `
     --evidence-dir $evidence --boot-process-limit 64 --display 390x844@3 `
-    --prepare-log-dirs --prepare-user-dirs --disable-missing-jobs --boot-clock-divisor 4 `
+    --service-profile idroid --boot-clock-divisor 4 `
     --timeout-ms 1800000 --instruction-limit 12500000000 --window --capture-window-frame
 ```
 
@@ -154,7 +156,7 @@ $evidence = Join-Path 'build' ('ios-5a-window-' + (Get-Date -Format yyyyMMdd-HHm
 
 核对显示时，区分素材倍率、显示点尺寸和送显像素数。D27AP 的 `/product` 提供原版素材属性。纵向 `390x844@3` 和 `393x852@3` 两档的 `/chosen/display-scale` 为 3，选择器 28 返回 460。检查 MobileGestaltHelper 的 `chosen-rpc=2889 property=display-scale`、`panel-method=28` 和 SpringBoard 的 `product-rpc=2889 property=artwork-scale-factor` 是否成功。再独立核对 FrontBoard 的实际点尺寸和 backboardd 的像素尺寸。
 
-`phase5a.json` 按 launchd UUID、启动记录、子进程 PID、受信镜像和对应的 dyld 注册定位原始行。代理更换镜像还必须推进审计版本。若提取的系统根不完整，可另建目录加 `--disable-missing-jobs`，只在新数据卷停用绝对路径缺失的任务。报告附清单，这会改变依赖和时序。单独核对未筛选的结果。超出预算或客体异常会保留证据并返回失败。镜像进入、服务可用、首帧及输入必须分别验证。
+`phase5a.json` 按 launchd UUID、启动记录、子进程 PID、受信镜像和对应的 dyld 注册定位原始行。代理更换镜像还必须推进审计版本。固件不完整时先核对资源清单。`--disable-missing-jobs` 会选择另一套服务配置，不能与 Lite 混用。超出预算或客体异常会保留证据并返回失败。镜像进入、服务可用、首帧及输入必须分别验证。
 
 诊断跨架构翻译耗时造成的启动超时时，可在新的证据目录加 `--boot-clock-divisor 4`。每经过 4 秒宿主时间，客体经过 1 秒。范围 1 到 64，默认 1。仅允许在 `--boot` 中使用，倍率超过 1 时要求 `--network off`。报告记录 `bootClockDivisor`。启动进程和工作进程共享时钟起点及倍率，Mach 计时器、客体等待、日历读数和输入事件时间戳使用同一时间比例。文件元数据保留磁盘记录的时间。宿主运行预算、窗口按键判定和关闭超时仍按实际时间计算。比较时保留默认倍率的基线，单独记录慢速时钟下的结果。
 

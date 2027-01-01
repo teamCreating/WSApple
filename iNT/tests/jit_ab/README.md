@@ -1,5 +1,10 @@
 # Windows x64 system boot comparison
 
+Use [Lite (iDroid)](../../../docs/ios-system-mode.md) for both arms. Always
+pass `--profile idroid` because this script otherwise selects Full. Full
+testing is on hold. Keep the historical Full data separate. For the paired
+GPU runs on cloned Lite volumes, see the [Lite procedure](../../docs/jit-2/lite.md).
+
 The bench builds **separate executables for tests only** from the specified
 checkout. Its build script copies the Unicorn build inputs, adds a callback
 after insertion of each translated block and links a modified copy of the
@@ -22,7 +27,7 @@ if ($j -eq 1) {
 }
 & "$tools/build-probe.ps1" -Tree $tree -Output "$bin/$j" -Zig $zig -Source $src -Variant $j
 $order = if ($j -eq 2) { "2b","2a" } else { "${j}a","${j}b" }
-& $python -B -u "$tools/run.py" --build $bin --tree $base --output $runs --sysroot $sysroot --profile full --seconds 180 --slots 144 @order
+& $python -B -u "$tools/run.py" --build $bin --tree $base --output $runs --sysroot $sysroot --profile idroid --seconds 180 --slots 144 @order
 & $python -B "$tools/report.py" "$runs/${j}a" "$runs/${j}b" > "$runs/summary.csv"
 & $python -B "$tools/matched.py" "$runs/${j}a" "$runs/${j}b" > "$runs/matched.csv"
 ```
@@ -35,7 +40,7 @@ test executable. There is no production path for reading these files.
 
 ## Reading the data
 
-* Profiles use the full service inventory, a fresh skip-setup data volume,
+* The example uses Lite, a fresh skip-setup data volume,
   a 390×844@3 headless CPU panel, ordinary guest clock, 144 slots, idle exit,
   network off and a fixed 179-file dyld prewarm history. Both arms use
   launchd native publication. No GUI focus or user input is needed.

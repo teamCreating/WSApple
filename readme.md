@@ -84,13 +84,13 @@ $data = Join-Path $PWD '.local/ios-24C69/data-idroid'
 After the check passes, boot in the same shell.
 
 ```powershell
-./wsapple.ps1 ios --boot --sysroot $bootRoot --system-data $data `
+./wsapple.ps1 ios --boot --sysroot $bootRoot --system-data $data --service-profile idroid `
     --network off --boot-process-limit 192 --boot-clock-divisor 6 `
     --display 390x844@3 --window
 ```
 
-- The default [iDroid profile](iNT/docs/TESTING.md) skips setup and disables the guest lock screen to reach SpringBoard.
-- Start with a new or empty `--system-data` directory and reuse it for subsequent boots. Keep full service volumes separate and select them with `--service-profile full`.
+- **[Lite (iDroid)](docs/ios-system-mode.md) is the only active iOS System Mode profile.** Use it for development, testing, performance comparisons and acceptance. Full service work is on hold. Lite skips setup and disables the guest lock screen by default.
+- Start with a new or empty `--system-data` directory and reuse it for subsequent boots. Keep historical Full volumes and measurements separate.
 - This example caps guest processes at 192 and slows the offline guest clock under heavy load. Omit `--boot-clock-divisor 6` for normal timing.
 
 The standalone library and system Home Screen track installs separately. Check the [system IPA queue](docs/system-ipa.md) with `./wsapple.ps1 system-ipa --system-data $data status`.

@@ -1,5 +1,18 @@
 # iOS 系统模式准备指南
 
+## 当前服务配置
+
+**所有 iOS 系统模式工作默认只用 Lite（iDroid）。Full（完整服务）已搁置。** 日常启动、功能开发、故障复现、性能优化、A/B 对比、回归和验收均按 Lite 执行。只有用户明确要求恢复 Full 时才重新启用。Lite 遇到缺失服务或启动失败时，记录问题并在同一配置下排查。
+
+| 入口 | Lite 选择方式 |
+| --- | --- |
+| 启动器 | 保持“完整服务”关闭 |
+| `wsapple.ps1 ios --boot` 和 `phase5a.py` | `--service-profile idroid` |
+| `test.ps1 -Suite Phase5A-iOS` 整机采集 | `-ServiceProfile idroid` |
+| JIT 启动对比脚本 | 显式传入 `--profile idroid`，省略时脚本会选择 Full |
+
+采集后核对 `phase5a.json` 中的 `serviceProfile` 为 `idroid`。GPU 的 `full` 仅表示图形策略。启动方式和服务配置也要分开记录。新卷与复用卷分别比较，旧 Full 卷和报告单独保留，不能用来推断 Lite 的首帧、交互或性能。
+
 [返回项目首页](../readme.md#ios-系统模式) · [iNT 固件工具](../iNT/README.md) · [服务资源清单](phase5-ios.md#populate-phase-5a-services-from-a-matching-ipsw)
 
 下面以第 249 轮使用的 **iPhone14,7 · D27AP · 24C69** 为例。准备可信的本地 IPSW，在仓库根目录用同一个 PowerShell 7.3+ 窗口依次执行。设备型号或构建号不同时，系统作业、资源清单和图形插件的兼容性需要重新确认。
@@ -98,6 +111,6 @@ foreach ($path in $required) {
 
 | 现象 | 建议先检查 |
 | --- | --- |
-| 提示已有数据卷不能使用默认配置 | 核对数据目录。完整服务卷配合 `--service-profile full`，iDroid 使用独立卷。 |
+| 提示已有数据卷不能使用默认配置 | 选择原有 Lite 卷，或为 Lite 创建新卷。保留旧 Full 卷，不混用。 |
 | 窗口有内容但壁纸未出现 | 核对 Mercury 扩展、USD 资源和同版系统插件。按[窗口与 GPU 说明](../iNT/docs/TESTING.md#窗口与-gpu)检查真实送显记录。 |
 | 需要确认哪些服务会启动 | 按[iDroid 服务配置](../iNT/docs/TESTING.md#idroid-服务配置)离线生成服务清单，查看保留、按需启动和移除的任务。 |
