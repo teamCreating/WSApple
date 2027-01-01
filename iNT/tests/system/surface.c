@@ -30,6 +30,35 @@ static Ref properties(Ref *keys, int *values, int count, Ref planes) {
     return dict;
 }
 
+extern Ref kIOSurfaceColorSpace;
+extern void IOSurfaceSetValue(Ref, Ref, Ref), IOSurfaceRemoveValue(Ref, Ref);
+extern Ref IOSurfaceCopyValue(Ref, Ref);
+extern unsigned char CFEqual(Ref, Ref);
+
+// Exercise 24C69's real IOSurface client without launching Safari or booting
+// services. The numeric payload is synthetic, matching the 56-byte SetValue
+// request shape observed for WebKit GPU's wide-gamut page backing.
+static int checkPageAttachments(void) {
+    Ref keys[] = {kIOSurfaceWidth, kIOSurfaceHeight, kIOSurfacePixelFormat, kIOSurfaceBytesPerElement};
+    int values[] = {1170, 2097, 'w30r', 4};
+    Ref dict = properties(keys, values, 4, 0);
+    Ref surface = IOSurfaceCreate(dict);
+    CFRelease(dict);
+    if (!surface) return 31;
+    for (int i = 1; i <= 2; ++i) {
+        Ref value = CFNumberCreate(0, 3, &i);
+        IOSurfaceSetValue(surface, kIOSurfaceColorSpace, value);
+        Ref copy = IOSurfaceCopyValue(surface, kIOSurfaceColorSpace);
+        if (!copy || !CFEqual(copy, value)) return 31 + i;
+        CFRelease(copy);
+        CFRelease(value);
+    }
+    IOSurfaceRemoveValue(surface, kIOSurfaceColorSpace);
+    if (IOSurfaceCopyValue(surface, kIOSurfaceColorSpace)) return 34;
+    CFRelease(surface);
+    return 0;
+}
+
 static int checkPlanes(int bytes) {
     int pitch = 128 * bytes, luma = pitch * 96;
     Ref fields[] = {kIOSurfacePlaneWidth, kIOSurfacePlaneHeight, kIOSurfacePlaneOffset,
@@ -133,6 +162,8 @@ int main(void) {
     if (IOSurfaceGetBaseAddress(surface)[2 * stride + 67] != 0xa5) return 6;
     if (IOSurfaceUnlock(surface, 1, 0)) return 7;
     CFRelease(surface);
+    int attachments = checkPageAttachments();
+    if (attachments) return attachments;
     for (unsigned bytes = 1; bytes <= 2; ++bytes) {
         int status = checkPlanes(bytes);
         if (!status) status = checkVideo(bytes);

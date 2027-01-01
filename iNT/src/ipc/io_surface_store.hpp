@@ -1,5 +1,6 @@
 #pragma once
 #include "io_surface.hpp"
+#include "io_surface_values.hpp"
 #include "../services/gpu_channel.hpp"
 #include <windows.h>
 #include <array>
@@ -64,7 +65,9 @@ private:
         uint64_t gpuKey = 0;
         bool gpuDirty = false;
         LONG purgeability = 0;
+        IOSurfaceValues values{};
     };
+    static_assert(sizeof(Header) <= page);
     static const Header* checked(const std::shared_ptr<void>& view, uint32_t length) {
         if (!view || uintptr_t(view.get()) % alignof(Header) || length < 3 * page ||
             length > maxShared || length % page) return nullptr;
@@ -83,6 +86,7 @@ private:
         uint32_t localUses[2]{};
         bool locked = false;
         LONG privatePurgeability = 0;
+        std::unique_ptr<IOSurfaceValues> privateValues;
         std::shared_ptr<Shared> shared;
         Header* header() const { return static_cast<Header*>(shared->view.get()); }
         bool held() const { return refs > pending; }
@@ -508,6 +512,61 @@ public:
         if (it == entries.end() || !it->second.held()) return missing;
         if (it->second.refs == UINT32_MAX) return noMemory;
         ++it->second.refs;
+        return 0;
+    }
+    uint32_t valueMethod(uint32_t selector, std::span<const uint8_t> input, uint32_t capacity,
+                         std::vector<uint32_t>& output) {
+        if (input.size() <= 12 || (selector != 10 && capacity != 4)) return bad;
+        uint32_t id;
+        std::memcpy(&id, input.data(), 4);
+        auto it = entries.find(id);
+        if (it == entries.end() || !it->second.held()) return missing;
+        auto& e = it->second;
+        if (!e.shared && !e.privateValues) e.privateValues = std::make_unique<IOSurfaceValues>();
+        auto& values = e.shared ? e.header()->values : *e.privateValues;
+        if (InterlockedCompareExchange(&values.lock, 1, 0)) return busy;
+        struct Unlock {
+            LONG& lock;
+            ~Unlock() { InterlockedExchange(&lock, 0); }
+        } unlock{values.lock};
+        IOSurfaceValues::Dictionary dict;
+        if (values.size > values.words.size()) return bad;
+        auto stored = std::span(values.words).first(values.size);
+        if (values.size && !IOSurfaceValues::decode(stored, dict)) return bad;
+        input = input.subspan(12);
+        if (selector == 9) {
+            if (input.size() % 4) return bad;
+            std::vector<uint32_t> update(input.size() / 4);
+            std::memcpy(update.data(), input.data(), input.size());
+            if (!IOSurfaceValues::decode(update, dict)) return bad;
+            if (!values.save(dict)) return noMemory;
+        } else {
+            std::string_view key(reinterpret_cast<const char*>(input.data()), input.size());
+            key = key.substr(0, key.find('\0'));
+            if (selector == 10) {
+                auto found = dict.find(key);
+                if (!key.empty() && found == dict.end()) return 0;
+                auto seed = values.seed ? values.seed : 3u;
+                output = {seed, seed, 0, 0xd3};
+                if (key.empty()) {
+                    if (stored.empty()) output.push_back(0x81000000);
+                    else output.insert(output.end(), stored.begin() + 1, stored.end());
+                } else {
+                    auto value = found->second;
+                    output.insert(output.end(), value.begin(), value.end());
+                    output[4] |= 0x80000000u;
+                }
+                return output.size() * 4 <= capacity ? 0 : noMemory;
+            }
+            if (key.empty()) return bad;
+            dict.erase(key);
+            if (!values.save(dict)) return noMemory;
+        }
+        // Publish the dictionary byte count before invalidating client caches.
+        auto status = static_cast<uint8_t*>(e.state.get());
+        InterlockedExchange(reinterpret_cast<LONG*>(status + 0x28), LONG(values.size * 4));
+        InterlockedExchange(reinterpret_cast<LONG*>(status + 0x20), LONG(values.seed));
+        output = {values.seed};
         return 0;
     }
     // Selector 20: volatile is a hint. Preserve pixels, seed and GPU ownership

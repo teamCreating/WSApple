@@ -3169,6 +3169,32 @@ static int bootSurfacePorts(auto& tx, auto& rx, uint32_t inbox, auto receive, ui
     CHECK(uses[0] == 1 && uses[1] == 2);
     uint32_t saved[72];
     std::memcpy(saved, msg + 10, sizeof saved);
+    // A WebKit-sized SetValue request. The receiver must see the sender's
+    // attachment via its own ID, including changes made after import.
+    uint32_t setValue[29]{0, 1, 9, 0, 56, id, 0, 0, 0xd3, 0x82000002,
+                          0x04000020, 42, 0, 0x88000011};
+    std::memcpy(setValue + 14, "test-attachment1", 17);
+    setValue[23] = 4;
+    CHECK(!rpc(tx, source, setValue) && !sent[8] && sent[9] == 4 && sent[10] == 3);
+    uint32_t getValue[23]{0, 1, 10, 0, 29, lookup[4]};
+    std::memcpy(getValue + 8, "test-attachment1", 17);
+    getValue[17] = 128;
+    CHECK(!rpc(rx, target, getValue) && !msg[8] && msg[9] == 28 && msg[10] == 3 &&
+          msg[11] == 3 && msg[13] == 0xd3 && msg[14] == 0x84000020 && msg[15] == 42);
+    setValue[11] = 71;
+    setValue[13] = 0x88000020; // truncated key
+    CHECK(!rpc(tx, source, setValue) && sent[8] == iuwp::IOSurfaceStore::bad);
+    CHECK(!rpc(rx, target, getValue) && !msg[8] && msg[10] == 3 && msg[15] == 42);
+    setValue[13] = 0x88000011;
+    CHECK(!rpc(tx, source, setValue) && !sent[8] && sent[10] == 5);
+    CHECK(!rpc(rx, target, getValue) && !msg[8] && msg[10] == 5 && msg[15] == 71);
+    getValue[2] = 11;
+    getValue[17] = 4;
+    CHECK(!rpc(rx, target, getValue) && !msg[8] && msg[10] == 7);
+    getValue[2] = 10;
+    getValue[5] = id;
+    getValue[17] = 128;
+    CHECK(!rpc(tx, source, getValue) && !sent[8] && !sent[9]);
     // Both tasks observe the same purgeability even with task-local IDs.
     uint32_t purge[19]{0, 1, 20, 2, id, 0, 1};
     purge[14] = 1;

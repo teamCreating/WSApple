@@ -239,6 +239,24 @@ public:
                 q.inlineCapacity != 40 || q.outputLength) return response(m, int32_t(IOSurfaceStore::bad));
             return response(m, 0, surfaceLimits);
         }
+        if (q.selector >= 9 && q.selector <= 11) {
+            if (q.scalarCount || q.scalarCapacity || q.inputLength || (q.outputLength && q.selector != 10))
+                return response(m, int32_t(IOSurfaceStore::bad));
+            std::vector<uint32_t> out;
+            auto capacity = q.outputLength ? uint32_t(q.outputLength) : q.inlineCapacity;
+            if (auto kr = surfaces.valueMethod(q.selector, q.input, capacity, out))
+                return response(m, int32_t(kr));
+            if (q.outputLength) {
+                auto bytes = uint32_t(out.size() * 4);
+                if (bytes && !guest.copyOut(q.outputAddress, out.data(), bytes))
+                    return response(m, int32_t(IOSurfaceStore::bad));
+                return response(m, 0, std::array<uint32_t, 4>{0, 0, bytes, 0});
+            }
+            std::vector<uint32_t> words(4 + out.size());
+            words[0] = uint32_t(out.size() * 4);
+            std::copy(out.begin(), out.end(), words.begin() + 1);
+            return response(m, 0, words);
+        }
         if (q.selector == 20 || q.selector == 35) {
             if (q.scalarCount != 2 || q.scalarCapacity != 1 || !q.input.empty() || q.inputLength ||
                 q.outputLength || q.inlineCapacity || q.scalars[0] > UINT32_MAX)
