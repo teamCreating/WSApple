@@ -8,8 +8,9 @@ $channel = if ($tag.StartsWith('snapshot-')) {
 
 $url = "$env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY"
 $sha = $env:GITHUB_SHA
-# A Git tag alone does not mean that a build was published.
-$releases = gh api --paginate "repos/$env:GITHUB_REPOSITORY/releases?per_page=100" --jq '.[] | select(.draft == false and .published_at != null) | [.published_at, .tag_name] | @tsv'
+# GitHub keeps published_at when editing a rolling release. Use the current
+# snapshot ZIP upload time to order that build against stable publications.
+$releases = gh api --paginate "repos/$env:GITHUB_REPOSITORY/releases?per_page=100" --jq '.[] | select(.draft == false and .published_at != null) | .tag_name as $tag | [(if ($tag | startswith("snapshot-")) then ([.assets[] | select(.name == ("WSUAP-" + $tag + "-windows-x64.zip")) | .created_at] | first) else null end) // .published_at, $tag] | @tsv'
 $previous = $releases | Sort-Object -Descending | ForEach-Object {
     ($_ -split "`t", 2)[1]
 } | Where-Object { $_ -cne $tag } | Select-Object -First 1

@@ -31,8 +31,10 @@ hosts archive is for integration tests and staging only. The
 `wsuap-windows-x64` artifact contains the portable ZIP and MSIX. Pull requests
 and manual runs build unsigned packages without publishing or signing secrets.
 
-Pushes to the tip of main publish a GitHub Latest snapshot named
+[Latest](https://github.com/teamCreating/WSUAP/releases/latest) always points
+to the single rolling snapshot. Main pushes replace its downloads and notes.
+Previous Git tags remain available for comparisons. Each build uses
 `snapshot-X.Y.Z.N`, using the highest reachable stable tag and the workflow run
 number. Older three-part-only launchers need one manual update. A new
-`vX.Y.Z` tag publishes a stable build. Both list every commit since the last
+`vX.Y.Z` tag publishes a separate stable build without taking Latest. Both list every commit since the last
 published GitHub release, including merges. Drafts and bare tags do not count.
