@@ -76,6 +76,67 @@ static void exercise(const void *reader, void *writer, unsigned variant, bool ho
     OK(uc_close(uc));
 }
 
+/* Choose a page where the first ADD cancels the low PC bits in the tag.
+ * Zero must still mean unpublished. Varying later words leaves the tag
+ * unchanged and exercises the exact-match check in each section. */
+static void check_directory(const void *reader, const void *peer, void *writer,
+                            unsigned count, unsigned increment, bool indirect,
+                            unsigned published, unsigned reused, unsigned peer_hit) {
+    const uint64_t base = UINT64_C(0x91000400) << 2;
+    uint32_t code[17];
+    REQUIRE(count >= 3 && count <= sizeof code / sizeof *code);
+    for (unsigned i = 0; i < count - 1; ++i) code[i] = 0x91000400;
+    code[count - 2] = 0x91000000 | (increment << 10);
+    code[count - 1] = indirect ? 0xd61f0020 : 0x14000001; /* br x1 or b next */
+    uint64_t stop = base + 4 * count, result = 0, stats[2] = {0}, peers[2] = {0};
+    uc_engine *uc;
+    OK(uc_open(UC_ARCH_ARM64, UC_MODE_ARM, &uc));
+    OK(uc_mem_map(uc, base, 4096, UC_PROT_ALL));
+    OK(uc_mem_write(uc, base, code, 4 * count));
+    OK(uc_reg_write(uc, UC_ARM64_REG_X1, &stop));
+    uint32_t *counter = iuwp_attach_budget(uc, 0, 0, 0, true);
+    iuwp_bind_poll(uc, poll_block, NULL);
+    *counter = 0;
+    iuwp_native_attach(uc, reader, writer, stats);
+    if (peer) iuwp_native_peers(uc, NULL, peer, peers);
+    OK(uc_emu_start(uc, base, stop, 0, 0));
+    OK(uc_reg_read(uc, UC_ARM64_REG_X0, &result));
+    REQUIRE(result == count - 2 + increment);
+    REQUIRE(stats[0] == published && stats[1] == reused);
+    REQUIRE(peers[0] == 0 && peers[1] == peer_hit);
+    OK(uc_close(uc));
+}
+
+static void directory_tests(size_t bytes) {
+    const size_t directory = 64 * 1024;
+    void *root = VirtualAlloc(NULL, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    void *peer = VirtualAlloc(NULL, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    REQUIRE(root && peer && bytes > directory);
+    DWORD old;
+    /* A wrong read faults the fixture. Ineligible TBs must skip even the
+     * directory. A cold miss must not touch the payload of either view. */
+    REQUIRE(VirtualProtect(root, bytes, PAGE_NOACCESS, &old));
+    check_directory(root, peer, NULL, 17, 1, false, 0, 0, 0);
+    check_directory(root, peer, NULL, 16, 1, true, 0, 0, 0);
+    REQUIRE(VirtualProtect(root, directory, PAGE_READONLY, &old));
+    REQUIRE(VirtualProtect((char *)peer + directory, bytes - directory, PAGE_NOACCESS, &old));
+    check_directory(root, peer, NULL, 16, 1, false, 0, 0, 0);
+    REQUIRE(VirtualProtect(root, bytes, PAGE_READWRITE, &old));
+    REQUIRE(VirtualProtect(peer, bytes, PAGE_READWRITE, &old));
+    check_directory(NULL, NULL, root, 16, 1, false, 1, 0, 0);
+    check_directory(NULL, NULL, root, 16, 2, false, 0, 0, 0);
+    check_directory(root, NULL, peer, 16, 2, false, 1, 0, 0);
+    REQUIRE(VirtualProtect(root, bytes, PAGE_READONLY, &old));
+    REQUIRE(VirtualProtect(peer, bytes, PAGE_READONLY, &old));
+    check_directory(root, peer, NULL, 16, 1, false, 0, 1, 0);
+    check_directory(root, peer, NULL, 16, 2, false, 0, 1, 1);
+    check_directory(root, peer, NULL, 16, 3, false, 0, 0, 0);
+    check_directory(root, peer, NULL, 15, 1, false, 0, 0, 0);
+    REQUIRE(VirtualFree(root, 0, MEM_RELEASE));
+    REQUIRE(VirtualFree(peer, 0, MEM_RELEASE));
+    puts("native directory guards and collisions passed");
+}
+
 static void worker(HANDLE sections[3], unsigned role) {
     HANDLE handles[3];
     for (unsigned i = 0; i < 3; ++i)
@@ -129,6 +190,7 @@ int main(int argc, char **argv) {
         for (unsigned i = 0; i < 3; ++i) UnmapViewOfFile(views[i]);
         return 0;
     }
+    directory_tests(bytes);
     HANDLE sections[3];
     for (unsigned i = 0; i < 3; ++i) {
         sections[i] = CreateFileMappingW(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, (DWORD)bytes, NULL);

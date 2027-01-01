@@ -1,5 +1,8 @@
 # JIT 2 · Additional native body producers
 
+The [directory unit probe](directory.md) measures a later lookup change.
+All system trials below predate that change.
+
 Measured locally on 2027-01-01 (UTC+08:00) from npu 5a63030 and 28dfcae.
 One full-service cold boot per arm, B then A, with a separate test-only probe.
 Both runs loaded SpringBoard, reached 144 simultaneous host processes and
