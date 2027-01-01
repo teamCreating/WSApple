@@ -215,16 +215,19 @@ public:
         if (!connect() || !notificationMemory) return idroid::darwin::ENOSYS_;
         return notificationMemory(task, create, exclusive, &handle);
     }
-    bool bootRoot(BootAudit identity) {
+    bool bootRoot(BootAudit identity, bool expanded = false) {
         if (task) return bootCopy && !lost();
         auto dll = bootBridge();
         if (module || hasServices() || !dll) return false;
         auto root = std::bit_cast<void*(*)(uint32_t, uint32_t, uint32_t, uint32_t)>(GetProcAddress(dll, "phase3_boot_root_v3"));
+        auto configured = std::bit_cast<void*(*)(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t)>(
+            GetProcAddress(dll, "phase3_boot_root_v4"));
         bootCopy = std::bit_cast<decltype(bootCopy)>(GetProcAddress(dll, "phase3_boot_copy_send_v3"));
         bootAudit = std::bit_cast<decltype(bootAudit)>(GetProcAddress(dll, "phase3_boot_received_audit_v2"));
         if (!root || !bootCopy || !bootAudit || !bind(resolve(dll))) return false;
         module = std::shared_ptr<void>(std::shared_ptr<void>{}, dll);
-        task = root(identity.pid, identity.uid, identity.gid, identity.version);
+        task = configured ? configured(identity.pid, identity.uid, identity.gid, identity.version, expanded)
+                          : root(identity.pid, identity.uid, identity.gid, identity.version);
         wake = createWake(identity);
         return task != nullptr;
     }

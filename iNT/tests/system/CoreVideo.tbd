@@ -6,5 +6,7 @@ exports:
   - targets: [ arm64-ios ]
     symbols: [ _kCVPixelBufferIOSurfacePropertiesKey, _CVPixelBufferCreate, _CVPixelBufferGetIOSurface,
                _CVPixelBufferLockBaseAddress, _CVPixelBufferUnlockBaseAddress,
+               _CVPixelBufferGetWidth, _CVPixelBufferGetHeight, _CVPixelBufferGetPixelFormatType,
+               _CVPixelBufferGetBaseAddress, _CVPixelBufferGetBytesPerRow,
                _CVPixelBufferGetBaseAddressOfPlane, _CVPixelBufferGetBytesPerRowOfPlane ]
 ...

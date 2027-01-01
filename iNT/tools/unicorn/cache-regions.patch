@@ -1,0 +1,159 @@
+--- a/qemu/accel/tcg/translate-all.c
++++ b/qemu/accel/tcg/translate-all.c
+@@ -339,7 +339,7 @@ bool cpu_restore_state(CPUState *cpu, uintptr_t host_pc, bool will_exit)
+      * above the code_gen_buffer_size
+      */
+-    check_offset = host_pc - (uintptr_t) uc->tcg_ctx->code_gen_buffer;
++    check_offset = host_pc - (uintptr_t) tcg_ctx->initial_buffer;
+
+-    if (check_offset < uc->tcg_ctx->code_gen_buffer_size) {
++    if (check_offset < tcg_ctx->initial_buffer_size) {
+         tb = tcg_tb_lookup(tcg_ctx, host_pc);
+         if (tb) {
+@@ -1196,4 +1196,35 @@ static uc_err uc_gen_tb(struct uc_struct *uc, uint64_t addr, uc_tb *out_tb)
+ }
+
++void iuwp_end_translation(uc_engine *uc, bool unwound);
++
++/* A cold cache request runs outside cpu_exec. Provide its own exception
++ * frame for both guest fetch faults and a full translation arena. */
++static uc_err iuwp_request_tb_guarded(struct uc_struct *uc, uint64_t addr, uc_tb *out_tb)
++{
++    if (uc->nested_level) {
++        return uc_gen_tb(uc, addr, out_tb);
++    }
++    int previous = uc->cpu->exception_index;
++    uc->nested_level = 1;
++    uc->exits[0] = UINT64_MAX;
++    uc_err result;
++    if (sigsetjmp(uc->jmp_bufs[0], 0) != 0) {
++        result = uc->cpu->exception_index == EXCP_INTERRUPT ?
++                 UC_ERR_NOMEM : UC_ERR_FETCH_UNMAPPED;
++        iuwp_end_translation(uc, true);
++        uc->tcg_ctx->cpu = NULL;
++    } else {
++        result = uc_gen_tb(uc, addr, out_tb);
++    }
++    uc->nested_level = 0;
++    uc->cpu->exception_index = previous;
++    return result;
++}
++
++uint64_t iuwp_recycled_regions(uc_engine *uc)
++{
++    return uc->tcg_ctx->region.recycled;
++}
++
+ /* Must be called before using the QEMU cpus. 'tb_size' is the size
+    (in bytes) allocated to the translation buffer. Zero means default
+@@ -1219,5 +1250,5 @@ void tcg_exec_init(struct uc_struct *uc, uint32_t tb_size)
+     /* Invalidate / Cache TBs */
+     uc->uc_invalidate_tb = uc_invalidate_tb;
+-    uc->uc_gen_tb = uc_gen_tb;
++    uc->uc_gen_tb = iuwp_request_tb_guarded;
+     uc->tb_flush = uc_tb_flush;
+
+@@ -1364,4 +1395,5 @@ static void do_tb_flush(CPUState *cpu, run_on_cpu_data tb_flush_count)
+ #endif
+
++    cpu->uc->last_tb = NULL;
+     qht_reset_size(cpu->uc, &cpu->uc->tcg_ctx->tb_ctx.htable, CODE_GEN_HTABLE_SIZE);
+     page_flush_tb(cpu->uc);
+@@ -1748,6 +1780,8 @@ TranslationBlock *tb_gen_code(CPUState *cpu,
+     tb = tcg_tb_alloc(tcg_ctx);
+     if (unlikely(!tb)) {
+-        /* flush must be done */
+-        tb_flush(cpu);
++        cpu->uc->last_tb = NULL;
++        if (!iuwp_recycle_region(tcg_ctx)) {
++            tb_flush(cpu);
++        }
+         mmap_unlock();
+         /* Make the execution loop process the flush as soon as possible.  */
+--- a/qemu/include/exec/exec-all.h
++++ b/qemu/include/exec/exec-all.h
+@@ -327,4 +327,5 @@ struct TranslationBlock {
+     /* original tb when cflags has CF_NOCACHE */
+     struct TranslationBlock *orig_tb;
++    struct TranslationBlock *region_next; /* allocation order, including stale TBs */
+     /* first and second physical page containing code. The lower bit
+        of the pointer tells the index in page_next[].
+--- a/qemu/include/tcg/tcg.h
++++ b/qemu/include/tcg/tcg.h
+@@ -609,5 +609,7 @@ struct tcg_region_state {
+     size_t stride; /* .size + guard size */
+
+-    size_t current; /* current region index */
++    size_t current; /* one past the active region */
++    TranslationBlock *heads[4];
++    uint64_t recycled;
+     size_t agg_size_full; /* aggregate size of full regions */
+ };
+@@ -960,4 +962,5 @@ TranslationBlock *tcg_tb_alloc(TCGContext *s);
+
+ void tcg_region_init(TCGContext *tcg_ctx);
++bool iuwp_recycle_region(TCGContext *s);
+ void tcg_region_reset_all(TCGContext *tcg_ctx);
+
+--- a/qemu/tcg/tcg.c
++++ b/qemu/tcg/tcg.c
+@@ -338,4 +338,7 @@ static gint tb_tc_cmp(gconstpointer ap, gconstpointer bp)
+ void tcg_tb_insert(TCGContext *tcg_ctx, TranslationBlock *tb)
+ {
++    TranslationBlock **head = &tcg_ctx->region.heads[tcg_ctx->region.current - 1];
++    tb->region_next = *head;
++    *head = tb;
+     g_tree_insert(tcg_ctx->tree, &tb->tc, tb);
+ }
+@@ -414,5 +417,6 @@ static void tcg_region_assign(TCGContext *s, size_t curr_region)
+ static bool tcg_region_alloc__locked(TCGContext *s)
+ {
+-    if (s->region.current == s->region.n) {
++    /* Only a caller that can discard its last TB may wrap. */
++    if (s->region.current == s->region.n || s->region.heads[s->region.current]) {
+         return true;
+     }
+@@ -448,7 +452,35 @@ static inline bool tcg_region_initial_alloc__locked(TCGContext *s)
+ }
+
++/* The engine has one translation thread. Invalidate in reverse allocation
++ * order so consecutive TBs are normally at the head of their page lists.
++ * No caller may resume with a stale direct-link source after this returns. */
++bool iuwp_recycle_region(TCGContext *s)
++{
++    struct tcg_region_state *r = &s->region;
++    if (r->n == 1) {
++        return false;
++    }
++    size_t victim = r->current % r->n;
++    TranslationBlock *tb = r->heads[victim];
++    while (tb) {
++        TranslationBlock *next = tb->region_next;
++        if (!(tb->cflags & CF_INVALID)) {
++            tb_phys_invalidate(s, tb, -1);
++        }
++        tcg_tb_remove(s, tb);
++        tb = next;
++    }
++    r->heads[victim] = NULL;
++    r->recycled++;
++    tcg_region_assign(s, victim);
++    r->current = victim + 1;
++    r->agg_size_full = tcg_code_capacity(s) - (s->code_gen_buffer_size - TCG_HIGHWATER);
++    return true;
++}
++
+ /* Call from a safe-work context */
+ void tcg_region_reset_all(TCGContext *tcg_ctx)
+ {
++    memset(tcg_ctx->region.heads, 0, sizeof(tcg_ctx->region.heads));
+     tcg_ctx->region.current = 0;
+     tcg_ctx->region.agg_size_full = 0;
+@@ -502,5 +534,6 @@ void tcg_region_init(TCGContext *tcg_ctx)
+     size_t i;
+
+-    n_regions = 1;
++    /* Keep the prologue outside every recyclable slice. */
++    n_regions = size >= (2u << 20) ? ARRAY_SIZE(tcg_ctx->region.heads) : 1;
+
+     /* The first region will be 'aligned - buf' bytes larger than the others */

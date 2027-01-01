@@ -109,7 +109,9 @@ $guestModel = Read-Host 'Guest device, board and iOS build'
 
 iDroid 默认跳过 Setup，关闭客体锁屏，由 SpringBoard 直接进入主屏幕。准备器在独立数据卷写入 `com.apple.purplebuddy.plist` 的完成标记和 `ForceNoBuddy`，在 `Managed Preferences/mobile/com.apple.springboard.plist` 设置 `SBDontLockEver`。日常入口会同步这些标记，保留已有语言、地区和迁移记录。新卷默认使用 `en-US` 和 `en_US`。这些设置不影响 Windows 锁屏。
 
-Phase 5A 新卷也默认使用 iDroid 和 `skip-setup`。报告中的 `preparedIdroidHome` 和 `preparedSkipSetup` 表示本次已准备偏好，实际显示仍需查看窗口。完整设置向导使用独立新卷和 `--service-profile full --boot-mode manual`。单独指定 `--boot-mode manual` 会保留 iDroid 的精简服务，仅用于诊断。完整服务验收可在 `./test.ps1 -Suite Phase5A-iOS` 采集时指定 `-ServiceProfile full`。精简配置不参与完整服务验收。显式的 `--disable-missing-jobs` 仍使用独立诊断清单，不能与显式的 `--service-profile idroid` 混用。
+**系统模式的开发、采集、性能比较和验收只用 [Lite（iDroid）](../../docs/ios-system-mode.md)。Full 已搁置。** 使用 `phase5a.py` 时指定 `--service-profile idroid`，通过 `./test.ps1 -Suite Phase5A-iOS` 采集时指定 `-ServiceProfile idroid`。核对报告中的 `serviceProfile` 为 `idroid`。图形策略 `gpuMode=full` 可以与 Lite 同时使用。
+
+新卷默认使用 `skip-setup`。`preparedIdroidHome` 和 `preparedSkipSetup` 只记录偏好准备情况，实际显示仍需核对窗口。历史 Full 数据、复测流程和验收结论单独保留。`boot_acceptance.py` 的 `singleRunPass` 仍要求 Full，不能用于判定 Lite 是否可操作。Lite 报告分别记录面板、窗口绘制、真实输入和客体响应。
 
 新卷在 `iUWP/ios-boot-mode` 记录选择。日常入口复用 `manual` 或 `diagnostic-home` 卷时保留原有向导和锁屏状态。旧版已标记 iDroid 卷缺少模式文件时，日常入口继续按默认主屏配置同步。日常入口也会恢复缺失的服务覆盖项，清理上游已重新启用的旧禁用项。`--boot-mode reuse-data` 仅检查原有配置，不补写。报告的 `idroidVolumeMode` 是创建时的模式，历史卷可能为 `null`。`idroidSetupFlags` 列出启动前实际存在的布尔值，空字典表示没有读到这些标记。
 
@@ -128,23 +130,25 @@ iDroid 在托管全局偏好中补齐 `CAEnableDeepFramebuffer=false` 和 `com.a
 
 精简配置自动启用 `--idle-exit`。PID 1 依照进程数、空闲时长和内存压力分配退出请求。Worker 在等待点复核忙闲、消息、角色及断言，退出后仍由父进程 wait4 回收。查看 `idleExitRequests` 和 `idleExitReaps` 区分退出请求和实际回收。
 
-#### 完整服务采集
+#### Lite 整机采集
+
+Lite 在新卷中设置 `CAEnableDeepFramebuffer=false`，使用显示桥支持的 BGRA8。F9 可在首帧前正常熄屏后请求唤醒，空白清层和按键事件都不计作首帧。
 
 ```powershell
 ./iNT/.venv/Scripts/python.exe -B iNT/tests/phase5a.py $bootRoot --host iNT/build/iuwp.exe `
     --host-model $hostModel --guest-model $guestModel `
     --evidence-dir build/ios-5a --boot-process-limit 64 --display 393x852@3 `
-    --prepare-log-dirs --prepare-user-dirs --timeout-ms 225000 --instruction-limit 2500000000
+    --service-profile idroid --timeout-ms 225000 --instruction-limit 2500000000
 ```
 
-要复测 24C69 的 D27AP 触摸路径，在具备该版系统文件和 `tools/firmware/phase5a.paths` 所列资源的本地系统根上运行以下诊断。此命令会停用缺少可执行文件的作业并调慢客体时钟。另用上面的默认时钟保留未筛选的启动记录。
+以下示例用同一 Lite 配置采集 24C69 D27AP 的窗口和首帧。示例调慢客体时钟，单独保留正常时钟结果。
 
 ```powershell
 $evidence = Join-Path 'build' ('ios-5a-window-' + (Get-Date -Format yyyyMMdd-HHmmss))
 ./iNT/.venv/Scripts/python.exe -B iNT/tests/phase5a.py $bootRoot --host iNT/build/iuwp.exe `
     --host-model $hostModel --guest-model $guestModel `
     --evidence-dir $evidence --boot-process-limit 64 --display 390x844@3 `
-    --prepare-log-dirs --prepare-user-dirs --disable-missing-jobs --boot-clock-divisor 4 `
+    --service-profile idroid --boot-clock-divisor 4 `
     --timeout-ms 1800000 --instruction-limit 12500000000 --window --capture-window-frame
 ```
 
@@ -152,7 +156,7 @@ $evidence = Join-Path 'build' ('ios-5a-window-' + (Get-Date -Format yyyyMMdd-HHm
 
 核对显示时，区分素材倍率、显示点尺寸和送显像素数。D27AP 的 `/product` 提供原版素材属性。纵向 `390x844@3` 和 `393x852@3` 两档的 `/chosen/display-scale` 为 3，选择器 28 返回 460。检查 MobileGestaltHelper 的 `chosen-rpc=2889 property=display-scale`、`panel-method=28` 和 SpringBoard 的 `product-rpc=2889 property=artwork-scale-factor` 是否成功。再独立核对 FrontBoard 的实际点尺寸和 backboardd 的像素尺寸。
 
-`phase5a.json` 按 launchd UUID、启动记录、子进程 PID、受信镜像和对应的 dyld 注册定位原始行。代理更换镜像还必须推进审计版本。若提取的系统根不完整，可另建目录加 `--disable-missing-jobs`，只在新数据卷停用绝对路径缺失的任务。报告附清单，这会改变依赖和时序。单独核对未筛选的结果。超出预算或客体异常会保留证据并返回失败。镜像进入、服务可用、首帧及输入必须分别验证。
+`phase5a.json` 按 launchd UUID、启动记录、子进程 PID、受信镜像和对应的 dyld 注册定位原始行。代理更换镜像还必须推进审计版本。固件不完整时先核对资源清单。`--disable-missing-jobs` 会选择另一套服务配置，不能与 Lite 混用。超出预算或客体异常会保留证据并返回失败。镜像进入、服务可用、首帧及输入必须分别验证。
 
 诊断跨架构翻译耗时造成的启动超时时，可在新的证据目录加 `--boot-clock-divisor 4`。每经过 4 秒宿主时间，客体经过 1 秒。范围 1 到 64，默认 1。仅允许在 `--boot` 中使用，倍率超过 1 时要求 `--network off`。报告记录 `bootClockDivisor`。启动进程和工作进程共享时钟起点及倍率，Mach 计时器、客体等待、日历读数和输入事件时间戳使用同一时间比例。文件元数据保留磁盘记录的时间。宿主运行预算、窗口按键判定和关闭超时仍按实际时间计算。比较时保留默认倍率的基线，单独记录慢速时钟下的结果。
 
@@ -285,6 +289,52 @@ SpringBoard 也会发出 92 字节的同步 `0x9c42`，在消息头指定一次�
 
 此模式省略逐调用身份和输入证据，phase5a.json 的 evidenceMode 为 metrics。boot_acceptance.py 不接受它作为图形或整机验收。正式测量请移除该选项，以新卷复测。
 
-### Phase 5A 首次 IPC 连接实验
+### Phase 5A first IPC connection and RPC timing
 
-构建当前 `iuwp_phase3.dll`，在启动采集器的宿主进程环境设置 `IUWP_BOOT_IPC_RESERVE=1`。默认关闭。只在 PID 1 的本地桥保留最多 8 个已完成启动、尚未获分配的线程，每个线程最多承担一条私有管道。空位不足回退直接创建。对照时使用相同二进制、采证级别和独立新卷，关闭实验可将值设为 0。这个开关与低频计时相互独立，不能通过客体 `--system-env` 启用。
+Build the host and `iuwp_phase3.dll` together. Verified launchd sessions with more than 64 process slots request up to eight ready IPC server threads by default. PID 1 creates and replenishes them in the background. Each thread serves a single private pipe after bootstrap authorization. An empty reserve falls back to ordinary thread creation. Set the host variable `IUWP_BOOT_IPC_RESERVE` to `0` or `1` for paired runs on separate fresh volumes. Guest environment overrides do not affect this option. Older bridges use the previous explicit opt-in behavior.
+
+For detailed tracing, set `IUWP_BOOT_ROUTE_ID=40000000` and `IUWP_BOOT_ROUTE_FILE` to a new absolute `boot-routes.log` in the evidence directory. Use trace mode and run `python -B iNT/tests/boot_ipc_waits.py <evidence-directory>`. For each peer pair, `rpcPeers[].slowest` identifies the longest complete request by serial. The host monotonic timestamps separate request queue time (including service startup), time between request dequeue and reply enqueue (including nested work), and reply queue time. These intervals exclude caller-side processing. A reply grant alone cannot establish that a guest thread was blocked. Older or incomplete traces retain their delivery status without inferred durations.
+
+## Reuse x64 code during a system session
+
+The x64 System Mode host shares short native integer sequences by default. A verified launchd session can also grant two direct workers permission to publish. Set host environment variables before starting Lite (iDroid). Unset or `1` enables each option. Set `IUWP_BOOT_NATIVE_PRODUCERS=0` for launchd alone or `IUWP_BOOT_NATIVE_BODIES=0` to disable all sharing, including peer publication.
+
+Stopping the session discards the anonymous sections. No persisted history is required. With tracing or boot metrics, engines report `native-bodies published=... reused=...` on destruction. Counts include retranslations and exclude processes forcibly terminated by Windows.
+
+Only the producer can write the section. Workers map it read-only and never execute it in place. Each worker fetches and decodes its own A64 words, checks the PC, CPU flags, length and direct branch eligibility, then copies a matching straight-line x64 body into its own translation cache. The local backend regenerates the poll, constant pool, guest PC update, jumps and exit addresses. Unsupported instructions, instrumented blocks and mismatches use ordinary translation. This path currently covers a subset of integer operations ending in B or BL. It does not share mutable links or reduce the size of each worker's code reservation.
+
+For a peer comparison on x64, keep `IUWP_BOOT_NATIVE_BODIES=1` in both runs and set `IUWP_BOOT_NATIVE_PRODUCERS` explicitly to `0` in A and `1` in B. Peer publication reserves two additional anonymous sections of 16,384 slots each (11.875 MiB total extra mapping capacity). Each section has one writer. The verified launchd host gives the first to an eligible signed direct service and the second to a verified xpcproxy host. This reserves a producer for service replacement after the early boot utilities. Recheck the service role and signing flags on image replacement, closing writer authority before leaving the permitted role. No producer can write another producer's section. A failed or exited producer leaves its completed slots available and its section is never reassigned.
+
+Each section starts with a 64 KiB tag directory. A writer publishes a nonzero tag after completing the slot. A reader skips ineligible blocks before probing the directory. Matching tags still require full key and instruction checks. Use the same host build throughout a session because the anonymous layout changed.
+
+Workers check launchd first. They only probe peer sections on a miss and skip their own section. The `native-producers slot=... hits0=... hits1=...` report identifies a reader (0), early writer (1) or proxy writer (2). The two hit counts are subsets of `reused`, respectively from the early and proxy sections. Engine reports can repeat for the same worker after exec. Compare counts and CPU time at equivalent boot milestones. A higher hit total alone does not establish lower startup cost. The comparison includes the two additional mappings.
+
+The x64 `tests/unicorn_native.c` fixture runs a parent, two one-section writers and a reader. It checks Windows mapping rights and different instructions at identical guest PCs across all three sections, including mismatch, hook, branch, budget, register and execute-revocation checks. Protected pages check access boundaries. Matching tags with different instructions and lengths exercise collision handling. See the [optional unit probe](jit-2/directory.md) for cold and warm measurements.
+
+Run `./build.ps1 -Test` from iNT to exercise both process roles, code changes, hooks, budget exits, execute permission revocation and region recycling. Measure complete sessions separately before drawing conclusions about boot latency.
+
+## Optional dyld precompilation on Windows x64
+
+The translated iOS host can learn block entry points from an actual launch. Use an existing, private host directory outside all guest mounts. Set just one of the two directory variables in a fresh PowerShell session. Both unset is the normal launch mode. Setting both disables the feature.
+
+From `iNT`, after building the host and the `dispatch` guest, replace `$system` with a prepared iOS root and run the same executable twice.
+
+```powershell
+$history = (New-Item -ItemType Directory -Path "build/dyld-$([guid]::NewGuid())").FullName
+try {
+    $env:IUWP_DYLD_RECORD = $history
+    ./build/iuwp.exe --sysroot $system --network off ./build/dispatch
+    $env:IUWP_DYLD_RECORD = $null
+    $env:IUWP_DYLD_PREWARM = $history
+    ./build/iuwp.exe --sysroot $system --network off ./build/dispatch
+} finally {
+    $env:IUWP_DYLD_RECORD = $null
+    $env:IUWP_DYLD_PREWARM = $null
+}
+```
+
+The same variables apply to normal System Mode host launches and their translated workers. The launchd policy adapter may install hooks after loading, so the host skips images with a service policy. Recording samples the first 256 budget polls, retaining up to 128 distinct offsets into the read-only executable dyld segment. Each file contains offsets, an executable UUID, the segment digest and a checksum. A later recording replaces that executable's history. Missing, malformed and stale histories leave translation to demand.
+
+Replay uses the current process's configured engine while the host sets up services and system information. It cancels outstanding work before the first commpage mapping. A pending read or the current block can still delay the join. The diagnostic `prepared` counts completed requests. It can be zero and does not measure hits, time saved or full boot performance.
+
+Run `python -B tests/dyld_startup.py $system` for the firmware-backed regression. Add `--system-binary "$system/usr/libexec/xpcproxy"` to check a standalone, instruction-limited firmware launch. Use `--require-prewarm` when measuring whether any request completed in the available window.

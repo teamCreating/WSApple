@@ -1,0 +1,30 @@
+--- a/unicorn.cpp
++++ b/unicorn.cpp
+@@ -435,2 +435,4 @@
+
++    uint64_t chargedInstructions = 0, chargedBlocks = 0;
++
+     void finishBatch(uint32_t pending = 0) noexcept {
+@@ -443,2 +445,4 @@
+         auto instructions = used & 0xffff;
++        chargedInstructions += instructions;
++        chargedBlocks += used >> 16;
+         remainingInstructions -= instructions;
+@@ -532,2 +536,4 @@
+         } else {
++            engine.chargedInstructions += instructions;
++            ++engine.chargedBlocks;
+             left -= instructions;
+@@ -778,3 +784,11 @@
+     Engine() { check(uc_open(UC_ARCH_ARM64, UC_MODE_ARM, &uc)); }
+-    ~Engine() override { uc_close(uc); }
++    ~Engine() override {
++        if (cpuTiming.profileDispatch)
++            std::fprintf(stderr, "guest-budget %llu %llu %llu %llu %llu %llu %llu\n",
++                (unsigned long long)chargedInstructions, (unsigned long long)chargedBlocks,
++                (unsigned long long)cpuTiming.translation[1],
++                (unsigned long long)cpuTiming.emu, (unsigned long long)cpuTiming.translation[0],
++                (unsigned long long)cpuTiming.interrupts, (unsigned long long)cpuTiming.scheduler);
++        uc_close(uc);
++    }
+     Engine(const Engine&) = delete;

@@ -1,0 +1,82 @@
+<ContentDialog x:Class="Launcher.DeveloperDialog" x:Uid="DevDialog"
+ xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+ xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+ SecondaryButtonClick="Reset" PrimaryButtonClick="Apply">
+ <StackPanel Spacing="10">
+  <ToggleSwitch x:Name="EnableDeveloper" x:Uid="EnableDeveloper" Toggled="Refresh"/>
+  <TextBlock x:Uid="DevHint" Style="{StaticResource Detail}"/>
+  <StackPanel x:Name="Editor" Spacing="8">
+   <SelectorBar x:Name="Sections" SelectionChanged="SwitchSection">
+    <SelectorBarItem x:Name="SystemTab" x:Uid="DevSystemTab" IsSelected="True"/>
+    <SelectorBarItem x:Name="AppTab" x:Uid="DevAppTab"/>
+    <SelectorBarItem x:Name="TraceTab" x:Uid="DevTraceTab"/>
+   </SelectorBar>
+   <ScrollViewer x:Name="Viewport" MaxHeight="330" VerticalScrollBarVisibility="Auto">
+    <Grid Padding="0,0,16,8">
+     <StackPanel x:Name="SystemSection" Spacing="10">
+      <ComboBox x:Name="Profile" x:Uid="BootProfile" AutomationProperties.AutomationId="BootProfile"
+                HorizontalAlignment="Stretch" SelectionChanged="ProfileChanged"/>
+      <TextBlock x:Name="ProfileHint" Style="{StaticResource Detail}"/>
+      <TextBox x:Name="Policy" x:Uid="BootPolicy" Visibility="Collapsed"/>
+      <CheckBox x:Name="Idle" x:Uid="BootIdle"/>
+      <ComboBox x:Name="OutputMode" x:Uid="BootOutput" HorizontalAlignment="Stretch" SelectionChanged="OutputChanged"/>
+      <TextBlock x:Name="OutputHint" Style="{StaticResource Detail}"/>
+      <ComboBox x:Name="Gpu" x:Uid="DevGpu" HorizontalAlignment="Stretch"/>
+      <CheckBox x:Name="SystemNpu" x:Uid="DevSystemNpu"/>
+      <TextBlock x:Uid="DevSystemNpuHint" Style="{StaticResource Detail}"/>
+      <ComboBox IsEditable="True" x:Name="SystemDisplay" x:Uid="DevDisplay" HorizontalAlignment="Stretch"/>
+      <NumberBox x:Name="Processes" x:Uid="DevProcesses" SpinButtonPlacementMode="Inline" Minimum="2"/>
+      <ComboBox x:Name="SystemNetwork" x:Uid="DevNetwork" HorizontalAlignment="Stretch" SelectionChanged="NetworkChanged"/>
+      <TextBlock x:Uid="DevNetworkHint" Style="{StaticResource Detail}"/>
+      <NumberBox x:Name="Clock" x:Uid="DevClock" SpinButtonPlacementMode="Inline" Minimum="1"/>
+      <TextBlock x:Name="ClockHint" Style="{StaticResource Detail}"/>
+      <TextBox x:Name="Timeout" x:Uid="BootTimeout" InputScope="Number"/>
+      <TextBox x:Name="Instructions" x:Uid="BootInstructions" InputScope="Number"/>
+      <Expander x:Uid="BootPerformance" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch">
+       <StackPanel Spacing="8">
+        <CheckBox x:Name="CpuCompositor" x:Uid="BootCpu"/>
+        <CheckBox x:Name="CpuHeadroom" x:Uid="BootHeadroom"/>
+        <TextBlock x:Uid="BootInherit" Style="{StaticResource Detail}"/>
+        <CheckBox x:Name="IpcReserve" IsThreeState="True" x:Uid="BootReserve"/>
+        <CheckBox x:Name="NativeBodies" IsThreeState="True" x:Uid="BootBodies"
+                  Checked="BodiesChanged" Unchecked="BodiesChanged" Indeterminate="BodiesChanged"/>
+        <CheckBox x:Name="NativeProducers" IsThreeState="True" x:Uid="BootProducers"/>
+       </StackPanel>
+      </Expander>
+      <Expander x:Uid="BootEnvironment" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch">
+       <StackPanel Spacing="8">
+        <TextBlock x:Uid="BootEnvHint" Style="{StaticResource Detail}"/>
+        <TextBox x:Name="SystemEnv" x:Uid="BootSystemEnv" AcceptsReturn="True" TextWrapping="Wrap" MinHeight="72"/>
+        <TextBox x:Name="GuestEnv" x:Uid="BootGuestEnv" AcceptsReturn="True" TextWrapping="Wrap" MinHeight="72"/>
+       </StackPanel>
+      </Expander>
+     </StackPanel>
+     <StackPanel x:Name="AppSection" Spacing="10" Visibility="Collapsed">
+      <ComboBox x:Name="AppDisplay" x:Uid="DevDisplay" HorizontalAlignment="Stretch"/>
+      <ComboBox x:Name="AppNetwork" x:Uid="DevNetwork" HorizontalAlignment="Stretch"/>
+      <TextBlock x:Uid="DevNetworkHint" Style="{StaticResource Detail}"/>
+      <CheckBox x:Name="AppNpu" x:Uid="DevAppNpu"/>
+      <CheckBox x:Name="Metal" x:Uid="DevMetal"/>
+      <CheckBox x:Name="ForceUIKit" x:Uid="DevUIKit"/>
+      <CheckBox x:Name="ReuseWindow" x:Uid="DevReuse"/>
+      <CheckBox x:Name="AutoGroup" x:Uid="DevGroup"/>
+      <ComboBox x:Name="Pasteboard" x:Uid="DevPasteboard" HorizontalAlignment="Stretch" SelectionChanged="BoardChanged"/>
+      <TextBlock x:Uid="DevBoardHint" Style="{StaticResource Detail}"/>
+      <ComboBox x:Name="Notifications" x:Uid="DevNotifications" HorizontalAlignment="Stretch"/>
+      <TextBlock x:Uid="DevAutoHint" Style="{StaticResource Detail}"/>
+     </StackPanel>
+     <StackPanel x:Name="TraceSection" Spacing="10" Visibility="Collapsed">
+      <CheckBox x:Name="SaveLogs" x:Uid="DevLogs"/>
+      <CheckBox x:Name="BootMetrics" x:Uid="DevMetrics"/>
+      <CheckBox x:Name="IpcTrace" x:Uid="BootIpcTrace"/>
+      <CheckBox x:Name="ServiceTrace" x:Uid="DevServiceTrace"/>
+      <CheckBox x:Name="Trace" x:Uid="DevTrace"/>
+      <TextBlock x:Uid="DevLogHint" Style="{StaticResource Detail}"/>
+     </StackPanel>
+    </Grid>
+   </ScrollViewer>
+  </StackPanel>
+  <TextBlock x:Name="Validation" TextWrapping="Wrap" Visibility="Collapsed"
+             Foreground="{ThemeResource SystemFillColorCriticalBrush}"/>
+ </StackPanel>
+</ContentDialog>

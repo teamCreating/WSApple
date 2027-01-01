@@ -1,4 +1,4 @@
-System Mode 要在 3 分钟内启动完整 iOS。优先让用户能操作系统、使用自带应用，并安装和运行 IPA。
+System Mode 以 [Lite（iDroid）](docs/ios-system-mode.md) 为唯一开发、测试和验收配置，目标是在 3 分钟内启动 iOS。Full 已搁置，早期完整作业记录仅供查阅。优先让用户能操作系统、使用自带应用，并安装和运行 IPA。
 
 # 建议的开发顺序
 

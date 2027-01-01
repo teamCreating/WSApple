@@ -430,7 +430,8 @@ public:
         }
         swipeGeneration = 0;
         auto previous = std::exchange(heldRoute, 0);
-        if (!painted.sequence || eventTime < paintedAt || !buttonRoute || !pressButton) return false;
+        // Only the panel knows if an explicit power-off preceded first paint.
+        if (!eventTime || eventTime < paintedAt || !buttonRoute || !pressButton) return false;
         auto route = buttonRoute(painted, eventTime);
         if (!route) return false;
         auto time = PointerQueue::timestamp();

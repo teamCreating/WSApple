@@ -1,0 +1,119 @@
+--- a/include/uc_priv.h
++++ b/include/uc_priv.h
+@@ -365,4 +365,5 @@
+     bool iuwp_budget;
+     bool iuwp_local_stop;
++    bool iuwp_identity_ram, iuwp_scoped_ram_update;
+     uint64_t iuwp_cache_base, iuwp_cache_end;
+     uint64_t *iuwp_translation_stats; /* nanoseconds, completed, unwound */
+--- a/qemu/accel/tcg/cputlb.c
++++ b/qemu/accel/tcg/cputlb.c
+@@ -408,2 +408,47 @@
++/* The iOS runner maps only RAM, with the dyld physical slots confined
++ * to the cache range. Outside it, data addresses are identity mapped
++ * after stripping the top byte. All TBI0 aliases share one main slot,
++ * but multiple tags may coexist in the associative victim table. */
++bool iuwp_flush_identity_data(struct uc_struct *uc, uint64_t start,
++                              uint64_t size, uint32_t perms)
++{
++    if (!uc->iuwp_identity_ram || !uc->iuwp_local_stop || uc->snapshot_level ||
++        TARGET_PAGE_BITS != 14 || uc->iuwp_cache_base >= uc->iuwp_cache_end ||
++        (perms & UC_PROT_EXEC) || !size || size > 2 * TARGET_PAGE_SIZE ||
++        start >= (UINT64_C(1) << 55) || start + size > (UINT64_C(1) << 55) ||
++        (start < uc->iuwp_cache_end && start + size > uc->iuwp_cache_base)) {
++        return false;
++    }
++    CPUArchState *env = uc->cpu->env_ptr;
++    for (uint16_t modes = env_tlb(env)->c.dirty; modes; modes &= modes - 1) {
++        int idx = ctz32(modes);
++        CPUTLBDesc *desc = &env_tlb(env)->d[idx];
++        /* Preserve normal growth for busy tables and the large-page path. */
++        size_t slots = tlb_n_entries(&env_tlb(env)->f[TLB_FAST_IDX(idx)]);
++        if (desc->large_page_addr != (target_ulong)-1 ||
++            (slots < 4096 && desc->n_used_entries >= 128) ||
++            (slots < 16384 && desc->n_used_entries >= 1024)) {
++            return false;
++        }
++        for (uint64_t page = start; page < start + size; page += TARGET_PAGE_SIZE) {
++            CPUTLBEntry *entry = tlb_entry(env, idx, page);
++            if (entry->paddr == page) {
++                memset(entry, -1, sizeof(*entry));
++                if (desc->n_used_entries) {
++                    tlb_n_used_entries_dec(env, idx);
++                }
++            }
++        }
++        /* Victims were already subtracted when the main slot was evicted. */
++        for (int k = 0; k < CPU_VTLB_SIZE; ++k) {
++            CPUTLBEntry *entry = &desc->vtable[k];
++            if (entry->paddr - start < size) {
++                memset(entry, -1, sizeof(*entry));
++            }
++        }
++    }
++    return true;
++}
++
+ /* Called synchronously from a guest syscall, with execution stopped.
+  * Forget writable translations of one anonymous guest page. All TBI0
+--- a/qemu/softmmu/memory.c
++++ b/qemu/softmmu/memory.c
+@@ -44,2 +44,27 @@
++bool iuwp_flush_identity_data(struct uc_struct *, uint64_t, uint64_t, uint32_t);
++
++void iuwp_enable_identity_ram(struct uc_struct *uc)
++{
++    uc->iuwp_identity_ram = true;
++}
++
++/* Called only on the initialized, paused iOS virtual-TLB engine. A split
++ * can move both surviving halves of the RAMBlock. Only target a whole
++ * data allocation. Always let Unicorn retire code and remove the mapping. */
++uc_err iuwp_paged_unmap(struct uc_struct *uc, uint64_t start, uint64_t size)
++{
++    MemoryRegion *mr = uc->memory_mapping(uc, start);
++    bool scoped = mr && mr->ram && mr->addr == start &&
++                  int128_get64(mr->size) == size &&
++                  iuwp_flush_identity_data(uc, start, size, mr->perms);
++    uc->iuwp_scoped_ram_update = scoped;
++    uc_err result = uc_mem_unmap(uc, start, size);
++    uc->iuwp_scoped_ram_update = false;
++    if (!scoped && result == UC_ERR_OK) {
++        return uc_ctl_flush_tlb(uc);
++    }
++    return result;
++}
++
+ // Unicorn engine
+ MemoryRegion *memory_map(struct uc_struct *uc, hwaddr begin, size_t size, uint32_t perms)
+@@ -56,5 +79,8 @@
++    bool scoped = uc->cpu && iuwp_flush_identity_data(uc, begin, size, perms);
++    uc->iuwp_scoped_ram_update = scoped;
+     memory_region_add_subregion_overlap(uc->system_memory, begin, ram, uc->snapshot_level);
++    uc->iuwp_scoped_ram_update = false;
+
+-    if (uc->cpu) {
++    if (uc->cpu && !scoped) {
+         tlb_flush(uc->cpu);
+     }
+@@ -78,5 +101,8 @@
++    bool scoped = uc->cpu && iuwp_flush_identity_data(uc, begin, size, perms);
++    uc->iuwp_scoped_ram_update = scoped;
+     memory_region_add_subregion(uc->system_memory, begin, ram);
++    uc->iuwp_scoped_ram_update = false;
+
+-    if (uc->cpu) {
++    if (uc->cpu && !scoped) {
+         tlb_flush(uc->cpu);
+     }
+--- a/qemu/exec.c
++++ b/qemu/exec.c
+@@ -1495,4 +1495,7 @@
+     d = address_space_to_dispatch(cpuas->as);
+     cpuas->memory_dispatch = d;
+-    tlb_flush(cpuas->cpu);
++    /* Retain only RAM entries outside an already invalidated data range. */
++    if (!cpuas->cpu->uc->iuwp_scoped_ram_update) {
++        tlb_flush(cpuas->cpu);
++    }
+ }

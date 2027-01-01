@@ -1,5 +1,6 @@
 #pragma once
 #include "display.hpp"
+#include "npu.hpp"
 #include "types.hpp"
 #include "trust_client.hpp"
 #include "kernel/darwin.h"
@@ -39,6 +40,7 @@ enum class Backend { automatic, native, translated };
 
 struct Mounts {
     Backend backend = Backend::automatic;
+    NpuProvider npu;
     struct FileLimits {
         static constexpr uint64_t capacity = 10240;
         uint64_t soft = 256, hard = capacity;

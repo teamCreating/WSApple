@@ -46,6 +46,8 @@
          <MenuFlyoutItem x:Name="CheckItem" x:Uid="Check" Click="CheckNow"/>
          <MenuFlyoutItem x:Uid="Releases" Click="OpenReleases"/>
          <MenuFlyoutSeparator/>
+         <MenuFlyoutItem x:Uid="StorageMenu" Click="ManageStorage"/>
+         <MenuFlyoutItem x:Name="DeveloperItem" x:Uid="DeveloperItem" Click="EditDeveloperSettings"/>
          <MenuFlyoutItem x:Uid="Export" Click="ExportLogs"/>
          <MenuFlyoutItem x:Uid="Issue" Click="OpenIssue"/>
         </MenuFlyout>
@@ -53,6 +55,12 @@
       </Button>
      </StackPanel>
     </Grid>
+    <Button x:Name="DeveloperBadge" Click="EditDeveloperSettings" Visibility="Collapsed" HorizontalAlignment="Stretch">
+     <StackPanel Spacing="3">
+      <TextBlock x:Uid="DevActive" Style="{ThemeResource BodyStrongTextBlockStyle}" TextWrapping="Wrap"/>
+      <TextBlock x:Name="DeveloperNetwork" Style="{StaticResource Detail}"/>
+     </StackPanel>
+    </Button>
     <InfoBar x:Name="UpdateNotice" IsClosable="True">
      <InfoBar.Content>
       <StackPanel Orientation="Horizontal" Spacing="6">
@@ -61,6 +69,29 @@
       </StackPanel>
      </InfoBar.Content>
     </InfoBar>
+    <Expander x:Name="Capabilities" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch">
+     <Expander.Header>
+      <StackPanel Orientation="Vertical" Spacing="3" Margin="0,6">
+       <TextBlock x:Uid="DeviceTitle" Style="{ThemeResource BodyStrongTextBlockStyle}"/>
+       <TextBlock x:Name="DeviceSummary" Style="{StaticResource Detail}"/>
+      </StackPanel>
+     </Expander.Header>
+     <StackPanel Spacing="14">
+      <StackPanel Spacing="3">
+       <TextBlock x:Name="CpuName" Style="{ThemeResource BodyStrongTextBlockStyle}" TextWrapping="Wrap"/>
+       <TextBlock x:Name="ModeDetails" Style="{StaticResource Detail}"/>
+      </StackPanel>
+      <StackPanel Spacing="3">
+       <TextBlock x:Name="GpuName" Style="{ThemeResource BodyStrongTextBlockStyle}" TextWrapping="Wrap"/>
+       <TextBlock x:Name="GpuDetails" Style="{StaticResource Detail}"/>
+      </StackPanel>
+      <StackPanel Spacing="3">
+       <TextBlock x:Name="NpuName" Style="{ThemeResource BodyStrongTextBlockStyle}" TextWrapping="Wrap"/>
+       <TextBlock x:Name="NpuDetails" Style="{StaticResource Detail}"/>
+      </StackPanel>
+      <Button x:Uid="Rescan" x:Name="Rescan" Click="RescanClick"/>
+     </StackPanel>
+    </Expander>
     <StackPanel x:Name="Setup" Spacing="16" Visibility="Collapsed">
      <Grid x:Name="Steps">
       <Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="0"/></Grid.ColumnDefinitions>
@@ -102,7 +133,10 @@
        <TextBlock Text="下载和安装位置" Style="{ThemeResource BodyStrongTextBlockStyle}"/>
        <TextBlock x:Name="Target" Style="{StaticResource Detail}" IsTextSelectionEnabled="True"/>
        <TextBlock Text="建议预留 25 GiB 可用空间。" Style="{StaticResource Detail}"/>
-       <Button Content="更改位置" Click="PickStorage" AutomationProperties.Name="更改下载和安装位置"/>
+       <StackPanel Orientation="Horizontal" Spacing="8">
+        <Button Content="更改位置" Click="PickStorage" AutomationProperties.Name="更改下载和安装位置"/>
+        <Button x:Uid="StorageButton" AutomationProperties.AutomationId="ManageStorage" Click="ManageStorage"/>
+       </StackPanel>
       </StackPanel>
      </Border>
      <HyperlinkButton Content="使用已有系统目录" Click="PickSystem"/>
@@ -117,8 +151,8 @@
          <FontIcon Glyph="&#xE8EA;" Style="{StaticResource AccentIcon}"/>
          <TextBlock Text="系统模式" Style="{StaticResource Section}"/>
         </StackPanel>
-        <TextBlock Text="System Mode" Style="{ThemeResource BodyStrongTextBlockStyle}"/>
-        <TextBlock MinHeight="40" Text="在独立窗口中启动 iOS。系统数据单独保存，主屏幕交互仍在实验中。" Style="{StaticResource Detail}"/>
+        <TextBlock x:Name="BootSummary" TextWrapping="Wrap" Style="{ThemeResource BodyStrongTextBlockStyle}"/>
+        <TextBlock x:Name="BootDetails" MinHeight="40" Style="{StaticResource Detail}"/>
         <CheckBox x:Name="CompatibilityClock" Content="使用兼容时钟"
                   ToolTipService.ToolTip="如果启动或打开应用时超时，可选用较慢的系统时钟。"/>
         <Button x:Name="Boot" Content="启动系统" Click="StartSystem" Style="{StaticResource AccentButtonStyle}"/>

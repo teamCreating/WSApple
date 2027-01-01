@@ -7,14 +7,16 @@ namespace Launcher;
 internal static class Firmware
 {
     const string Url = "https://updates.cdn-apple.com/2026FallFCS/316d9049-de2d-4748-8abe-9554b3ec0dbf/iPhone14,7_27.3_24C69_Restore.ipsw";
+    internal static string FileName => Path.GetFileName(Url);
+    internal static string PartName => FileName + ".part";
     const long Size = 11638570565;
     const string Digest = "a847a17a4acb3d44819581c376b27cbcdd4f6af8f6bb6d3eac3166145c08c048";
     static readonly HttpClient Client = new();
 
     internal static async Task<string> Download(string storage, IProgress<(bool Checking, long Bytes, long Total)> progress, CancellationToken token)
     {
-        var path = Path.Combine(storage, Path.GetFileName(Url));
-        var part = path + ".part";
+        var path = Path.Combine(storage, FileName);
+        var part = Path.Combine(storage, PartName);
         var cached = File.Exists(path);
         using (var file = new FileStream(cached ? path : part, cached ? FileMode.Open : FileMode.OpenOrCreate,
                    cached ? FileAccess.Read : FileAccess.ReadWrite, cached ? FileShare.Read : FileShare.None, 131072, true))

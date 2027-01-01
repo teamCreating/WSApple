@@ -11,7 +11,7 @@ BUILD = ROOT / "build"
 ZIG = ROOT / ".venv/Lib/site-packages/ziglang"
 
 
-def build_library(name, sources, inputs, flags=(), *, executable=False, bundle=False,
+def build_library(name, sources, inputs, flags=(), *, executable=False, bundle=False, arm64e=False,
                   output_directory=BUILD / "Runtime", zig=ZIG / "zig.exe", darwin_linker=None):
     output = output_directory.resolve() / name
     output.parent.mkdir(exist_ok=True, parents=True)
@@ -20,7 +20,9 @@ def build_library(name, sources, inputs, flags=(), *, executable=False, bundle=F
         binary = Path(tmp) / output.name
         for unit in sources:
             obj = Path(tmp) / (Path(unit).stem + ".o")
-            subprocess.run([zig, "clang", "-target", "arm64-apple-ios17.0",
+            arch = "arm64e" if arm64e else "arm64"
+            auth = ["-fptrauth-calls", "-fptrauth-returns", "-fptrauth-intrinsics"] if arm64e else []
+            subprocess.run([zig, "clang", "-target", f"{arch}-apple-ios17.0", *auth,
                             "-isystem", zig.parent / "lib/include", "-ffreestanding", "-fblocks",
                             "-mno-red-zone", "-fno-stack-protector", "-O2", *flags, "-c", unit,
                             "-o", obj], cwd=ROOT, check=True)
@@ -33,6 +35,9 @@ def build_library(name, sources, inputs, flags=(), *, executable=False, bundle=F
                         *kind, "-fixup_chains",
                         "-adhoc_codesign", "-o", binary, *objects, *inputs],
                        cwd=ROOT, check=True)
+        if arm64e:
+            from gpu_bundle import finish_arm64e
+            finish_arm64e(binary, 6)
         binary.replace(output)
     print(f"Built {output}")
 
@@ -71,6 +76,21 @@ def build_metal():
     write_metal_info(folder)
 
 
+COREML_INPUTS = [f"tests/system/{name}.tbd" for name in
+                 ("CoreML", "CoreFoundation", "Foundation", "libSystem", "objc")]
+
+
+def build_coreml():
+    for arm64e in (False, True):
+        output = BUILD / "Runtime"
+        if arm64e:
+            output /= "System"
+        build_library("iUWPCoreML.dylib", ["src/guest/coreml.m", "src/guest/npu.c"],
+                      [*COREML_INPUTS, "tests/system/CoreVideo.tbd"],
+                      ["-Wall", "-Wextra", "-Werror", "-fvisibility=hidden"],
+                      arm64e=arm64e, output_directory=output)
+
+
 def build():
     frameworks = ("libSystem", "objc", "Foundation", "bridge", "CoreFoundation", "CoreGraphics",
                   "IOKit", "BackBoardServices", "QuartzCore", "AudioToolbox")
@@ -85,11 +105,14 @@ def build():
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--pasted-worker", action="store_true")
+    parser.add_argument("--coreml", action="store_true")
     parser.add_argument("--output-directory", type=Path)
     parser.add_argument("--zig", type=Path)
     parser.add_argument("--rust-lld", type=Path)
     options = parser.parse_args()
-    if options.pasted_worker:
+    if options.coreml:
+        build_coreml()
+    elif options.pasted_worker:
         build_pasteboard(worker_only=True, output_directory=options.output_directory or BUILD / "Runtime",
                          zig=(options.zig or ZIG / "zig.exe").resolve(),
                          darwin_linker=options.rust_lld.resolve() if options.rust_lld else None)

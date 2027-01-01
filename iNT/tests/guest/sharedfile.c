@@ -90,6 +90,14 @@ int main(void) {
     CHECK(a[2] == 'C' && ro[2] == 'C');
     a[page - 1] = 'Z';
     CHECK(b[page - 1] == 'Z' && ro[page - 1] == 'Z');
+    // Synchronize the original file after close, including an offset view.
+    CHECK(call(65, first, page, 0x10, 0, 0, 0) == 0);
+    CHECK(call(405, second, 1, 1, 0, 0, 0) == 0);
+    CHECK(call(65, observer, page, 0, 0, 0, 0) == 0);
+    CHECK(call(65, first + 1, page, 0x10, 0, 0, 0) == -22);
+    CHECK(call(65, first, 0, 0x10, 0, 0, 0) == -22);
+    CHECK(call(65, first, page, 0x11, 0, 0, 0) == -22);
+    CHECK(call(65, first, page, 2, 0, 0, 0) == -45);
 
     // Remove the leading page of the longer view. Its tail and both aliases
     // must still work, but the removed address must reject guest copies.
@@ -99,6 +107,8 @@ int main(void) {
     CHECK(ro[3] == 'D');
     a[page] = 'E';
     a[2 * page - 1] = 'F';
+    CHECK(call(65, first, 2 * page, 0x10, 0, 0, 0) == -12);
+    CHECK(call(405, first + page, page, 0x10, 0, 0, 0) == 0);
     CHECK(call(73, second, page, 0, 0, 0, 0) == 0);
     CHECK(ro[0] == 'A' && ro[3] == 'D' && ro[page - 1] == 'Z');
     CHECK(call(73, observer, page, 0, 0, 0, 0) == 0);

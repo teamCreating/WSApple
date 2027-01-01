@@ -202,6 +202,25 @@ static int boot_swap(long writer) {
     return 0;
 }
 
+static int class_c_temp(void) {
+    const word temp = (word)"/var/protected.tmp", saved = (word)"/var/protected.saved";
+    enum { class_c = 3, class_d = 4, get_class = 63, set_class = 64 };
+    if (call(216, temp, 0xa02, class_c, 1, 0600, 0) != -45) return 151;
+    long fd = call(216, temp, 0xa02, class_c, 0, 0600, 0);
+    if (fd < 0 || call(92, fd, get_class, 0, 0, 0, 0) != class_c ||
+        call(92, fd, set_class, class_c, 0, 0, 0) ||
+        call(92, fd, set_class, class_d, 0, 0, 0) != -45 ||
+        call(6, fd, 0, 0, 0, 0, 0) || call(128, temp, saved, 0, 0, 0, 0)) return 152;
+    // A different creation class cannot change the object when reopened.
+    fd = call(216, saved, 0x202, class_d, 0, 0644, 0);
+    unsigned attrs[] = {5, 0x40000000, 0, 0, 0, 0}, result[2];
+    if (fd < 0 || call(92, fd, get_class, 0, 0, 0, 0) != class_c ||
+        call(220, saved, (word)attrs, (word)result, sizeof result, 0, 0) ||
+        result[0] != sizeof result || result[1] != class_c ||
+        call(6, fd, 0, 0, 0, 0, 0) || call(10, saved, 0, 0, 0, 0, 0)) return 153;
+    return 0;
+}
+
 static int relative_class_d(void) {
     const word name = (word)"layout.writing", path = (word)"/private/var/owner/layout.writing";
     long dir = call(5, (word)"/var/owner/", 0x40100000, 0, 0, 0, 0);
@@ -443,6 +462,8 @@ static int boot_volumes(long executable) {
     if (ownership) return ownership;
     int attributes = boot_volume_attributes();
     if (attributes) return attributes;
+    int tempClass = class_c_temp();
+    if (tempClass) return tempClass;
     int save = relative_class_d();
     if (save) return save;
     int snapshots = boot_snapshots();

@@ -1,7 +1,9 @@
 # iOS system and application infrastructure
 
-See the [Phase 5A status and runs 104–106](phase5a-ios-status.md) for the
-current cold boot results, the limits of earlier home screen tests and
+All iOS System Mode work uses [Lite (iDroid)](ios-system-mode.md). Full service testing is on hold. The earlier Full procedures below are historical references.
+
+See the [Phase 5A status and runs 104–106](phase5a-ios-status.md) for historical
+Full cold boot results, the limits of earlier home screen tests and
 the matching replay command.
 
 Run the commands below from the repository root in PowerShell 7.3 or newer.

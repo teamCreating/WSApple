@@ -1340,6 +1340,17 @@ class BootEvidence(unittest.TestCase):
         self.assertFalse(report["systemEnv"])
         self.assertEqual(report["bootClockDivisor"], 1)
 
+    def test_expanded_boot_requests_ipc_reserve_by_default(self):
+        with patch.dict(phase5a.os.environ):
+            phase5a.os.environ.pop("IUWP_BOOT_IPC_RESERVE", None)
+            _, report = self.run_collector("--boot-process-limit", "192")
+        self.assertTrue(report["bootIpcReserveRequested"])
+
+    def test_expanded_boot_honors_disabled_ipc_reserve(self):
+        with patch.dict(phase5a.os.environ, IUWP_BOOT_IPC_RESERVE="0"):
+            _, report = self.run_collector("--boot-process-limit", "192")
+        self.assertFalse(report["bootIpcReserveRequested"])
+
     def test_gpu_modes_reject_invalid_or_repeated_options_before_preparation(self):
         for extra in (("--gpu-mode", "cpu"), ("--gpu-mode", "apps", "--gpu-mode", "services")):
             with self.assertRaises(SystemExit), patch.object(subprocess, "run") as run:
@@ -1502,6 +1513,28 @@ class BootEvidence(unittest.TestCase):
         pref = data / "Managed Preferences/mobile/.GlobalPreferences.plist"
         self.assertEqual(plistlib.loads(pref.read_bytes()), {"CAEnableDeepFramebuffer": False})
         self.assertEqual(list(data.rglob("*.plist")), [pref])
+
+    def test_full_display_uses_bgra8_without_a_job_plan_or_setup_overrides(self):
+        code, report = self.run_collector("--display", "390x844@3")
+        self.assertEqual(code, 0)
+        self.assertTrue(report["preparedBGRA8"])
+        self.assertFalse(report["preparedHomePrefs"])
+        direct = self.folder / "direct"
+        idroid_services.prepare_full_display(self.root, direct)
+        for data in (self.evidence / "var", direct):
+            pref = data / "Managed Preferences/mobile/.GlobalPreferences.plist"
+            self.assertEqual(plistlib.loads(pref.read_bytes()), {"CAEnableDeepFramebuffer": False})
+            self.assertEqual(list(data.rglob("*.plist")), [pref])
+            self.assertFalse((data / "iUWP/ios-service-profile").exists())
+        custom = plistlib.dumps({"CAEnableDeepFramebuffer": True, "other": 2})
+        pref.write_bytes(custom)
+        idroid_services.prepare_full_display(self.root, direct)
+        self.assertEqual(pref.read_bytes(), custom)
+        pref.unlink()
+        idroid_services.prepare_full_display(self.root, direct)
+        self.assertFalse(pref.exists())
+        with self.assertRaises(ValueError):
+            idroid_services.prepare_full_display(self.root, self.root / "data")
 
     def test_prepare_home_prefs_is_opt_in_and_writes_binary_plists(self):
         sys_ver = self.root / "System/Library/CoreServices/SystemVersion.plist"

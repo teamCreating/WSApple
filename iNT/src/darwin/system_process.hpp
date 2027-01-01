@@ -186,6 +186,16 @@ inline BootRole expandedServiceRole(std::string_view path, const Mounts::Signing
     return BootRole::ordinary;
 }
 
+// Called after service launch policy checks, before installing the new
+// credentials. Only the two indexers get their normal priority during exec.
+inline BootRole indexExecRole(const Mounts& target, const Mounts::Credentials& credentials,
+                              size_t slots, bool phoneProfile) {
+    if (slots <= 64 || !phoneProfile || !target.systemMode() || !target.systemService ||
+        target.systemParent != 1) return BootRole::ordinary;
+    auto role = expandedServiceRole(target.executableName, target.signing, credentials);
+    return role == BootRole::installer || role == BootRole::launchServices ? role : BootRole::ordinary;
+}
+
 // This optional placement was measured on an unrestricted eight-logical-CPU
 // x64 host. Respect a caller's process or thread affinity and other topologies.
 inline bool bootCpuHeadroom() {
@@ -238,6 +248,7 @@ public:
     }
     BootThreadPriority(const BootThreadPriority&) = delete;
     BootThreadPriority& operator=(const BootThreadPriority&) = delete;
+    bool isRaised() const { return raised; }
     ~BootThreadPriority() {
         if (raised) SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
     }
@@ -249,15 +260,20 @@ public:
 struct IdleWorkingSet {
     using Clock = std::chrono::steady_clock;
     Clock::time_point nextSample{}, nextTrim{};
-    uint64_t previousTicks = 0;
+    uint64_t previousTicks = 0, previousRpcActivity = 0;
     bool sampled = false, presented = false;
     BootRole role = BootRole::ordinary;
 
-    bool idle(Clock::time_point now, uint64_t ticks) {
+    bool idle(Clock::time_point now, uint64_t ticks, uint64_t rpcActivity = 0) {
+        // Index construction alternates short CPU bursts with synchronous
+        // container calls. Do not empty the translator's working set between
+        // calls. A stalled peer still permits reclamation on the next sample.
+        const bool progress = std::exchange(previousRpcActivity, rpcActivity) != rpcActivity;
+        const bool indexing = role == BootRole::launchServices || role == BootRole::installer;
         // A compositor waiting on the GPU can use little CPU even during
         // continuous interaction. Only an interval without a published
         // frame can be a candidate for an explicit working-set trim.
-        const bool quiet = !std::exchange(presented, false) && sampled &&
+        const bool quiet = !std::exchange(presented, false) && sampled && !(indexing && progress) &&
                            ticks >= previousTicks && ticks - previousTicks < 2'000'000;
         previousTicks = ticks; // kernel + user CPU in 100 ns units
         sampled = true;
@@ -284,7 +300,7 @@ struct IdleWorkingSet {
         if (role == BootRole::indexProvider || role == BootRole::ipcProvider) return requests > last;
         return role != BootRole::ordinary && role != BootRole::biome;
     }
-    void onWait(Clock::time_point now, bool trace, bool expanded, uint64_t requests) {
+    void onWait(Clock::time_point now, bool trace, bool expanded, uint64_t requests, uint64_t rpcActivity) {
         if (now < nextSample) return;
         nextSample = now + std::chrono::seconds(2);
         FILETIME birth, exit, kernel, user;
@@ -292,7 +308,7 @@ struct IdleWorkingSet {
         if (!GetProcessTimes(self, &birth, &exit, &kernel, &user)) return;
         auto ticks = [](FILETIME t) { return (uint64_t(t.dwHighDateTime) << 32) | t.dwLowDateTime; };
         const bool critical = criticalForSample(requests);
-        if (!idle(now, ticks(kernel) + ticks(user))) return;
+        if (!idle(now, ticks(kernel) + ticks(user), rpcActivity)) return;
         MEMORYSTATUSEX memory{};
         memory.dwLength = sizeof memory;
         PROCESS_MEMORY_COUNTERS usage{};
@@ -408,7 +424,9 @@ struct Startup {
     uint64_t entryMapping = 0;
     uint32_t entryLength = 0, entryProtection = 0;
     uint64_t instructions, bootstrapInput = 0, bootstrapOutput = 0, executable = 0, trustMapping = 0;
-    uint64_t bootstrapWake = 0, firmwareMapping = 0;
+    uint64_t bootstrapWake = 0, firmwareMapping = 0, nativeMapping = 0;
+    std::array<uint64_t, 2> nativePeers{};
+    uint32_t nativeProducer = 0; // One-based, zero for ordinary readers.
     uint32_t restoreEntryPriority = 0, privateWorkerTrace = 0;
 };
 
@@ -666,6 +684,76 @@ struct ProcessImage {
         if (auto pos = path.find_last_of("/\\"); pos != path.npos) path.remove_prefix(pos + 1);
         path.copy(image.name.data(), image.name.size() - 1);
         return image;
+    }
+};
+
+// launchd often starts the same small executable with different arguments.
+// Only memoize immutable image facts. Reopen and compare the entire selected
+// slice on every spawn. Credential, persona and launch policy checks stay live.
+class ServiceImageCache {
+public:
+    struct Inspection {
+        ProcessImage image;
+        bool signedImage;
+        codesign::BootSigning signing;
+    };
+private:
+    struct Entry {
+        std::shared_ptr<const codesign::BootTrust> trust;
+        std::string path;
+        std::vector<uint8_t> bytes;
+        Inspection result;
+    };
+    std::unique_ptr<Entry> last;
+    mutations::MountRoots roots;
+public:
+    // The firmware mount belongs to this boot table. Keep only its validated
+    // host ancestry open. Every guest component and the executable itself
+    // are reopened relative to that root, including on an inspection hit.
+    Result openSystem(const std::filesystem::path& root, const std::filesystem::path& dataRoot,
+                      std::string_view guest, bool foregroundApp, bool service, inbox::Entry& program) {
+        using namespace idroid::darwin;
+        const auto image = Mounts::systemImagePath(guest);
+        if (service && !foregroundApp && !guest.starts_with(codesign::bundleRoot) &&
+            image.starts_with('/') && !root.relative_path().empty() && image.size() <= idroid::path::kMax) {
+            mutations::Path path;
+            int error = path.resolve(root, image.substr(1), &roots);
+            if (!error) {
+                BY_HANDLE_FILE_INFORMATION info{};
+                error = mutations::open(path.parent, path.leaf, GENERIC_READ, FILE_OPEN,
+                    FILE_NON_DIRECTORY_FILE, FILE_SHARE_READ, program.handle, info);
+            }
+            if (!error) return {0};
+            // Preserve the loader's distinction between malformed paths,
+            // reparse points and an unavailable executable. Never retry an
+            // unsuccessful handle open through the absolute path.
+            std::wstring unused;
+            if (error == ELOOP_) return {ELOOP_, true};
+            if (auto invalid = Mounts::resolve(root, image.substr(1), unused)) return {invalid, true};
+            return {ENOENT_, true};
+        }
+        std::filesystem::path target;
+        if (auto resolved = systemExecutable(root, dataRoot, guest, foregroundApp, target);
+            resolved.error) return resolved;
+        if (!openMountedImage(target, program)) return {ENOENT_, true};
+        return {0};
+    }
+
+    Inspection inspect(const std::vector<uint8_t>& file, LoadMode mode,
+                       const std::shared_ptr<const codesign::BootTrust>& trust,
+                       std::string_view guest, const std::filesystem::path& root, bool service) {
+        // Extension verification can also depend on an external bundle.
+        const bool eligible = service && mode == LoadMode::dynamic && trust &&
+                              file.size() <= (1u << 20) && !codesign::systemExtension(guest);
+        if (eligible && last && last->trust == trust && last->path == guest && last->bytes == file)
+            return last->result;
+        auto image = parse(file, mode);
+        Inspection result{ProcessImage::from(image.uuid, guest), image.hasCodeSignature,
+                          codesign::bootSigning(image, file, trust.get(), guest, root)};
+        if (eligible && result.signing.allowsSystemService(1)) {
+            last = std::make_unique<Entry>(Entry{trust, std::string(guest), file, result});
+        }
+        return result;
     }
 };
 
@@ -1786,6 +1874,7 @@ class Table {
     Handle pidMapping;
     std::shared_ptr<BootState> boot;
     std::vector<Child> children;
+    ServiceImageCache serviceImages;
     ChildWatches watches;
     uint32_t processLimit;
     struct IdleManager {
@@ -1812,6 +1901,11 @@ class Table {
 
 public:
     std::shared_ptr<FirmwareIndex> firmware;
+    Handle nativeReader;
+    // On init, nativePeers contains restricted read handles only. Each extra
+    // section has one write handle to transfer to one verified translator.
+    std::array<Handle, 2> nativePeers, nativePublishers;
+    uint32_t nativeProducer = 0;
     KinfoProc64 initInfo{};
     std::shared_ptr<BootPanel> panel;
     std::shared_ptr<gpu::Channel> graphics;
@@ -2340,17 +2434,19 @@ public:
             if (trace) std::fprintf(stderr, " child-table-full=%zu/%u", children.size(), processLimit - 1);
             return {EAGAIN_, true};
         }
-        std::filesystem::path target;
+        inbox::Entry program;
+        const bool service = !application && state.parent == 1 && policy.systemService() &&
+                             !policy.systemApplication() && !policy.systemExtension;
         std::string_view installedHash;
         if (application) {
+            std::filesystem::path target;
             auto allowed = application->spawnHelpers.find(std::string(guest));
             if (allowed == application->spawnHelpers.end()) return {EACCES_, true};
             installedHash = allowed->second;
             if (auto resolved = applicationExecutable(application->bundle, guest, target); resolved.error) return resolved;
-        } else if (auto resolved = systemExecutable(root, dataRoot, guest, policy.systemApplication(), target);
+            if (!openMountedImage(target, program)) return {ENOENT_, true};
+        } else if (auto resolved = serviceImages.openSystem(root, dataRoot, guest, policy.systemApplication(), service, program);
                    resolved.error) return resolved;
-        inbox::Entry program;
-        if (!openMountedImage(target, program)) return {ENOENT_, true};
         const auto opened = stamp();
         Mounts::Signing signing;
         ProcessImage initialImage{};
@@ -2361,9 +2457,9 @@ public:
                 return {EACCES_, true};
             }
             auto mode = application && root.empty() ? LoadMode::embedded : LoadMode::dynamic;
-            auto image = parse(file, mode);
-            initialImage = ProcessImage::from(image.uuid, guest);
-            auto checked = codesign::bootSigning(image, file, trust.get(), guest, root);
+            auto inspected = serviceImages.inspect(file, mode, trust, guest, root, service);
+            initialImage = inspected.image;
+            auto& checked = inspected.signing;
             if (policy.systemApplication() &&
                 (application || !trust || !trust->matchesSystemLaunchProfile() || !wantsBootstrap ||
                  !validSystemLaunchRole(guest, false, state.foregroundApplication, state.membership.role) ||
@@ -2386,7 +2482,7 @@ public:
                 return {EACCES_, true};
             }
             signing = std::move(checked.identity);
-            if (image.hasCodeSignature && !(signing.flags & codesign::bootStatusSigned)) {
+            if (inspected.signedImage && !(signing.flags & codesign::bootStatusSigned)) {
                 if (trace) std::fprintf(stderr, " invalid-system-image-signature");
                 return {8, true}; // Darwin ENOEXEC.
             }
@@ -2549,6 +2645,28 @@ public:
         Handle index;
         if (!application && firmware && firmware->handle()) index = duplicate(firmware->handle());
         state.firmwareMapping = uintptr_t(index.get());
+        Handle bodies;
+        if (!application && state.parent == 1 && nativeReader)
+            bodies = duplicate(nativeReader.get());
+        state.nativeMapping = uintptr_t(bodies.get());
+        std::array<Handle, 2> peerCopies;
+        if (bodies) {
+            // The system service branch above verified allowsSystemService
+            // against the pinned image. Reserve the second section for the
+            // proxy path so early one-shot utilities cannot take both.
+            constexpr auto trusted = codesign::bootStatusPlatform | codesign::bootStatusSigned |
+                                     codesign::bootStatusValid;
+            const bool eligible = state.systemService && !state.systemApplicationMetadata &&
+                (signing.flags & trusted) == trusted && (!signing.serviceProxy || proxy);
+            for (size_t i = 0; i < nativePeers.size(); ++i) {
+                if (!nativePeers[i]) continue;
+                bool publish = eligible && i == size_t(proxy) && nativePublishers[i];
+                peerCopies[i] = duplicate(publish ? nativePublishers[i].get() : nativePeers[i].get());
+                if (!peerCopies[i]) continue;
+                if (publish) state.nativeProducer = uint32_t(i + 1);
+                state.nativePeers[i] = uintptr_t(peerCopies[i].get());
+            }
+        }
         auto trustHandle = trust ? duplicate(trust->handle()) : Handle{};
         if (!executableHandle || (trust && !trustHandle)) return {EAGAIN_, true};
         state.executable = uintptr_t(executableHandle.get());
@@ -2611,6 +2729,8 @@ public:
         for (const auto& h : gpuHandles) if (h) inherited.push_back(h.get());
         if (section) inherited.push_back(section.get());
         if (index) inherited.push_back(index.get());
+        if (bodies) inherited.push_back(bodies.get());
+        for (const auto& peer : peerCopies) if (peer) inherited.push_back(peer.get());
         if (trustHandle) inherited.push_back(trustHandle.get());
         if (out) inherited.push_back(out.get());
         if (err) inherited.push_back(err.get());
@@ -2649,6 +2769,27 @@ public:
         std::wstring environment = L"SystemRoot=";
         environment += system;
         environment.push_back(0);
+
+        // These host-only directories never enter the Darwin environment.
+        auto forwardDirectory = [&](const wchar_t* name) {
+            auto size = GetEnvironmentVariableW(name, nullptr, 0);
+            if (size > 1 && size < 32768) {
+                std::wstring directory(size, 0);
+                if (GetEnvironmentVariableW(name, directory.data(), size) == size - 1) {
+                    environment += name;
+                    environment += L'=';
+                    environment += directory; // includes the terminating NUL
+                }
+            }
+        };
+        if (!application && state.parent == 1 && (state.systemService || state.systemApplication))
+            forwardDirectory(L"IUWP_BOOT_COREML");
+#if defined(__x86_64__) || defined(_M_X64)
+        if (!application) {
+            forwardDirectory(L"IUWP_DYLD_RECORD");
+            forwardDirectory(L"IUWP_DYLD_PREWARM");
+        }
+#endif
 
         if (state.systemService && state.parent == 1 && !application && limit() > 64 && bootCpuHeadroom()) {
             environment += L"IUWP_BOOT_CPU_HEADROOM=1";
@@ -2704,6 +2845,9 @@ public:
         const auto configured = stamp();
         if (!CreateProcessW(host.c_str(), command.data(), nullptr, nullptr, TRUE, flags,
                             environment.data(), system, &startup.StartupInfo, &process)) return {EAGAIN_, true};
+        // Never reassign a section. A producer can die with a partially
+        // filled slot, which must remain unpublished for this session.
+        if (state.nativeProducer) nativePublishers[state.nativeProducer - 1].reset();
         const auto created = stamp();
         Handle thread(process.hThread);
         Handle worker(process.hProcess);

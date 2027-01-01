@@ -324,6 +324,7 @@ class Process {
         if (a[2] && !ports.isSelfThread(uint32_t(a[2]))) return {EINVAL_, true};
         if (a[0] && a[1]) machChange({idroid::ipc::kTaskName, a[0], a[1]}, true);
         if (a[3]) ports.trap(*this, idroid::gen::M_semaphore_signal_trap, {a[3]});
+        ports.retireExceptions(current);
         ports.retireThreadPort();
         childWaits.erase(current);
         threads[current] = {};
@@ -498,6 +499,31 @@ class Process {
         }
     }
 
+    // Keep the regular per-page reservation and quota for small arenas.
+    // Group neighbouring pages to bound backend region fragmentation.
+    static constexpr uint64_t anonymousBatch = 4 * kPage;
+    bool deferAnonymous(uint64_t size) const {
+        return size >= 4 * anonymousBatch && memory.canFaultAnonymous();
+    }
+    void materializeAnonymous(uint64_t base, Page& page) {
+        if (!page.reservedOnly || !page.prot) return;
+        const auto low = base - base % anonymousBatch;
+        auto same = [&](const Page& other) {
+            return other.reservedOnly && other.prot == page.prot && other.regionBase == page.regionBase;
+        };
+        auto begin = pages.find(base);
+        auto end = std::next(begin);
+        while (begin != pages.begin() && begin->first > low &&
+               std::prev(begin)->first + kPage == begin->first && same(std::prev(begin)->second)) --begin;
+        auto stop = base + kPage;
+        while (stop < low + anonymousBatch && end != pages.end() && end->first == stop && same(end->second)) {
+            stop += kPage;
+            ++end;
+        }
+        memory.map(begin->first, stop - begin->first, page.prot, {});
+        for (; begin != end; ++begin) begin->second.reservedOnly = false;
+    }
+
     // Ordinary faults commit a single page. A protection change can cover
     // a whole cold run, stopping at the next resident page or reservation end.
     uint64_t faultAnonymous(uint64_t base, uint64_t limit = kPage) {
@@ -585,6 +611,7 @@ class Process {
         auto validate = [&](uint64_t p, Page& page) {
             if ((page.prot & prot) != prot ||
                 (releasable && !page.releasable && !(allowPermanent && page.permanent))) return false;
+            if (prot && !releasable && page.reservedOnly) materializeAnonymous(p, page);
             if ((prot & 1) && page.source) loadMedia(p, page);
             if ((prot & 2) && !releasable) chargePrivate(p, page);
             return true;
@@ -2638,7 +2665,7 @@ class Process {
 
     Result fileStatus(uint64_t fd, idroid::darwin::stat64_& data, const BootAudit* subject = nullptr,
                       BootMemory::GroupAcl* acl = nullptr, Files::ExecuteProbe probe = Files::ExecuteProbe::required,
-                      BootMemory::FinderInfo* finder = nullptr) {
+                      BootMemory::FinderInfo* finder = nullptr, BootMemory::ProtectionClass* protection = nullptr) {
         BootMemory::FileOwner key{};
         auto result = files.stat(fd, data, &key, probe);
         if (result.error || files.readOnlyMount(fd) || files.device(fd)) return result;
@@ -2657,6 +2684,7 @@ class Process {
                 if (birth && birth->present && birth->length == sizeof(data.birthtime))
                     std::memcpy(&data.birthtime, birth->bytes, sizeof(data.birthtime));
                 if (acl) *acl = owner->acl;
+                if (protection) *protection = owner->protection;
                 if (finder) {
                     auto value = pool->identityFor(*owner, BootMemory::finderInfo);
                     if (value && value->present && value->length == finder->size())
@@ -3174,6 +3202,7 @@ class Process {
         auto pack = [&](std::string_view requested, int32_t dir, size_t used) -> Result {
             stat64_ info{};
             BootMemory::FinderInfo finder{};
+            auto protection = BootMemory::classD;
             const auto alias = !bulk && (options & noFollow) ? files.aliasStatus(requested, dir, info)
                                                             : std::string_view{};
             // All mounts reject reparse points, including in parent components.
@@ -3183,7 +3212,7 @@ class Process {
                 if (fd.error) return fd;
                 if (!identityOnly || !files.readOnlyAttributeIdentity(fd.value, info)) {
                     auto result = fileStatus(fd.value, info, nullptr, nullptr, probe,
-                                             attrs.common & finderInfoBit ? &finder : nullptr);
+                                             attrs.common & finderInfoBit ? &finder : nullptr, &protection);
                     if (result.error) {
                         files.close(fd.value);
                         return result;
@@ -3255,7 +3284,7 @@ class Process {
             size_t pathRef = next;
             if (attrs.common & fullPath) next += 2;
             // DATA_PROTECT_FLAGS: class D (4), matching F_GETPROTECTIONCLASS.
-            if (attrs.common & dataProtect) words[next++] = 4;
+            if (attrs.common & dataProtect) words[next++] = protection;
             // Mixed requests are common during URL traversal. Only mark the
             // applicable group as returned, even when reserving invalid slots.
             auto dirs = options & packInvalid ? attrs.directory : dirBits;
@@ -3784,7 +3813,9 @@ class Process {
             return replaceCacheData(address, size, prot, maximum);
         }
         if (auto error = prepareMapping(address, size, mask, flags & ~(purgeable | permanent))) return error;
-        reserve(address, size, prot, initial, !(flags & permanent), maximum & 3);
+        const bool defer = initial.empty() && prot == 3 && (flags & 1) &&
+                           !(flags & (permanent | purgeable | overwrite)) && deferAnonymous(size);
+        reserve(address, size, prot, initial, !(flags & permanent), maximum & 3, {}, {}, false, defer);
         if (flags & permanent)
             for (auto p = address; p < address + size; p += kPage) pages.at(p).permanent = true;
         if (flags & purgeable) makePurgeable(address, size);
@@ -4011,7 +4042,8 @@ class Process {
         struct alignas(64) Storage { uint8_t bytes[kPage]; };
         backing.reserve(size / kPage);
         for (auto p = source; p < source + size; p += kPage) {
-            const auto& page = pages.at(p);
+            auto& page = pages.at(p);
+            if (page.reservedOnly) materializeAnonymous(p, page);
             if (transport) {
                 auto data = static_cast<uint8_t*>(transport.get()) + (p - source);
                 if (page.view) std::memcpy(data, page.view.get(), kPage);
@@ -4449,6 +4481,8 @@ class Process {
             // Both backings belong to the same guest mmap region.
             for (auto p = base; p < base + size; p += kPage) pages.at(p).setRegion(base, size);
         } else {
+            if (!file && !fixed && !shared && !(vmFlags & purgeable) && a[2] == 3 && deferAnonymous(size))
+                reservation = true;
             reserve(base, size, unsigned(a[2]), bytes, true, maximum, std::move(media), std::move(view), file, reservation);
         }
         if (shared && !file) {
@@ -4556,7 +4590,38 @@ class Process {
         } else if (behavior == zero) {
             static constexpr std::array<uint8_t, kPage> empty{};
             for (auto it = pages.lower_bound(start); it != pages.end() && it->first < end; ++it)
-                memory.write(it->first, empty.data(), empty.size());
+                if (!it->second.reservedOnly) memory.write(it->first, empty.data(), empty.size());
+        }
+        return {0};
+    }
+
+    Result syncMapping(uint64_t base, uint64_t length, uint32_t flags) {
+        using namespace idroid::darwin;
+        constexpr uint32_t async = 1, sync = 0x10;
+        if (!length || base % kPage || base >= guest_hi() || length > guest_hi() - base ||
+            (flags & (async | sync)) == (async | sync)) return {EINVAL_, true};
+        if (flags & ~(async | sync)) return {ENOTSUP_, true};
+        // Check the whole interval before writing anything. Cold anonymous
+        // spans, private copies and IPC objects have no file to write back.
+        const auto end = base + round_up(length);
+        if (!covers(occupied, base, end)) return {ENOMEM_, true};
+        auto it = pages.lower_bound(base);
+        while (it != pages.end() && it->first < end) {
+            auto start = it->first;
+            const auto& view = it->second.view;
+            auto writer = std::get_deleter<Files::FileWriter>(view);
+            ++it;
+            if (!writer) continue;
+            uint64_t bytes = kPage;
+            while (it != pages.end() && it->first == start + bytes && it->first < end &&
+                   sameViewAt(view, it->second.view, bytes)) {
+                bytes += kPage;
+                ++it;
+            }
+            // FlushViewOfFile initiates writeback. Synchronous msync also
+            // waits for the file buffers, including the volume metadata.
+            if (!FlushViewOfFile(view.get(), SIZE_T(bytes)) ||
+                (!(flags & async) && !FlushFileBuffers(writer->handle.get()))) return {EIO_, true};
         }
         return {0};
     }
@@ -4666,7 +4731,13 @@ public:
         if (kr == 14) return {EINTR_, true};
         return {EINVAL_, true};
     }
-    bool wakePending() const { return !locks.completed.empty() || ports.receiverReady(); }
+    bool wakePending() const { return !locks.completed.empty() || ports.receiverReady() || ports.exceptionReady(); }
+    bool badAccess(uint64_t code, uint64_t address, std::exception_ptr failure) {
+        auto tid = threads[current].identifier ? threads[current].identifier : current + 1;
+        return ports.raiseException(current, tid, 1, code, address, std::move(failure));
+    }
+    template<class Resume>
+    void resumeExceptions(Resume resume) { ports.resumeExceptions(resume); }
     bool awaitingService() const { return ports.awaitingService(); }
     std::optional<system_process::CriticalExit> criticalChildExit() const noexcept {
         return children ? children->criticalExit() : std::nullopt;
@@ -4737,7 +4808,8 @@ public:
         }
         if (children && children->limit() > 64 && systemIdentity && ports.selfPid > 1 &&
             !foregroundApplication && now >= idleWorkingSet.nextSample) {
-            idleWorkingSet.onWait(now, ports.trace, children->limit() > 176, ports.bootRequests());
+            idleWorkingSet.onWait(now, ports.trace, children->limit() > 176,
+                                  ports.bootRequests(), ports.bootRpcActivity());
             now = steady_clock::now();
         }
         if (isSuspended()) return waitWhileSuspended(deadline, cancellable);
@@ -4991,6 +5063,7 @@ public:
             recent = &*found;
         }
         auto* it = recent;
+        if (it->second.reservedOnly && (reading || writing)) materializeAnonymous(base, it->second);
         if (reading && (it->second.prot & 1) && it->second.source) loadMedia(it->first, it->second);
         if (membership.memoryLimitMB && (it->second.prot & 2)) {
             if (writing) chargePrivate(it->first, it->second);
@@ -5044,7 +5117,7 @@ public:
     uint64_t sp = 0, argv = 0, envp = 0, apple = 0;
 
     void load(const Image& image, Bytes file, std::span<const std::string> args, const Mounts& paths = {},
-              uint64_t mainStackTop = 0) {
+              uint64_t mainStackTop = 0, Memory::StartupTranslation* startup = nullptr) {
         files.mount(paths);
         replaceImage = paths.replaceImage;
         network.canDefer = memory.supportsPthreads();
@@ -5112,6 +5185,32 @@ public:
         ports.setNameLimits(membership.portSoftLimit, paths.systemPortHardLimit ? 0 : membership.portHardLimit);
         ports.kernel = {image.allImages, bool(image.auth), ports.selfPid};
         ports.kernel.traceServices = paths.traceServices;
+        // A system application holds framework resources while allocating
+        // its own arenas. Real SwiftUI screens can exceed 256 MiB of mapped
+        // firmware alone. Keep the independent per-image and per-request caps.
+        if (image.viaDyld && cache) {
+            ports.kernel.memorySize = 1ull << 30;
+            cachePageLimit = dyldCachePages;
+            // Setup reserves ~283 MiB of read-only resources on 24C69.
+            // Bound cold mappings separately from the 256 MiB resident cap.
+            mediaPageLimit = (320ull << 20) / kPage;
+        }
+        auto mapSegments = [&] {
+            for (size_t index = 0; index < image.segments.size(); ++index) {
+                const auto& s = image.segments[index];
+                if (cache && cache->overlaps(s.base, round_up(s.size)))
+                    throw std::runtime_error("image overlaps dyld shared region");
+                auto maximum = (s.protection & 4) ? s.protection : (s.maximum & 3);
+                reserve(s.base, round_up(s.size), s.protection, image.segmentData(index, file), false,
+                        maximum, {}, {}, s.bytes != 0);
+            }
+        };
+        // Until the first commpage mapping, host setup only queries constant
+        // backend capabilities. All guest memory remains with the translator.
+        if (startup) {
+            mapSegments();
+            startup->grant();
+        }
         if (paths.notificationService) {
             if (!ports.adoptNotificationService(*paths.notificationService))
                 throw std::runtime_error("cannot attach inherited notification service");
@@ -5305,15 +5404,7 @@ public:
                         unsigned(bool(paths.signing.flags & codesign::bootStatusPlatform)), executablePath.c_str());
             }
         }
-        // A system application holds framework resources while allocating
-        // its own arenas. Real SwiftUI screens can exceed 256 MiB of mapped
-        // firmware alone. Keep the independent per-image and per-request caps.
         if (image.viaDyld && cache) {
-            ports.kernel.memorySize = 1ull << 30;
-            cachePageLimit = dyldCachePages;
-            // Setup reserves ~283 MiB of read-only resources on 24C69.
-            // Bound cold mappings separately from the 256 MiB resident cap.
-            mediaPageLimit = (320ull << 20) / kPage;
             if (!paths.init) ports.enableTrust(paths.systemTrust, paths.trustServer);
             if (!paths.init && !paths.systemPid && !paths.home.empty() && !paths.trustServer) {
                 ports.enableKeychain();
@@ -5322,6 +5413,7 @@ public:
                     applicationDeclarations.assign(der.begin(), der.end());
             }
         }
+        if (paths.npu) ports.enableNpu(paths.npu);
         ports.setDisplay(paths.display, paths.bundleIdentifier, paths.present, paths.pollPointer, paths.pollInput,
                          paths.pickDocument, paths.visibility, paths.inputWaiting);
         if (!paths.systemMode() && ports.kernel.presentPort) {
@@ -5349,6 +5441,9 @@ public:
             if (enabled && panel->windowEnabled()) {
                 ports.kernel.panelPower = [panel, pid, version](uint32_t token) {
                     panel->panelPower(pid, version, token);
+                    if (system_process::bootMetrics())
+                        std::fprintf(stderr, "\nwindow-power pid=%u version=%u off_token=%u tick=%llu\n",
+                                     pid, version, token, (unsigned long long)GetTickCount64());
                 };
                 auto button = ports.enablePowerButton(
                     [panel, pid, version](bool enable) { return panel->setButtonSubscription(pid, version, enable); },
@@ -5373,17 +5468,11 @@ public:
                                   paths.systemMode() ? &files : nullptr, paths.systemMode() ? children.get() : nullptr,
                                   hardware);
                 if (!paths.sysroot.empty()) sysctls.applySystemVersion(systemVersion);
+                if (startup) startup->finish();
             }
             reserve(address, kPage, 1, data, false);
         }
-        for (size_t index = 0; index < image.segments.size(); ++index) {
-            const auto& s = image.segments[index];
-            if (cache && cache->overlaps(s.base, round_up(s.size)))
-                throw std::runtime_error("image overlaps dyld shared region");
-            auto maximum = (s.protection & 4) ? s.protection : (s.maximum & 3);
-            reserve(s.base, round_up(s.size), s.protection, image.segmentData(index, file), false,
-                    maximum, {}, {}, s.bytes != 0);
-        }
+        if (!startup) mapSegments();
         const uint64_t bottom = guest_hi() - image.stack;
         stackBottom = bottom;
         if (cache && cache->overlaps(bottom, image.stack)) throw std::runtime_error("stack overlaps cache");
@@ -5850,18 +5939,15 @@ public:
         case B_umask: return {files.setCreationMask(uint32_t(a[0]))};
         case B_open: case B_open_nocancel: return openFile(a[0], uint32_t(a[1]), false, AT_FDCWD_, uint32_t(a[2]));
         case B_open_dprotected_np: case B_openat_dprotected_np: {
-            // The isolated, host-backed system volume can model Class D
-            // (available regardless of lock state) for new guest data. It
-            // has no device encryption, raw access or authentication API.
-            constexpr uint32_t classD = 4;
+            // In the no-passcode system session both C and D are available.
+            // Track guest metadata only. No raw access or device encryption.
             const unsigned base = number == B_openat_dprotected_np;
             // The observed atomic-save path supplies -1 in the last slot.
             // Do not silently ignore an additional descriptor or option.
             if (base && a[6] != UINT32_MAX && a[6] != UINT64_MAX) return {ENOTSUP_, true};
             const int32_t dir = base ? int32_t(a[0]) : AT_FDCWD_;
             auto flags = uint32_t(a[base + 1]);
-            // PROTECTION_CLASS_DEFAULT (-1) inherits this isolated volume's
-            // only class. Reject explicit requests for unavailable classes.
+            // PROTECTION_CLASS_DEFAULT (-1) uses the volume default, D.
             auto protection = a[base + 2];
             bool useDefault = protection == UINT32_MAX || protection == UINT64_MAX;
             // XNU retains only ACCESSPERMS after the creation mask.
@@ -5869,12 +5955,14 @@ public:
             // Reopening an existing object never reapplies this argument.
             auto access = flags & O_ACCMODE_;
             auto mode = files.creationMode(uint32_t(a[base + 4]));
-            if ((!useDefault && protection != classD) || a[base + 3] || !(flags & O_CREAT_) ||
+            if ((!useDefault && protection != BootMemory::classD && protection != BootMemory::classC) ||
+                a[base + 3] || !(flags & O_CREAT_) ||
                 (access != O_WRONLY_ && access != O_RDWR_)) return {ENOTSUP_, true};
             std::string path;
             auto result = copyPath(a[base], path);
             if (result.error) return result;
-            auto fd = files.createClassD(path, flags, mode, dir);
+            auto fd = files.createProtected(path, flags, mode, dir,
+                                            protection == BootMemory::classC ? BootMemory::classC : BootMemory::classD);
             if (!fd.error && (flags & O_TRUNC_)) vnodes.fileChanged(files, fd.value, VnodeWatch::attributed);
             return fd;
         }
@@ -6497,6 +6585,7 @@ public:
             return copyOut(a[0], &base, sizeof base) ? Result{0} : Result{EFAULT_, true};
         }
         case B_munmap: return change(a[0], a[1], 0, true);
+        case B_msync: case B_msync_nocancel: return syncMapping(a[0], a[1], uint32_t(a[2]));
         case B_mprotect: return change(a[0], a[1], a[2], false);
         case B_madvise: return advise(a[0], a[1], int(a[2]));
         case B_mincore: return mincore(a[0], a[1], a[2]);

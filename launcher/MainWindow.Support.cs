@@ -40,8 +40,8 @@ public sealed partial class MainWindow
             if (Runtime.Packaged) release = release with { Asset = null };
             var latest = release.Version;
             if (lifetime.IsCancellationRequested) return;
-            Record($"Latest stable release: {latest}");
-            var current = Support.Local.ToString(3);
+            Record($"Latest release: {latest}");
+            var current = Support.Local.ToString(Support.Local.Revision > 0 ? 4 : 3);
             bool unknown = current == "0.0.0";
             bool newer = !unknown && latest > Support.Local;
             pending = newer ? release : null;

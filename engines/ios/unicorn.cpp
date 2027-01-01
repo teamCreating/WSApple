@@ -3,16 +3,26 @@
 #include "darwin/process.hpp"
 #include "execution/unicorn_auth.hpp"
 #include "launchd_xpc.hpp"
+#include "dyld_startup.hpp"
 #include <exception>
 #include <chrono>
 #include <cstdlib>
 #include <thread>
 #include <memory>
 
+#if defined(__x86_64__) || defined(_M_X64)
+extern "C" void iuwp_use_daemon_jit(uc_engine*);
+extern "C" size_t iuwp_trim_jit(uc_engine*, unsigned*);
+#endif
 extern "C" void iuwp_clrex(uc_engine*);
 extern "C" void iuwp_rearm_write(uc_engine*, uint64_t, uint64_t);
 #if defined(__x86_64__) || defined(_M_X64)
 extern "C" int32_t iuwp_svc_registers(uc_engine*, uint64_t[8]);
+extern "C" void iuwp_enable_identity_ram(uc_engine*);
+extern "C" uc_err iuwp_paged_unmap(uc_engine*, uint64_t, uint64_t);
+extern "C" size_t iuwp_native_bytes();
+extern "C" void iuwp_native_attach(uc_engine*, const void*, void*, uint64_t[2]);
+extern "C" void iuwp_native_peers(uc_engine*, const void*, const void*, uint64_t[2]);
 extern "C" void iuwp_svc_result(uc_engine*, uint64_t, bool, bool, uint32_t);
 #endif
 extern "C" uint32_t* iuwp_attach_budget(uc_engine*, uint32_t, uint64_t, uint64_t, bool);
@@ -25,8 +35,97 @@ namespace {
 class Engine final : public Memory {
     uc_engine* uc;
     Process process{*this};
+#if defined(__x86_64__) || defined(_M_X64)
+    bool smallDaemonCache = false;
+    unsigned trimmedGeneration = 0;
+#endif
     std::exception_ptr failure;
+    struct AccessFault { uint64_t address, code; };
+    std::optional<AccessFault> accessFault;
+    static bool invalidAccess(uc_engine*, uc_mem_type kind, uint64_t address, int, int64_t, void* data) {
+        auto self = static_cast<Engine*>(data);
+        bool protection = kind == UC_MEM_WRITE_PROT || kind == UC_MEM_READ_PROT || kind == UC_MEM_FETCH_PROT;
+        if (!self->accessFault) self->accessFault = AccessFault{address, protection ? 2u : 1u};
+        return false;
+    }
     bool trace = false;
+#if defined(__x86_64__) || defined(_M_X64)
+    system_process::View bodies;
+    uint64_t nativeStats[2]{};
+    std::array<system_process::View, 2> peerViews;
+    uint64_t peerStats[2]{};
+    uint32_t producerSlot = 0;
+
+    static void reservePeer(system_process::Handle& read, system_process::Handle& write, DWORD bytes) {
+        system_process::Handle section(CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr,
+            PAGE_READWRITE, 0, bytes, nullptr));
+        if (!section) return;
+        HANDLE copy = nullptr;
+        if (!DuplicateHandle(GetCurrentProcess(), section.get(), GetCurrentProcess(),
+                             &copy, FILE_MAP_READ, FALSE, 0)) return;
+        system_process::Handle reader(copy);
+        if (!DuplicateHandle(GetCurrentProcess(), section.get(), GetCurrentProcess(),
+                             &copy, FILE_MAP_WRITE, FALSE, 0)) return;
+        read = std::move(reader);
+        write.reset(copy);
+    }
+
+    void attachBodies(const Mounts& paths) {
+        if (!paths.systemChildren) return;
+        auto& table = *paths.systemChildren;
+        auto& reader = table.nativeReader;
+        const auto bytes = iuwp_native_bytes();
+        if (paths.init) {
+            auto setting = std::getenv("IUWP_BOOT_NATIVE_BODIES");
+            if (setting && std::string_view(setting) != "1") return;
+            // Only the root can write this section. No mapping is exposed
+            // to a guest. The optional peer sections use distinct handles.
+            system_process::Handle section(CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr,
+                PAGE_READWRITE, 0, DWORD(bytes), nullptr));
+            HANDLE copy = nullptr;
+            if (!section || !DuplicateHandle(GetCurrentProcess(), section.get(), GetCurrentProcess(),
+                                             &copy, FILE_MAP_READ, FALSE, 0)) return;
+            system_process::Handle restricted(copy);
+            void* writer = MapViewOfFile(section.get(), FILE_MAP_WRITE, 0, 0, bytes);
+            if (!writer) return;
+            bodies.reset(writer);
+            reader = std::move(restricted);
+            iuwp_native_attach(uc, nullptr, writer, nativeStats);
+            auto peers = std::getenv("IUWP_BOOT_NATIVE_PRODUCERS");
+            if (paths.signing.systemServiceLauncher && (!peers || std::string_view(peers) == "1"))
+                for (size_t i = 0; i < table.nativePeers.size(); ++i)
+                    reservePeer(table.nativePeers[i], table.nativePublishers[i], DWORD(bytes));
+        } else if (reader && paths.systemParent == 1) {
+            // Recheck on every exec, before mapping anything. A proxy can
+            // transition to an application or extension in the same host.
+            constexpr auto trusted = codesign::bootStatusPlatform | codesign::bootStatusSigned |
+                                     codesign::bootStatusValid;
+            if (table.nativeProducer && (!paths.systemService || paths.systemApplication ||
+                paths.systemWidget || (paths.signing.flags & trusted) != trusted)) {
+                table.nativePeers[table.nativeProducer - 1].reset();
+                table.nativeProducer = 0;
+            }
+            bodies.reset(MapViewOfFile(reader.get(), FILE_MAP_READ, 0, 0, bytes));
+            if (!bodies) return;
+            void* writer = nullptr;
+            const void* inputs[2]{};
+            for (size_t i = 0; i < table.nativePeers.size(); ++i) {
+                auto& peer = table.nativePeers[i];
+                if (!peer) continue;
+                if (table.nativeProducer == i + 1) {
+                    writer = MapViewOfFile(peer.get(), FILE_MAP_WRITE, 0, 0, bytes);
+                    peerViews[i].reset(writer);
+                    if (writer) producerSlot = table.nativeProducer;
+                } else {
+                    peerViews[i].reset(MapViewOfFile(peer.get(), FILE_MAP_READ, 0, 0, bytes));
+                    inputs[i] = peerViews[i].get();
+                }
+            }
+            iuwp_native_attach(uc, bodies.get(), writer, nativeStats);
+            if (inputs[0] || inputs[1]) iuwp_native_peers(uc, inputs[0], inputs[1], peerStats);
+        }
+    }
+#endif
     struct CpuTiming {
         uint64_t translation[3]{};
         uint64_t start = 0, emuStart = 0, emu = 0;
@@ -110,7 +209,8 @@ class Engine final : public Memory {
         p.flush();
     }
 
-    void loadProfiled(const Image& image, Bytes file, std::span<const std::string> args, Mounts paths) {
+    void loadProfiled(const Image& image, Bytes file, std::span<const std::string> args, Mounts paths,
+                      Memory::StartupTranslation* startup) {
         frames = std::make_unique<FrameProfile>();
         if (paths.clearTexture) {
             paths.clearTexture = [this, call = std::move(paths.clearTexture)](uint32_t w, uint32_t h,
@@ -142,7 +242,7 @@ class Engine final : public Memory {
             if (frame.metalDrawable) profileFrame(frame);
             call(std::move(frame));
         };
-        process.load(image, file, args, paths);
+        process.load(image, file, args, paths, 0, startup);
     }
 
     // Sample from the existing child liveness check, without another
@@ -327,7 +427,7 @@ class Engine final : public Memory {
             requeue = reason != Switch::wait;
         }
         auto collect = [&] {
-            return process.pollWaits([&](size_t thread, Result result) {
+            auto due = process.pollWaits([&](size_t thread, Result result) {
                 // Record the thread whose IPC wait completed before another
                 // ready thread can run and emit an interleaved trace line.
                 if (trace) std::fprintf(stderr, "resumed thread=%zu -> %s%llx\n", thread + 1,
@@ -335,6 +435,11 @@ class Engine final : public Memory {
                 contexts[thread].resumed = result;
                 ready.push_back(thread);
             });
+            // Polling may discard an undeliverable exception. Check afterwards
+            // so the original fault takes precedence. A successful reply
+            // retries the stopped instruction with its own register bank.
+            process.resumeExceptions([&](size_t thread) { ready.push_back(thread); });
+            return due;
         };
         bool service = process.awaitingService();
         auto next = collect();
@@ -364,6 +469,9 @@ class Engine final : public Memory {
                 return resume(next, it, live && *it == current);
             }
             if (closing()) return 0;
+#if defined(__x86_64__) || defined(_M_X64)
+            if (smallDaemonCache) iuwp_trim_jit(uc, &trimmedGeneration);
+#endif
             const auto waitStart = cpuTiming.start ? ns() : 0;
             Clock::time_point requested{};
             if (system_process::bufferedWorkerTrace) std::fflush(stderr);
@@ -479,7 +587,8 @@ class Engine final : public Memory {
                      int(name.size()), name.data());
     }
 
-    template<bool profile>
+    DyldStartup* recorder = nullptr;
+    template<bool profile, bool training = false>
     static void countBlock(uc_engine* uc, uint64_t pc, uint32_t bytes, void* data) noexcept {
         auto& engine = *static_cast<Engine*>(data);
         auto instructions = std::max(1u, bytes / 4);
@@ -512,6 +621,7 @@ class Engine final : public Memory {
                 uc_emu_stop(uc);
                 return;
             }
+            if constexpr (training) engine.recorder->sample(pc);
             if constexpr (profile) {
                 if (now >= engine.nextSample) {
                     engine.nextSample = now + std::chrono::milliseconds(2);
@@ -752,6 +862,8 @@ class Engine final : public Memory {
             }
             if (!permissions && self->process.pageIn(page, 0))
                 permissions = self->process.pageProtection(page);
+            if (!permissions || !(*permissions & prot))
+                self->accessFault = AccessFault{address, permissions ? 2u : 1u};
             if (!permissions)
                 check(type == UC_MEM_WRITE ? UC_ERR_WRITE_UNMAPPED :
                       type == UC_MEM_FETCH ? UC_ERR_FETCH_UNMAPPED : UC_ERR_READ_UNMAPPED);
@@ -776,7 +888,16 @@ class Engine final : public Memory {
 
 public:
     Engine() { check(uc_open(UC_ARCH_ARM64, UC_MODE_ARM, &uc)); }
-    ~Engine() override { uc_close(uc); }
+    ~Engine() override {
+        uc_close(uc);
+#if defined(__x86_64__) || defined(_M_X64)
+        if (bodies && (trace || system_process::bootMetrics()))
+            std::fprintf(stderr, "native-bodies published=%llu reused=%llu\n", nativeStats[0], nativeStats[1]);
+        if ((peerViews[0] || peerViews[1]) && (trace || system_process::bootMetrics()))
+            std::fprintf(stderr, "native-producers slot=%u hits0=%llu hits1=%llu\n",
+                         producerSlot, peerStats[0], peerStats[1]);
+#endif
+    }
     Engine(const Engine&) = delete;
     Engine& operator=(const Engine&) = delete;
 
@@ -813,6 +934,7 @@ public:
         check(uc_mem_map_ptr(uc, base, length, prot, view));
     }
     bool canPageIn() const override { return cache != nullptr; }
+    bool canFaultAnonymous() const override { return cache != nullptr; }
     void rearmWrite(uint64_t page) override { iuwp_rearm_write(uc, page, kPage); }
     bool mapImmutableCachePage(uint64_t page) override {
         if (!sharedFloor) return false;
@@ -873,6 +995,9 @@ public:
         if (!data.empty()) write(base, data.data(), data.size());
     }
     void unmap(uint64_t base, uint64_t length) override {
+#if defined(__x86_64__) || defined(_M_X64)
+        if (cache) return check(iuwp_paged_unmap(uc, base, length));
+#endif
         check(uc_mem_unmap(uc, base, length));
         if (cache) check(uc_ctl_flush_tlb(uc));
     }
@@ -907,6 +1032,9 @@ public:
                 std::vector<uint8_t>* disposable) {
         const auto engineStart = std::chrono::steady_clock::now();
         trace = image.trace;
+        // A policy launch can add code hooks after loading. Do not generate
+        // blocks before its registration adapter has verified the image.
+        auto startup = paths.servicePolicy.empty() ? DyldStartup::open(image, file, uc, returnPC) : nullptr;
         const auto timeSetting = std::getenv("IUWP_PROFILE_TRANSLATION");
         const auto dispatchSetting = std::getenv("IUWP_PROFILE_DISPATCH");
         cpuTiming.profileDispatch = dispatchSetting && std::string_view(dispatchSetting) == "1";
@@ -941,6 +1069,10 @@ public:
             // through the bundle parsers without growing every daemon.
             const unsigned mib = paths.signing.identifier == "com.apple.lsd" ? 128 : 32;
             check(uc_ctl_set_tcg_buffer_size(uc, mib << 20));
+#if defined(__x86_64__) || defined(_M_X64)
+            iuwp_use_daemon_jit(uc);
+            smallDaemonCache = true;
+#endif
             if (trace) std::fprintf(stderr, "boot-daemon-tcg pid=%u limit_mib=%u\n", paths.systemPid, mib);
         }
         // Set the translation granule before Unicorn initializes its CPU.
@@ -961,9 +1093,34 @@ public:
                               this, 1, 0));
         }
         cancelled = paths.cancelled;
+        uc_hook hook;
+        auto interrupt = timed ? onInterrupt<true> : onInterrupt<false>;
+        uc_hook invalid;
+        check(uc_hook_add(uc, &invalid, UC_HOOK_MEM_INVALID, reinterpret_cast<void*>(invalidAccess), this, 1, 0));
+        check(uc_hook_add(uc, &hook, UC_HOOK_INTR, reinterpret_cast<void*>(interrupt), this, 1, 0));
+        using namespace std::chrono;
+        bool system = image.viaDyld && cache;
+        // This worker owns the engine and starts it without a Unicorn timeout.
+        // External stop requests are polled at block entry.
+        counter = iuwp_attach_budget(uc, seed, cache ? cache->base() : 0, cache ? cache->end() : 0, true);
+#if defined(__x86_64__) || defined(_M_X64)
+        // onFill maps all non-dyld addresses to RAM at the same address,
+        // stripping TBI0 tags for data. MMIO engines cannot opt into this.
+        if (cache) iuwp_enable_identity_ram(uc);
+        attachBodies(paths);
+#endif
+        if (timed) iuwp_translation_stats(uc, cpuTiming.translation);
+        if (cpuTiming.profileDispatch) iuwp_dispatch_stats(uc, cpuTiming.dispatch);
+        auto setting = std::getenv("IUWP_PROFILE_GUEST");
+        bool profile = frameTiming || (setting && std::string_view(setting) == "1");
+        if (startup && startup->training()) recorder = startup.get();
+        auto callback = profile ? countBlock<true> : countBlock<false>;
+        if (recorder) callback = profile ? countBlock<true, true> : countBlock<false, true>;
+        iuwp_bind_poll(uc, callback, this);
         const auto loadStart = std::chrono::steady_clock::now();
-        if (frameTiming) loadProfiled(image, file, args, paths);
-        else process.load(image, file, args, paths);
+        auto prewarm = startup && startup->replaying() ? startup.get() : nullptr;
+        if (frameTiming) loadProfiled(image, file, args, paths, prewarm);
+        else process.load(image, file, args, paths, 0, prewarm);
         if (timed && (trace || metrics)) system_process::workerLoad.report(paths, engineStart, loadStart);
         process.profileRenames(profileProvider);
         const auto role = process.bootRole();
@@ -978,21 +1135,7 @@ public:
             file = {};
             std::vector<uint8_t>().swap(*disposable);
         }
-        uc_hook hook;
-        auto interrupt = timed ? onInterrupt<true> : onInterrupt<false>;
-        check(uc_hook_add(uc, &hook, UC_HOOK_INTR, reinterpret_cast<void*>(interrupt), this, 1, 0));
-        using namespace std::chrono;
-        bool system = image.viaDyld && cache;
-        // This worker owns the engine and starts it without a Unicorn timeout.
-        // External stop requests are polled at block entry.
-        counter = iuwp_attach_budget(uc, seed, cache ? cache->base() : 0, cache ? cache->end() : 0, true);
-        if (timed) iuwp_translation_stats(uc, cpuTiming.translation);
-        if (cpuTiming.profileDispatch) iuwp_dispatch_stats(uc, cpuTiming.dispatch);
-        auto setting = std::getenv("IUWP_PROFILE_GUEST");
-        bool profile = frameTiming || (setting && std::string_view(setting) == "1");
         if (profile && cache) imageStarts = cache->imageStarts();
-        auto callback = profile ? countBlock<true> : countBlock<false>;
-        iuwp_bind_poll(uc, callback, this);
         std::unique_ptr<LaunchdXpc<Process>> registration;
         if (process.prepareRegistration(image.header))
             registration = std::make_unique<LaunchdXpc<Process>>(uc, image.header);
@@ -1032,6 +1175,7 @@ public:
                 if (closing()) return 0;
                 if (steady_clock::now() >= deadline) throw std::runtime_error("guest reached execution deadline");
                 if (timed) cpuTiming.emuStart = ns();
+                accessFault.reset();
                 auto result = uc_emu_start(uc, pc, returnPC, 0, 0);
                 if (timed) {
                     cpuTiming.emu += ns() - cpuTiming.emuStart;
@@ -1040,6 +1184,14 @@ public:
                 finishBatch();
                 if (closing()) return 0;
                 if (trace && (failure || result != UC_ERR_OK)) traceStop();
+                if (accessFault && (failure || result != UC_ERR_OK) && action == Switch::none && !process.exited) {
+                    auto original = failure ? failure : std::make_exception_ptr(std::runtime_error(uc_strerror(result)));
+                    if (process.badAccess(accessFault->code, accessFault->address, original)) {
+                        failure = {};
+                        result = UC_ERR_OK;
+                        action = Switch::wait;
+                    }
+                }
                 if (failure) std::rethrow_exception(failure);
                 if (auto fatal = process.criticalChildExit()) throw fatal->failure();
                 check(result);

@@ -54,6 +54,7 @@ int main() {
         CHECK(!gate.buttonKey(false, painted, 1, 5) && !taps);
         CHECK(!gate.buttonKey(true, painted, 1, 6) && gate.buttonKey(false, painted, 1, 7));
         CHECK(!gate.buttonKey(false, painted, 1, 8) && taps == 1);
+        CHECK(!gate.buttonKey(true, {}, 0, 9) && gate.buttonKey(false, {}, 0, 10) && taps == 2);
     }
     {
         BootPointerGate gate;

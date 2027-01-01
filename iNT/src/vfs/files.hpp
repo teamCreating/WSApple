@@ -1217,17 +1217,19 @@ public:
     void setCacheImageLookup(std::function<uint64_t(std::string_view)> lookup) {
         cacheImageAddress = std::move(lookup);
     }
-    Result createClassD(std::string_view path, uint32_t flags, uint16_t privateMode, int32_t dir) {
+    Result createProtected(std::string_view path, uint32_t flags, uint16_t privateMode, int32_t dir,
+                           BootMemory::ProtectionClass protection) {
         using namespace idroid::darwin;
         if (!hasSystemData()) return {ENOTSUP_, true};
         std::string name;
         auto result = dataPath(path, dir, name, false);
         if (result.error) return result;
-        if (privateMode != 0644 && !bootData) return {ENOTSUP_, true};
-        return open(name, flags, false, AT_FDCWD_, privateMode);
+        if (!bootData && (privateMode != 0644 || protection != BootMemory::classD)) return {ENOTSUP_, true};
+        return open(name, flags, false, AT_FDCWD_, privateMode, protection);
     }
     Result open(std::string_view path, uint32_t flags, bool metadata = false,
-                int32_t dir = idroid::darwin::AT_FDCWD_, std::optional<uint16_t> privateMode = {}) {
+                int32_t dir = idroid::darwin::AT_FDCWD_, std::optional<uint16_t> privateMode = {},
+                BootMemory::ProtectionClass protection = BootMemory::classD) {
         using namespace idroid::darwin;
         std::string name;
         std::string_view link;
@@ -1479,6 +1481,7 @@ public:
                     key.modeSet = privateMode.has_value();
                     key.acl = inherited;
                     key.privateMode = privateMode.value_or(0);
+                    key.protection = protection;
                     // Capacity was reserved above while holding the same lock.
                     bootData->insertOwner(key);
                     persistDataIdentityLocked(false);
@@ -1727,11 +1730,18 @@ public:
             if (!hasSystemData()) return {EINVAL_, true};
             if (cmd == 64 && f.readOnlyMount) return {EROFS_, true};
             if (!systemDataFile(fd)) return {ENOTSUP_, true};
-            // The isolated data volume has one synthetic class, as in
-            // open_dprotected_np. Only confirmation of that class is supported.
-            constexpr uint32_t classD = 4;
-            if (cmd == 63) return {classD};
-            if (arg != classD) return {ENOTSUP_, true};
+            // Only confirmation of the existing class is supported.
+            auto protection = BootMemory::classD;
+            if (bootData) {
+                BootMemory::FileOwner key{};
+                stat64_ info{};
+                if (auto result = stat(fd, info, &key); result.error) return result;
+                BootMemory::FileLock lock(*bootData);
+                if (!lock.owner) return {EAGAIN_, true};
+                if (auto owner = bootData->findOwner(key)) protection = owner->protection;
+            }
+            if (cmd == 63) return {protection};
+            if (arg != protection) return {ENOTSUP_, true};
             return {0};
         }
         case 50: case 102: // F_GETPATH / F_GETPATH_NOFIRMLINK
@@ -1760,6 +1770,12 @@ public:
         void* base;
         uint64_t length;
         std::weak_ptr<ReadTail> tail{};
+        void operator()(void* view) const noexcept { UnmapViewOfFile(view); }
+    };
+    // The guest can close or reuse its descriptor before msync. Keep the
+    // original file object and unmap at the host allocation boundary.
+    struct FileWriter {
+        std::shared_ptr<void> handle;
         void operator()(void* view) const noexcept { UnmapViewOfFile(view); }
     };
 
@@ -1812,7 +1828,17 @@ public:
         auto status = view ? Result{0} : failure();
         CloseHandle(section);
         if (!view) return status;
-        if (pin) {
+        if (writable) {
+            HANDLE writer = nullptr;
+            if (!DuplicateHandle(GetCurrentProcess(), file.handle, GetCurrentProcess(), &writer,
+                                 0, FALSE, DUPLICATE_SAME_ACCESS)) {
+                auto failed = failure();
+                UnmapViewOfFile(view);
+                return failed;
+            }
+            std::shared_ptr<void> owner(view, FileWriter{{writer, CloseHandle}});
+            out = {owner, static_cast<uint8_t*>(view) + skip};
+        } else if (pin) {
             std::shared_ptr<void> owner(view, [pin = std::move(pin)](void* p) { UnmapViewOfFile(p); });
             out = {owner, static_cast<uint8_t*>(view) + skip};
         }

@@ -9,6 +9,7 @@ param(
     [switch]$Launcher,
     [switch]$Bridge,
     [switch]$SystemGpu,
+    [switch]$Npu,
     [ValidateRange(1, 32)][int]$Jobs = 4,
     [string]$RustBin,
     [string]$CargoHome
@@ -19,7 +20,7 @@ if ($Launcher) {
     $Bridge = $true
     $SystemGpu = $true
 }
-if ($Target -eq 'WSM' -and ($Sysroot -or $Library -or $Bridge -or $SystemGpu)) {
+if ($Target -eq 'WSM' -and ($Sysroot -or $Library -or $Bridge -or $SystemGpu -or $Npu)) {
     throw 'The selected iNT build options require -Target iNT or All.'
 }
 if ($Sysroot) { $Sysroot = [IO.Path]::GetFullPath($Sysroot, $PWD.ProviderPath) }
@@ -47,7 +48,7 @@ if ($Target -in 'All', 'iNT') {
         Invoke-WorkspaceBuild 'iNT/tools/wsm/phase3/build.ps1' ($rust + @(
             '-RuntimeOnly', '-OutputDirectory', "$PSScriptRoot/iNT/build"))
     }
-    & "$PSScriptRoot/iNT/build.ps1" -Test:$Test -Arm64:$Arm64 -Library:$Library -Launcher:$Launcher -SystemGpu:$SystemGpu -Sysroot $Sysroot
+    & "$PSScriptRoot/iNT/build.ps1" -Test:$Test -Arm64:$Arm64 -Library:$Library -Launcher:$Launcher -SystemGpu:$SystemGpu -Npu:$Npu -Sysroot $Sysroot
     if ($Launcher) {
         Invoke-WorkspaceBuild 'iNT/tools/build-firmware.ps1' @()
         Invoke-WorkspaceBuild 'launcher/build.ps1' @()

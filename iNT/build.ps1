@@ -1,6 +1,7 @@
 #requires -Version 7.0
 [CmdletBinding()]
-param([switch]$Test, [switch]$NativeArm64, [switch]$Arm64, [string]$Sysroot, [switch]$Library, [switch]$SystemGpu, [switch]$Launcher)
+param([switch]$Test, [switch]$NativeArm64, [switch]$Arm64, [string]$Sysroot, [switch]$Library, [switch]$SystemGpu, [switch]$Npu, [switch]$Launcher,
+      [switch]$PairedLoads = $true, [switch]$PairedStores = $PairedLoads)
 $ErrorActionPreference = 'Stop'
 Push-Location $PSScriptRoot
 try {
@@ -43,6 +44,20 @@ try {
     $packages = '.venv/Lib/site-packages'
     $zig = "$packages/ziglang/zig.exe"
     New-Item -ItemType Directory -Force build | Out-Null
+    if ($Npu) {
+        if ($NativeArm64 -or [Runtime.InteropServices.RuntimeInformation]::OSArchitecture -ne 'X64') {
+            throw 'The OpenVINO NPU plug-in requires the Windows x64 host.'
+        }
+        Invoke-BuildTool uv pip install --python .venv/Scripts/python.exe openvino==2026.5.1
+        Invoke-BuildTool .venv/Scripts/python.exe tests/bridge.py --coreml
+        $ov = "$packages/openvino"
+        New-Item -ItemType Directory -Force build/npu | Out-Null
+        Invoke-BuildTool $zig c++ -target x86_64-windows-gnu -std=c++20 -O2 -Wall -Wextra -shared "-I$ov/include" src/windows/npu.cpp "$ov/libs/openvino_c.lib" -o build/npu/iuwp_npu.dll
+        foreach ($dll in 'openvino.dll', 'openvino_c.dll', 'openvino_intel_npu*.dll', 'tbb*.dll',
+                         'openvino_ir_frontend.dll', 'openvino_onnx_frontend.dll') {
+            Copy-Item "$ov/libs/$dll" build/npu
+        }
+    }
     if ($SystemGpu) {
         # Package the workspace GPU bridge with the system host. An explicit
         # WSM_REIMS_DLL remains an external runtime override.
@@ -83,7 +98,11 @@ try {
     $desktop = @('-std=c++20', '-O2', '-Wall', '-Wextra', '-municode', '-Ithird_party/idroid',
                  'src/main.cpp', 'src/windows/desktop.cpp', '-luser32', '-lgdi32', '-lbcrypt', '-lntdll', '-lole32', '-luuid', '-limm32')
     function Build-TranslatedHost($architecture, $target, $exe) {
-        ./tools/build-unicorn.ps1 -ZigPath $zig -Architecture $architecture
+        $pairOptions = @{}
+        if ($architecture -eq 'x64') {
+            $pairOptions = @{ PairedLoads = $PairedLoads; PairedStores = $PairedStores }
+        }
+        ./tools/build-unicorn.ps1 -ZigPath $zig -Architecture $architecture @pairOptions
         $engines = @('../engines/ios/unicorn.cpp')
         if ($architecture -eq 'arm64') { $engines += '../engines/ios/native.cpp' }
         Invoke-BuildTool $zig c++ -target $target @desktop "-Ibuild/$architecture/include" -Isrc @engines "build/$architecture/unicorn.a" -lws2_32 -liphlpapi -lcrypt32 -lwinmm -o $exe
@@ -107,10 +126,31 @@ try {
                 $tlbTest = "build/$architecture/unicorn_shared_tlb.exe"
                 Invoke-BuildTool $zig cc -target $target -O2 -Wall -Wextra "-Ibuild/$architecture/include" tests/unicorn_shared_tlb.c "build/$architecture/unicorn.a" -o $tlbTest
                 Invoke-BuildTool "./$tlbTest"
+                foreach ($operation in 'load', 'store') {
+                    $pairTest = "build/$architecture/unicorn_pair_$operation.exe"
+                    Invoke-BuildTool $zig cc -target $target -O2 -Wall -Wextra "-Ibuild/$architecture/include" "tests/unicorn_pair_$operation.c" "build/$architecture/unicorn.a" -o $pairTest
+                    Invoke-BuildTool "./$pairTest"
+                }
+                $regionsTest = "build/$architecture/unicorn_regions.exe"
+                Invoke-BuildTool $zig cc -target $target -O2 -Wall -Wextra "-Ibuild/$architecture/include" tests/unicorn_regions.c "build/$architecture/unicorn.a" -o $regionsTest
+                Invoke-BuildTool "./$regionsTest"
+                $nativeTest = "build/$architecture/unicorn_native.exe"
+                Invoke-BuildTool $zig cc -target $target -O2 -Wall -Wextra "-Ibuild/$architecture/include" tests/unicorn_native.c "build/$architecture/unicorn.a" -o $nativeTest
+                Invoke-BuildTool "./$nativeTest"
+                $commitTest = "build/$architecture/unicorn_jit_commit.exe"
+                Invoke-BuildTool $zig cc -target $target -O2 -Wall -Wextra "-Ibuild/$architecture/include" tests/unicorn_jit_commit.c "build/$architecture/unicorn.a" -o $commitTest
+                Invoke-BuildTool "./$commitTest"
             }
         }
     }
     if (!$NativeArm64) { Build-TranslatedHost x64 x86_64-windows-gnu build/iuwp.exe }
+    if ($Npu -and $Test) {
+        Invoke-BuildTool .venv/Scripts/python.exe tests/test_coreml.py
+        if ($Sysroot) {
+            Invoke-BuildTool .venv/Scripts/python.exe tests/npu.py --sysroot $Sysroot
+            Invoke-BuildTool .venv/Scripts/python.exe tests/coreml_app.py $Sysroot
+        } else { Invoke-BuildTool .venv/Scripts/python.exe tests/npu.py }
+    }
     if ($SystemGpu -and $Sysroot) {
         Invoke-BuildTool .venv/Scripts/python.exe tests/gpu_bundle.py --sysroot $Sysroot
     }
@@ -162,6 +202,8 @@ try {
         }
         Invoke-BuildTool $zig c++ -std=c++20 -O2 -Wall -Wextra -Ithird_party/idroid tests/trust_ports.cpp -lbcrypt -lws2_32 -lcrypt32 -o build/trust_ports.exe
         Invoke-BuildTool ./build/trust_ports.exe
+        Invoke-BuildTool $zig c++ -std=c++20 -O2 -Wall -Wextra -Isrc -Ithird_party/idroid tests/service_image_cache.cpp -lbcrypt -lws2_32 -liphlpapi -lcrypt32 -o build/service_image_cache.exe
+        Invoke-BuildTool ./build/service_image_cache.exe
         Invoke-BuildTool $zig c++ -std=c++20 -O2 -Wall -Wextra tests/clipboard.cpp -luser32 -ladvapi32 -o build/clipboard.exe
         Invoke-BuildTool ./build/clipboard.exe
         Invoke-BuildTool $zig c++ -std=c++20 -O2 -Wall -Wextra -Ithird_party/idroid tests/input.cpp -o build/input.exe

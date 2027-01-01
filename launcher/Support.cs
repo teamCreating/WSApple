@@ -18,8 +18,8 @@ internal static class Support
 
     internal static Version ParseTag(string? tag)
     {
-        if (tag != null && Regex.IsMatch(tag, @"\Av?[0-9]+\.[0-9]+\.[0-9]+\z")
-            && Version.TryParse(tag.TrimStart('v'), out var version))
+        var match = Regex.Match(tag ?? "", @"\A(?:v?([0-9]+\.[0-9]+\.[0-9]+)|snapshot-([0-9]+\.[0-9]+\.[0-9]+\.[1-9][0-9]*))\z");
+        if (match.Success && Version.TryParse(match.Groups[1].Success ? match.Groups[1].Value : match.Groups[2].Value, out var version))
             return version;
         throw new InvalidDataException("Unexpected release tag");
     }
@@ -75,13 +75,16 @@ internal static class Support
             foreach (var line in events) writer.WriteLine(line);
         }
         if (!Path.IsPathFullyQualified(folder) || !Directory.Exists(folder)) return;
-        var latest = new DirectoryInfo(folder).EnumerateFiles("system-*.log")
-            .Where(f => !f.Attributes.HasFlag(FileAttributes.ReparsePoint)
-                && Regex.IsMatch(f.Name, @"^system-[0-9]{8}-[0-9]{9}Z\.log$"))
-            .MaxBy(f => f.LastWriteTimeUtc);
-        if (latest == null) return;
-        using var source = latest.Open(FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
-        using var entry = archive.CreateEntry(latest.Name, CompressionLevel.Fastest).Open();
-        source.CopyTo(entry);
+        foreach (var kind in new[] { "system", "app" })
+        {
+            var latest = new DirectoryInfo(folder).EnumerateFiles($"{kind}-*.log")
+                .Where(f => !f.Attributes.HasFlag(FileAttributes.ReparsePoint)
+                    && Regex.IsMatch(f.Name, $@"^{kind}-[0-9]{{8}}-[0-9]{{9}}Z\.log$"))
+                .MaxBy(f => f.LastWriteTimeUtc);
+            if (latest == null) continue;
+            using var source = latest.Open(FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+            using var entry = archive.CreateEntry(latest.Name, CompressionLevel.Fastest).Open();
+            source.CopyTo(entry);
+        }
     }
 }

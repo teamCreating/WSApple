@@ -2717,7 +2717,8 @@ def main(argv=None):
             command.extend(["--frame", folder / "panel.bmp"])
     report = {"command": list(map(str, command)), "network": args.network, "runtimeExitCode": None,
               "bootCpuHeadroomRequested": args.boot_cpu_headroom,
-              "bootIpcReserveRequested": os.environ.get("IUWP_BOOT_IPC_RESERVE") == "1",
+              "bootIpcReserveRequested": os.environ.get(
+                  "IUWP_BOOT_IPC_RESERVE", "1" if args.boot_process_limit > 64 else "0") == "1",
               "bootMode": args.boot_mode, "evidenceMode": "metrics" if args.boot_metrics else "trace",
               "hostModelLabel": args.host_model, "guestModelLabel": args.guest_model,
               "systemRoot": str(root), "systemData": str(data), "workerTraceDir": str(workers),
@@ -2758,14 +2759,12 @@ def main(argv=None):
             report["preparedLogDirs"], report["preparedUserDirs"] = prepare_initial_directories(
                 root, data, logs=args.prepare_log_dirs or fresh_idroid, users=args.prepare_user_dirs or fresh_idroid)
             report["preparedBGRA8"] = False
-            if args.prepare_bgra8 or args.prepare_home_prefs:
-                destination = data / "Managed Preferences/mobile/.GlobalPreferences.plist"
-                destination.parent.mkdir(parents=True, exist_ok=True)
-                with destination.open("xb") as stream:
-                    plistlib.dump({"CAEnableDeepFramebuffer": False}, stream, fmt=plistlib.FMT_BINARY)
-                report["preparedBGRA8"] = True
+            if args.prepare_bgra8 or args.prepare_home_prefs or (
+                    args.display and args.service_profile == "full" and not reuse_data):
+                import idroid_services
+                report["preparedBGRA8"] = idroid_services.seed_framebuffer(data)
                 if not args.prepare_home_prefs:
-                    note = "Diagnostic 8-bit display preference CAEnableDeepFramebuffer=false."
+                    note = "8-bit display preference CAEnableDeepFramebuffer=false."
                     report["limitation"] = f"{report['limitation']} {note}" if "limitation" in report else note
             if args.boot_mode == "skip-setup" and args.service_profile == "full":
                 report["skipSetupPrefs"] = seed_skip_setup_prefs(root, data)

@@ -23,6 +23,7 @@ System/Library/PrivateFrameworks/DeviceManagement.framework
 System/Library/PrivateFrameworks/DeviceManagement.framework/DMDEffectivePolicies.momd
 System/Library/PrivateFrameworks/DeviceManagement.framework/DMDConfigurationDatabaseModel.momd
 System/Library/PrivateFrameworks/SleepDaemon.framework
+System/Library/PrivateFrameworks/HomeKitDaemon.framework/plain-metadata.config
 usr/libexec/mobileactivationd
 usr/libexec/seputil
 usr/libexec/keybagd

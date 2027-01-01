@@ -49,6 +49,76 @@ function Test-StartupPrompt {
     Write-Output 'Startup update prompt and deferred installation OK'
 }
 
+function Test-LauncherStorage {
+    $log = Join-Path $settings 'app-20260101-120000000Z.log'
+    $keep = Join-Path $settings 'other.log'
+    [IO.File]::WriteAllText($log, 'fixture')
+    [IO.File]::WriteAllText($keep, 'keep')
+    function Invoke-StorageControl([string]$id) {
+        (Wait-LauncherElement $id -ById).GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
+    }
+    Invoke-StorageControl 'ManageStorage'
+    foreach ($button in 'CloseButton','PrimaryButton') {
+        (Wait-LauncherElement 'SpaceLogs' -ById).GetCurrentPattern([Windows.Automation.TogglePattern]::Pattern).Toggle()
+        Invoke-StorageControl 'PrimaryButton'
+        [void](Wait-LauncherElement 'app-20260101-120000000Z.log')
+        if (!(Test-Path -LiteralPath $log)) { throw 'Cleanup ran before confirmation' }
+        Invoke-StorageControl $button
+    }
+    [void](Wait-LauncherElement 'SecondaryButton' -ById)
+    if ((Test-Path -LiteralPath $log) -or !(Test-Path -LiteralPath $keep)) { throw 'Unexpected cleanup result' }
+    Invoke-StorageControl 'CloseButton'
+    Start-Sleep -Milliseconds 500
+    Write-Output 'Storage preview, cancellation, selected cleanup and rescan OK'
+}
+
+function Test-LauncherProfiles {
+    function Invoke-ProfileControl([string]$id) {
+        (Wait-LauncherElement $id -ById).GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
+    }
+    $summary = Wait-LauncherElement 'BootSummary' -ById
+    if ($summary.Current.Name -notlike 'Lite*') { throw 'Normal mode should select Lite' }
+    Invoke-ProfileControl 'Support'
+    Invoke-ProfileControl 'DeveloperItem'
+    (Wait-LauncherElement 'EnableDeveloper' -ById).GetCurrentPattern([Windows.Automation.TogglePattern]::Pattern).Toggle()
+    $combo = Wait-LauncherElement 'BootProfile' -ById
+    $combo.GetCurrentPattern([Windows.Automation.ExpandCollapsePattern]::Pattern).Expand()
+    $item = Wait-LauncherElement 'Profile_full' -ById
+    $item.GetCurrentPattern([Windows.Automation.SelectionItemPattern]::Pattern).Select()
+    [void](Wait-LauncherElement 'Idle' -ById)
+    Invoke-ProfileControl 'PrimaryButton'
+    [void](Wait-LauncherElement 'DeveloperBadge' -ById)
+    if ((Wait-LauncherElement 'BootSummary' -ById).Current.Name -notlike 'Full*') { throw 'Full not applied' }
+    Invoke-ProfileControl 'DeveloperBadge'
+    (Wait-LauncherElement 'EnableDeveloper' -ById).GetCurrentPattern([Windows.Automation.TogglePattern]::Pattern).Toggle()
+    Invoke-ProfileControl 'PrimaryButton'
+    [void](Wait-LauncherElement '使用兼容时钟')
+    if ((Wait-LauncherElement 'BootSummary' -ById).Current.Name -notlike 'Lite*') { throw 'Full leaked outside developer mode' }
+    $saved = Get-Content "$settings/developer.json" -Raw | ConvertFrom-Json
+    if ($saved.Enabled -or $saved.ServiceProfile -ne 'full') { throw 'Lost saved Full selection' }
+    Write-Output 'Lite default, developer-only Full, persistence and restore OK'
+}
+
+function Test-LauncherCapabilities {
+    $control = Wait-LauncherElement 'Capabilities' -ById
+    $expander = $control.GetCurrentPattern([Windows.Automation.ExpandCollapsePattern]::Pattern)
+    $expander.Expand()
+    try {
+        foreach ($pass in 1, 2) {
+            $rescan = Wait-LauncherElement 'Rescan' -ById
+            foreach ($id in 'DeviceSummary','CpuName','ModeDetails','GpuName','GpuDetails','NpuName','NpuDetails') {
+                $value = (Wait-LauncherElement $id -ById).Current.Name
+                if ([string]::IsNullOrWhiteSpace($value)) { throw "Missing capability detail $id" }
+            }
+            if ($pass -eq 1) {
+                $rescan.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
+                Start-Sleep -Milliseconds 200
+            }
+        }
+        Write-Output 'Capability detection and rescan OK'
+    } finally { $expander.Collapse() }
+}
+
 function Start-LauncherCheck {
     Start-Process -FilePath $exe -Environment @{ INT_MANAGER_PROFILE = $profile } -PassThru -WindowStyle Hidden
 }
@@ -66,6 +136,7 @@ try {
     [void](Wait-LauncherElement '下载 IPSW')
     [void](Wait-LauncherElement '使用已有系统目录')
     Write-Output 'First run OK'
+    Test-LauncherStorage
     [void](Wait-LauncherElement 'WSUAP · 笑脸窗口')
     foreach ($name in '复古电脑','活力手机','蓝绿立方') {
         # Allow the previous flyout close animation to finish before reopening.
@@ -82,6 +153,7 @@ try {
     Invoke-LauncherButton '笑脸窗口'
     [void](Wait-LauncherElement 'WSUAP · 笑脸窗口')
     Write-Output 'Logo selection and persistence OK'
+    Test-LauncherCapabilities
     if ($Sysroot) {
         Close-LauncherCheck
         [IO.File]::WriteAllText("$settings/system.txt", (Resolve-Path -LiteralPath $Sysroot).Path)
@@ -110,6 +182,7 @@ try {
         }
         $app = Start-LauncherCheck
         Test-StartupPrompt
+        Test-LauncherProfiles
         $clock = (Wait-LauncherElement '使用兼容时钟').GetCurrentPattern([Windows.Automation.TogglePattern]::Pattern)
         if ($clock.Current.ToggleState -ne 'Off') { throw 'Unexpected default system clock' }
         $clock.Toggle()

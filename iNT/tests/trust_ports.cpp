@@ -1634,6 +1634,22 @@ static int mobileFramebuffer() {
     }
     CHECK(!method(other, clear) && method(fb, clear) && !method(fb, clear));
     CHECK(method(fb, drain) && !method(other, drain) && !attempts && !presented);
+    uint32_t offToken = 0;
+    app.kernel.panelPower = [&](uint32_t token) { offToken = token; };
+    power[4] = 0;
+    CHECK(method(fb, power) && offToken && offToken == clearBody[0xd8 / 4] && !attempts && !presented);
+    power[4] = 1;
+    CHECK(method(fb, power) && !offToken && !method(fb, drain));
+    CHECK(method(fb, begin));
+    clearBody[0xd8 / 4] = msg[11];
+    CHECK(method(fb, clear) && method(fb, drain));
+    power[4] = 0;
+    CHECK(method(other, power) && !offToken);
+    power[4] = 1;
+    CHECK(method(fb, power) && !offToken);
+    CHECK(method(fb, begin));
+    clearBody[0xd8 / 4] = msg[11];
+    CHECK(method(fb, clear) && method(fb, drain));
     drain[6] |= 0x80000000;
     CHECK(!method(fb, drain));
     drain[6] = 2;

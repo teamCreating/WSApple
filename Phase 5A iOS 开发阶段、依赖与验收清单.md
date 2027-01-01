@@ -1,4 +1,4 @@
-按 2026-12-28 的 [仓库快照与第 104–106 轮记录](https://github.com/teamCreating/WSApple/blob/a7c43ca8f2a95197bee541f7cab31f1973893101/docs/phase5a-ios-status.md)拆分。以下是拟议工作和验收方法，尚未执行。所有阶段保留完整 System Mode、原版启动策略和权限检查。
+按 2026-12-28 的 [仓库快照与第 104–106 轮记录](https://github.com/teamCreating/WSApple/blob/a7c43ca8f2a95197bee541f7cab31f1973893101/docs/phase5a-ios-status.md)拆分。以下是拟议工作和验收方法，尚未执行。所有系统模式阶段统一使用 [Lite（iDroid）](docs/ios-system-mode.md)，保留权限检查。Full 已搁置，历史完整作业记录不作为 Lite 基线。
 
 # 从哪里开始
 

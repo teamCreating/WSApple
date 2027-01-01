@@ -1,0 +1,193 @@
+diff --git a/qemu/accel/tcg/tcg-runtime.c b/qemu/accel/tcg/tcg-runtime.c
+index c23793e..be75e5d 100644
+--- a/qemu/accel/tcg/tcg-runtime.c
++++ b/qemu/accel/tcg/tcg-runtime.c
+@@ -286,4 +286,14 @@ void iuwp_stq_le_mmu(CPUArchState *env, target_ulong addr, uint64_t value,
+     }
+ }
++
++/* A miss must check dirty tracking, permissions and stop requests for
++ * each word independently. The first store survives a second-word fault. */
++void iuwp_stp_le_mmu(CPUArchState *env, target_ulong addr, uint64_t lo,
++                     TCGMemOpIdx oi, uintptr_t retaddr, unsigned rt2)
++{
++    iuwp_stq_le_mmu(env, addr, lo, oi, retaddr);
++    /* A first-word MMIO callback may have replaced the second GPR. */
++    iuwp_stq_le_mmu(env, addr + 8, env->xregs[rt2], oi, retaddr);
++}
+ #endif
+
+diff --git a/qemu/include/tcg/tcg-op.h b/qemu/include/tcg/tcg-op.h
+index 3e5e051..06051c8 100644
+--- a/qemu/include/tcg/tcg-op.h
++++ b/qemu/include/tcg/tcg-op.h
+@@ -946,4 +946,5 @@ void iuwp_gen_lookup_and_goto_ptr(TCGContext *tcg_ctx, unsigned kind);
+ void tcg_gen_qemu_ld_i32(TCGContext *tcg_ctx, TCGv_i32, TCGv, TCGArg, MemOp);
+ void tcg_gen_qemu_st_i32(TCGContext *tcg_ctx, TCGv_i32, TCGv, TCGArg, MemOp);
++void tcg_gen_iuwp_stp(TCGContext *, TCGv_i64, TCGv_i64, TCGv_i64, TCGArg, unsigned);
+ void tcg_gen_iuwp_ldp(TCGContext *, TCGv_i64, TCGv_i64, TCGv_i64, TCGArg);
+ void tcg_gen_qemu_ld_i64(TCGContext *tcg_ctx, TCGv_i64, TCGv, TCGArg, MemOp);
+diff --git a/qemu/include/tcg/tcg-opc.h b/qemu/include/tcg/tcg-opc.h
+index 3f1d884..b31721b 100644
+--- a/qemu/include/tcg/tcg-opc.h
++++ b/qemu/include/tcg/tcg-opc.h
+@@ -234,4 +234,6 @@ DEF(qemu_st_i64, 0, TLADDR_ARGS + DATA64_ARGS, 1,
+     TCG_OPF_CALL_CLOBBER | TCG_OPF_SIDE_EFFECTS | TCG_OPF_64BIT)
+ #ifdef HOST_I386
++DEF(iuwp_stp_le, 0, 3, 2,
++    TCG_OPF_CALL_CLOBBER | TCG_OPF_SIDE_EFFECTS | TCG_OPF_64BIT)
+ DEF(iuwp_ldp_le, 2, 1, 1,
+     TCG_OPF_CALL_CLOBBER | TCG_OPF_SIDE_EFFECTS | TCG_OPF_64BIT)
+diff --git a/qemu/target/arm/translate-a64.c b/qemu/target/arm/translate-a64.c
+index 9abb874..f449188 100644
+--- a/qemu/target/arm/translate-a64.c
++++ b/qemu/target/arm/translate-a64.c
+@@ -2995,13 +2995,19 @@ static void disas_ldst_pair(DisasContext *s, uint32_t insn)
+         TCGv_i64 tcg_rt2 = cpu_reg(s, rt2);
+
+-        /* Install the pair only for little-endian, ordinary GPR loads
+-         * with independent results. Keep the common writeback below. */
+-        if (is_load && size == 3 && !is_signed && !s->be_data &&
++        /* Keep SP writeback and overlapping store writeback on the
++         * scalar path. Preserve the existing load eligibility. */
++        if (size == 3 && !is_signed && !s->be_data &&
++            (is_load || !wback || (rn != 31 && rn != rt && rn != rt2)) &&
+             rt != rt2 && rt != 31 && rt2 != 31 &&
+             s->uc->iuwp_cache_end > s->uc->iuwp_cache_base &&
+             s->uc->iuwp_local_stop && !s->uc->no_exit_request &&
+             !tcg_ctx->delay_slot_flag && !tcg_uc_has_hookmem(tcg_ctx)) {
+-            tcg_gen_iuwp_ldp(tcg_ctx, tcg_rt, tcg_rt2, clean_addr,
+-                             get_mem_index(s));
++            if (is_load) {
++                tcg_gen_iuwp_ldp(tcg_ctx, tcg_rt, tcg_rt2, clean_addr,
++                                 get_mem_index(s));
++            } else {
++                tcg_gen_iuwp_stp(tcg_ctx, tcg_rt, tcg_rt2, clean_addr,
++                                 get_mem_index(s), rt2);
++            }
+         } else if (is_load) {
+             TCGv_i64 tmp = tcg_temp_new_i64(tcg_ctx);
+diff --git a/qemu/tcg/i386/tcg-target.inc.c b/qemu/tcg/i386/tcg-target.inc.c
+index dc25b34..5f0a00d 100644
+--- a/qemu/tcg/i386/tcg-target.inc.c
++++ b/qemu/tcg/i386/tcg-target.inc.c
+@@ -1672,4 +1672,6 @@ static void * const qemu_ld_helpers[16] = {
+ uint64_t iuwp_ldp_le_mmu(CPUArchState *, target_ulong, TCGMemOpIdx, uintptr_t, uint64_t *);
+ void iuwp_load_exit(CPUArchState *env, uintptr_t retaddr);
++void iuwp_stp_le_mmu(CPUArchState *, target_ulong, uint64_t, TCGMemOpIdx,
++                     uintptr_t, unsigned);
+ void iuwp_stq_le_mmu(CPUArchState *env, target_ulong addr, uint64_t value,
+                      TCGMemOpIdx oi, uintptr_t retaddr);
+@@ -1989,4 +1991,12 @@ static bool tcg_out_qemu_st_slow_path(TCGContext *s, TCGLabelQemuLdst *l)
+         tcg_out_st(s, TCG_TYPE_PTR, retaddr, TCG_REG_ESP, ofs);
+     } else {
++        if (l->iuwp_pair) {
++            /* Pass the guest register number for the second store.
++             * Win64 slot five is the normal store's return PC. */
++            QEMU_BUILD_BUG_ON(TCG_TARGET_CALL_STACK_OFFSET != 32);
++            QEMU_BUILD_BUG_ON(TCG_STATIC_CALL_ARGS_SIZE < 48);
++            tcg_out_sti(s, TCG_TYPE_I32, l->iuwp_store_rt2, TCG_REG_ESP,
++                        TCG_TARGET_CALL_STACK_OFFSET + 8);
++        }
+         tcg_out_mov(s, TCG_TYPE_PTR, tcg_target_call_iarg_regs[0], TCG_AREG0);
+         tcg_out_mov(s, TCG_TYPE_I64, TCG_REG_L1, l->addrlo_reg);
+@@ -2008,5 +2018,6 @@ static bool tcg_out_qemu_st_slow_path(TCGContext *s, TCGLabelQemuLdst *l)
+     /* "Tail call" to the helper, with the return address back inline.  */
+     tcg_out_push(s, retaddr);
+-    tcg_out_jmp(s, l->iuwp_check_store_exit ? iuwp_stq_le_mmu :
++    tcg_out_jmp(s, l->iuwp_pair ? iuwp_stp_le_mmu :
++                l->iuwp_check_store_exit ? iuwp_stq_le_mmu :
+                 qemu_st_helpers[opc & (MO_BSWAP | MO_SIZE)]);
+     return true;
+@@ -2273,4 +2284,22 @@ static void tcg_out_qemu_st(TCGContext *s, const TCGArg *args, bool is64,
+ }
+
++static void tcg_out_iuwp_stp(TCGContext *s, const TCGArg *args)
++{
++    TCGReg lo = args[0], hi = args[1], addr = args[2];
++    TCGMemOpIdx oi = args[3];
++    tcg_insn_unit *labels[2];
++
++    /* Compare the complete write tag. MMIO, clean and invalid entries
++     * fail this check, as does any pair spanning two pages. */
++    tcg_out_tlb_load(s, addr, 0, get_mmuidx(oi), MO_LEQ, true,
++                     labels, offsetof(CPUTLBEntry, addr_write));
++    tcg_out_qemu_st_direct(s, lo, 0, TCG_REG_L1, addr, 0, 0, MO_LEQ);
++    tcg_out_qemu_st_direct(s, hi, 0, TCG_REG_L1, addr, 8, 0, MO_LEQ);
++    TCGLabelQemuLdst *l = add_qemu_ldst_label(s, false, true, true, oi,
++                                              lo, hi, addr, 0, s->code_ptr, labels);
++    l->iuwp_pair = true;
++    l->iuwp_store_rt2 = args[4];
++}
++
+ static inline void tcg_out_op(TCGContext *s, TCGOpcode opc,
+                               const TCGArg *args, const int *const_args)
+@@ -2560,4 +2589,7 @@ static inline void tcg_out_op(TCGContext *s, TCGOpcode opc,
+         tcg_out_qemu_st(s, args, 1, false);
+         break;
++    case INDEX_op_iuwp_stp_le:
++        tcg_out_iuwp_stp(s, args);
++        break;
+     case INDEX_op_iuwp_stq_le:
+         tcg_out_qemu_st(s, args, 1, true);
+@@ -3222,4 +3254,6 @@ static const TCGTargetOpDef *tcg_target_op_def(TCGOpcode op)
+                 : TARGET_LONG_BITS <= TCG_TARGET_REG_BITS ? &r_r_L
+                 : &r_r_L_L);
++    case INDEX_op_iuwp_stp_le:
++        return &L_L_L;
+     case INDEX_op_iuwp_stq_le:
+     case INDEX_op_qemu_st_i64:
+diff --git a/qemu/tcg/optimize.c b/qemu/tcg/optimize.c
+index fad567e..b791d5e 100644
+--- a/qemu/tcg/optimize.c
++++ b/qemu/tcg/optimize.c
+@@ -1533,4 +1533,5 @@ void tcg_optimize(TCGContext *s)
+             case INDEX_op_qemu_st_i32:
+ #ifdef HOST_I386
++            case INDEX_op_iuwp_stp_le:
+             case INDEX_op_iuwp_ldp_le:
+             case INDEX_op_iuwp_stq_le:
+diff --git a/qemu/tcg/tcg-ldst.inc.c b/qemu/tcg/tcg-ldst.inc.c
+index f003cde..74a89c1 100644
+--- a/qemu/tcg/tcg-ldst.inc.c
++++ b/qemu/tcg/tcg-ldst.inc.c
+@@ -27,4 +27,5 @@ typedef struct TCGLabelQemuLdst {
+     bool iuwp_check_load_exit;
+     bool iuwp_pair;
++    uint8_t iuwp_store_rt2;
+ #endif
+     TCGMemOpIdx oi;
+diff --git a/qemu/tcg/tcg-op.c b/qemu/tcg/tcg-op.c
+index c1f5074..87a0012 100644
+--- a/qemu/tcg/tcg-op.c
++++ b/qemu/tcg/tcg-op.c
+@@ -2972,4 +2972,13 @@ void tcg_gen_qemu_st_i32(TCGContext *tcg_ctx, TCGv_i32 val, TCGv addr, TCGArg id
+ }
+
++void tcg_gen_iuwp_stp(TCGContext *s, TCGv_i64 lo, TCGv_i64 hi,
++                      TCGv_i64 addr, TCGArg idx, unsigned rt2)
++{
++    /* Both stores retain their order on the x64 backend. */
++    tcg_gen_req_mo(s, TCG_MO_LD_ST | TCG_MO_ST_ST);
++    tcg_gen_op5ii_i64(s, INDEX_op_iuwp_stp_le, lo, hi, addr,
++                      make_memop_idx(MO_LEQ, idx), rt2);
++}
++
+ /* A64 x64 local runner only. The slow path checks for a guest exit after
+  * each load. An inline RAM hit cannot call the host or request a stop. */
+diff --git a/qemu/tcg/tcg.c b/qemu/tcg/tcg.c
+index 0123014..3327a41 100644
+--- a/qemu/tcg/tcg.c
++++ b/qemu/tcg/tcg.c
+@@ -1170,4 +1170,5 @@ bool tcg_op_supported(TCGOpcode op)
+     case INDEX_op_qemu_ld_i64:
+ #ifdef HOST_I386
++    case INDEX_op_iuwp_stp_le:
+     case INDEX_op_iuwp_ldp_le:
+     case INDEX_op_iuwp_stq_le:
+@@ -1805,4 +1806,5 @@ void tcg_dump_op(TCGContext *s, bool have_prefs, TCGOp* op)
+             case INDEX_op_qemu_ld_i64:
+ #ifdef HOST_I386
++            case INDEX_op_iuwp_stp_le:
+             case INDEX_op_iuwp_ldp_le:
+             case INDEX_op_iuwp_stq_le:

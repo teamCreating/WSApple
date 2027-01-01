@@ -30,6 +30,7 @@ IMPORTS = {
     b"_notify_register_mach_port": "notifications",
 }
 FRAMEWORKS = {
+    "CoreML": "coreml",
     "Metal": "metal", "MetalKit": "metal", "Security": "security",
     "UserNotifications": "notifications",
 }

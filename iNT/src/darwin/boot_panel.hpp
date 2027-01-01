@@ -172,22 +172,31 @@ public:
         return true;
     }
 
-    // A temporary withdrawal isn't a power-off. Only the compositor that
-    // cleared the last visible surface can arm a wake from that blank frame.
+    // The compositor can explicitly clear and switch off an unused panel.
+    // Record ownership without publishing pixels or advancing the sequence.
     void panelPower(uint32_t pid, uint32_t audit, uint32_t offToken) {
-        if (section) return;
+        if (section || pid <= 1 || audit <= 1) return;
         Lock lock(shared);
-        if (!lock.owner || !owns(pid, audit) || shared->stamp.surface ||
-            (offToken && shared->stamp.token != offToken)) return;
+        if (!lock.owner || !windowEnabled() || shared->stamp.surface) return;
+        if (!shared->stamp.sequence && offToken) {
+            if (!owns(pid, audit) && audit <= shared->stamp.version) return;
+            shared->stamp = {pid, audit, offToken, 0, 0};
+        } else if (!owns(pid, audit) || (offToken && shared->stamp.token != offToken)) return;
         shared->offToken = offToken;
         resetButton();
     }
 
     uint32_t buttonRoute(const Stamp& painted, uint64_t eventTime) const {
-        if (!section || !painted.sequence) return 0;
+        if (!section) return 0;
         Lock lock(shared);
-        if (!lock.owner || !windowEnabled() || !owns(painted.pid, painted.version) ||
-            shared->stamp.epoch != painted.epoch || eventTime < shared->button.since) return 0;
+        if (!lock.owner || !windowEnabled() || eventTime < shared->button.since) return 0;
+        if (!painted.sequence) {
+            if (shared->stamp.sequence || painted.pid || painted.version || painted.token ||
+                painted.surface || painted.epoch || !shared->offToken ||
+                shared->stamp.token != shared->offToken) return 0;
+            return shared->button.generation;
+        }
+        if (!owns(painted.pid, painted.version) || shared->stamp.epoch != painted.epoch) return 0;
         if (!painted.epoch && (painted.sequence != shared->stamp.sequence ||
             !shared->offToken || painted.token != shared->offToken)) return 0;
         return shared->button.generation;

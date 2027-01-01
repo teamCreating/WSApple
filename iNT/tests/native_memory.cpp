@@ -1699,7 +1699,7 @@ static void checkBootMemoryPersistence() {
 
     // Bad magic, version, headerSize, reserved, volumeSerial, rootFileId, timezoneLinks, ownerCount, identityCount.
     { auto b = volBadValidBytes; b[0] ^= 0xff; expectReject(b); }
-    { auto b = volBadValidBytes; auto h = copyHdr(b); h.version = BootMemoryPersistence::snapshotVersion + 1; applyHdr(b, h); expectReject(b); }
+    { auto b = volBadValidBytes; auto h = copyHdr(b); h.version = BootMemoryPersistence::protectionVersion + 1; applyHdr(b, h); expectReject(b); }
     { auto b = volBadValidBytes; auto h = copyHdr(b); h.version = 4; applyHdr(b, h); expectReject(b); }
     { auto b = volBadValidBytes; auto h = copyHdr(b); h.version = 2; applyHdr(b, h); expectReject(b); }
     { auto b = volBadValidBytes; auto h = copyHdr(b); h.version = 1; applyHdr(b, h); expectReject(b); }
@@ -1817,7 +1817,8 @@ static void checkBootMemoryPersistence() {
     }
     for (uint32_t version : {BootMemoryPersistence::posterVersion, BootMemoryPersistence::chronoVersion,
                              BootMemoryPersistence::cloudVersion, BootMemoryPersistence::finderVersion,
-                             BootMemoryPersistence::birthVersion, BootMemoryPersistence::snapshotVersion}) {
+                             BootMemoryPersistence::birthVersion, BootMemoryPersistence::snapshotVersion,
+                             BootMemoryPersistence::protectionVersion}) {
         std::vector<uint8_t> p;
         appendOwner(p, 1, 0, 0, 0, 0);
         BootMemoryPersistence::appendVal(p, uint32_t(0));
@@ -1948,6 +1949,19 @@ static void checkBootMemoryPersistence() {
         require(copyHdr(readRawFile(path)).version == BootMemoryPersistence::snapshotVersion);
         upgraded = std::make_shared<BootMemory>();
         require(BootMemoryPersistence::load(volBad, *upgraded, nullptr, false) == BootMemoryPersistence::Status::ok);
+        require(upgraded->owners[0].protection == BootMemory::classD);
+        upgraded->owners[0].protection = BootMemory::classC;
+        require(BootMemoryPersistence::save(volBad, *upgraded, true));
+        auto protectedBlob = readRawFile(path);
+        auto header = copyHdr(protectedBlob);
+        require(header.version == BootMemoryPersistence::protectionVersion);
+        upgraded = std::make_shared<BootMemory>();
+        require(BootMemoryPersistence::load(volBad, *upgraded, nullptr, false) == BootMemoryPersistence::Status::ok);
+        require(upgraded->owners[0].protection == BootMemory::classC);
+        header.version = BootMemoryPersistence::snapshotVersion;
+        applyHdr(protectedBlob, header);
+        expectReject(protectedBlob);
+        upgraded->owners[0].protection = BootMemory::classD;
         for (unsigned i = 0; i < std::size(snapshotProperties); ++i) {
             const auto& property = snapshotProperties[i];
             auto* entry = upgraded->identityFor(upgraded->owners[0], BootMemory::snapshotBase + i);
@@ -4748,6 +4762,7 @@ int main(int argc, char** argv) {
             require(mask() == initial.Mask);
             require(GetThreadPriority(thread) == original);
             system_process::BootThreadPriority ordinary(system_process::BootRole::ordinary, false);
+            require(!ordinary.isRaised());
             require(GetThreadPriority(thread) == original);
         }
         for (auto role : {system_process::BootRole::display, system_process::BootRole::launchd,
@@ -4760,6 +4775,7 @@ int main(int argc, char** argv) {
                 GetPriorityClass(GetCurrentProcess()) == NORMAL_PRIORITY_CLASS ?
                 THREAD_PRIORITY_ABOVE_NORMAL : original;
             require(GetThreadPriority(thread) == expected);
+            require(raised.isRaised() == (expected != original));
         }
         require(GetThreadPriority(thread) == original);
     }
@@ -4787,6 +4803,21 @@ int main(int argc, char** argv) {
         Mounts::Credentials who{33, 33, 1, {33}};
         auto role = [&] { return expandedServiceRole("/usr/libexec/installd", signing, who); };
         require(role() == BootRole::installer);
+        Mounts target{};
+        target.systemService = true;
+        target.systemPid = 22;
+        target.systemParent = 1;
+        target.executableName = "/usr/libexec/installd";
+        target.signing = signing;
+        require(indexExecRole(target, who, 65, true) == BootRole::installer);
+        require(indexExecRole(target, who, 64, true) == BootRole::ordinary);
+        require(indexExecRole(target, who, 65, false) == BootRole::ordinary);
+        require(indexExecRole(target, target.credentials, 65, true) == BootRole::ordinary);
+        target.systemService = false;
+        require(indexExecRole(target, who, 65, true) == BootRole::ordinary);
+        target.systemService = true;
+        target.signing.serviceProxy = true;
+        require(indexExecRole(target, who, 65, true) == BootRole::ordinary);
         who.gid = 501;
         require(role() == BootRole::ordinary);
         who.gid = 33;
@@ -4919,6 +4950,14 @@ int main(int argc, char** argv) {
         require(!worker.idle(worker.nextSample, 2'000'101));
         require(worker.idle(worker.nextTrim, 2'000'102));
         using Role = system_process::BootRole;
+        for (auto role : {Role::launchServices, Role::installer, Role::ordinary}) {
+            Trim scan;
+            scan.role = role;
+            require(!scan.idle(now, 100, 0));
+            require(scan.idle(scan.nextSample, 101, 1) == (role == Role::ordinary));
+            require(scan.idle(scan.nextSample, 102, 7) == (role == Role::ordinary));
+            require(scan.idle(scan.nextSample, 103, 7));
+        }
         require(!worker.criticalForSample(10));
         worker.role = Role::indexProvider;
         require(!worker.criticalForSample(10));
