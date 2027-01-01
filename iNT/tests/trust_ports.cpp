@@ -5106,6 +5106,47 @@ static int bootWorkerLifecycle() {
     return 0;
 }
 
+static int passwordContext() {
+    namespace sec = iuwp::secitem;
+    namespace wire = ioswine::xpc::detail;
+    sec::Store store;
+    sec::Fields query{{"class", {sec::string, sec::bytes("genp")}},
+                      {"acct", {sec::string, sec::bytes("user")}},
+                      {"svce", {sec::string, sec::bytes("service")}},
+                      {"u_CredRef", {sec::data, sec::bytes("opaque")}}};
+    auto request = [&](unsigned op) {
+        auto der = sec::encodeAttributes(query);
+        sec::Buffer body;
+        ioswine::scene::detail::Writer writer{body};
+        writer.word(wire::magic);
+        writer.word(wire::version);
+        writer.container({}, wire::dictionary, [&](auto& root) {
+            root.unsignedInteger("operation", op);
+            root.entry("query", wire::data);
+            root.word(uint32_t(der.size()));
+            body.insert(body.end(), der.begin(), der.end());
+            while (body.size() % 4) body.push_back(0);
+        });
+        return store.dispatch(body, false);
+    };
+    CHECK(request(1) == sec::response(sec::notFound));
+    query["pdmn"] = {sec::string, sec::bytes("cku")};
+    query["v_Data"] = {sec::data, sec::bytes("fixture")};
+    CHECK(request(0) == sec::response(0));
+    query.erase("v_Data");
+    query.erase("u_CredRef");
+    query["r_Attributes"] = {sec::boolean, sec::bytes("\1")};
+    CHECK(request(1) == sec::response(0, sec::attributes("user", "service", nullptr, "cku")));
+    query["pdmn"] = {sec::string, sec::bytes("ak")};
+    CHECK(request(1) == sec::response(sec::notFound));
+    query["pdmn"] = {sec::string, sec::bytes("akpu")};
+    CHECK(request(1) == sec::response(sec::unimplemented));
+    query.erase("pdmn");
+    query["agrp"] = {sec::string, sec::bytes("other")};
+    CHECK(request(1) == sec::response(sec::parameter));
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (argc == 3 && std::string_view(argv[1]) == "--suspension-receiver") return suspensionReceiver(argv[2]);
     if (argc == 2 && std::string_view(argv[1]) == "--suspension") return bootWorkerLifecycle() || suspensionEvents();
@@ -5114,6 +5155,7 @@ int main(int argc, char **argv) {
         return serviceBootstrapAlias() || bootSendWait(true) || bootSendWait() || bootConnectionBinding() || bootTaskNames() ||
                bootExplicitTaskNames();
     if (argc == 2 && std::string_view(argv[1]) == "--hybrid-notify") return hybridNotificationRight();
+    CHECK(!passwordContext());
     CHECK(!bootClockTests());
     CHECK(!bootWorkerLifecycle());
     CHECK(!suspensionEvents());

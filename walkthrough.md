@@ -6074,3 +6074,7 @@ Built the x64 runtime and passed 1,200 scalar equivalence cases including flags,
 Installed four unencrypted ARM64 packages in an isolated library on 24C69. Musiver 2.0.2 repeatedly trapped at libxpc +0x1b034. A FrontBoard transition carried a nested XPC send-once value and a matching Mach descriptor. Validate descriptor ownership, counts and the nested payload before dispatch, then release unused completion rights with the standard send-once notification. Do not claim an orientation change on a fixed display.
 
 The original 1,224-byte transition now gets a reply. Musiver migrated its databases and then reported a separate SecItem parameter error. The xpcwire, scene and trust_ports executables passed. With client networking, LangEasyLexis 5.11.14 opened the book catalog and X 12.55 reached notification setup. Subway Surf 3.73.1 presented Metal loading frames and was closed at the user's request.
+
+## 2027-01-01 23:14:28 +08:00 — Generic password queries in Application Mode
+
+Musiver supplied an opaque credential context with an ordinary password lookup. Accept the context as query metadata and preserve supported accessibility classes on process-local items. No shared groups, persistent secrets or device authentication are granted. Added tests for lookup, insertion, attributes, class matching and unsupported policies. The trust_ports test passed. Musiver completed the read and insert sequence and then reached a separate failure registering a classic kqueue event.

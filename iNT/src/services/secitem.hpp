@@ -100,9 +100,11 @@ inline Buffer encodeAttributes(const Fields& fields) {
     return result;
 }
 
-inline Buffer attributes(std::string_view account, std::string_view service, const Bytes* secret) {
+inline Buffer attributes(std::string_view account, std::string_view service, const Bytes* secret,
+                         std::string_view accessibility = {}) {
     Fields fields{{"class", {string, bytes("genp")}}, {"acct", {string, bytes(account)}},
                   {"svce", {string, bytes(service)}}};
+    if (!accessibility.empty()) fields.emplace("pdmn", Value{string, bytes(accessibility)});
     if (secret) fields.emplace("v_Data", Value{data, *secret});
     return encodeAttributes(fields);
 }
@@ -133,7 +135,11 @@ inline Buffer response(int status, Bytes value = {}) {
 class Store {
     static constexpr size_t itemLimit = 128, secretLimit = 12000, nameLimit = 1024;
     enum Op { add, copy, update, erase };
-    std::map<std::pair<std::string, std::string>, Buffer> passwords;
+    struct Password {
+        Buffer secret;
+        std::string accessibility;
+    };
+    std::map<std::pair<std::string, std::string>, Password> passwords;
     using KeyLabel = std::array<uint8_t, 20>;
     struct Certificate {
         KeyLabel key;
@@ -279,9 +285,22 @@ class Store {
             !validText(account->body) || !validText(service->body)) return response(parameter);
         const Value* secret = nullptr;
         bool returnData = false, returnAttrs = false;
+        std::string_view accessibility;
         for (const auto& [key, value] : query) {
             if (key == "class" || key == "acct" || key == "svce" ||
                 (key == "nleg" && value.type == boolean)) continue;
+            // Security can attach an opaque LAContext to a plain password
+            // query. It is neither an item attribute nor authorization for
+            // access groups or ACLs, which remain unsupported.
+            if (key == "u_CredRef" && value.type == data && value.body.size() <= inlineLimit) continue;
+            if (key == "pdmn" && value.type == string) {
+                accessibility = text(value.body);
+                // Only unlocked / after-first-unlock classes in the current
+                // unlocked process. No passcode or user-presence claims.
+                if (accessibility != "ak" && accessibility != "ck" &&
+                    accessibility != "aku" && accessibility != "cku") return response(unimplemented);
+                continue;
+            }
             if (key == "v_Data" && op == add && value.type == data) secret = &value;
             else if (key == "r_Data" && op == copy && value.type == boolean) returnData = flag(value);
             else if (key == "r_Attributes" && op == copy && value.type == boolean) returnAttrs = flag(value);
@@ -299,30 +318,32 @@ class Store {
         if (op == add) {
             if (it != passwords.end()) return response(duplicate);
             if (passwords.size() >= itemLimit) return response(full);
-            passwords.emplace(std::move(key), Buffer(secret->body.begin(), secret->body.end()));
+            passwords.emplace(std::move(key), Password{Buffer(secret->body.begin(), secret->body.end()),
+                                                       std::string(accessibility.empty() ? "ak" : accessibility)});
             return response(0);
         }
-        if (it == passwords.end()) return response(notFound);
+        if (it == passwords.end() || (!accessibility.empty() && it->second.accessibility != accessibility))
+            return response(notFound);
         if (op == copy) {
             Buffer result;
-            Bytes value = it->second;
-            if (returnAttrs) result = attributes(it->first.first, it->first.second, returnData ? &value : nullptr);
+            Bytes value = it->second.secret;
+            if (returnAttrs) result = attributes(it->first.first, it->first.second, returnData ? &value : nullptr, it->second.accessibility);
             else if (returnData) append(result, data, value);
             return response(0, result);
         }
         if (op == update) {
             Buffer replacement(secret->body.begin(), secret->body.end());
-            wipe(it->second);
-            it->second = std::move(replacement);
+            wipe(it->second.secret);
+            it->second.secret = std::move(replacement);
         } else {
-            wipe(it->second);
+            wipe(it->second.secret);
             passwords.erase(it);
         }
         return response(0);
     }
 public:
     ~Store() {
-        for (auto& [key, value] : passwords) wipe(value);
+        for (auto& [key, value] : passwords) wipe(value.secret);
         for (auto& [key, value] : privateKeys) wipe(value);
     }
     Buffer dispatch(Bytes payload, bool trace) {
