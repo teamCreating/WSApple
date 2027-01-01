@@ -5824,3 +5824,40 @@ Checked the documented flags, report field and new local links against the repos
 Launchd now shares native integer bodies when the host setting is absent. Verified service launchers also reserve the two peer sections by default. IUWP_BOOT_NATIVE_PRODUCERS=0 restricts sharing to launchd and IUWP_BOOT_NATIVE_BODIES=0 disables all sections even when peers are explicitly requested. Explicit values other than 1 still disable that setting. Preserved the existing signing and handle checks. Pinned peer publication in the A/B harness to keep other experiments on their previous baseline.
 
 Rebuilt the x64 host with the four existing imeCaret warnings. The native sharing fixture passed. Three isolated 14-second Lite starts on fresh 24C69 volumes verified the idroid profile and service registration. With both variables absent, workers reported 38,870 peer reuses. With peers disabled the host and workers reported the root mapping and no peer views. A separate nonzero publication assertion failed because launchd published zero bodies in that interval. Mapping and hit counts were checked separately. With the master switch off and peers explicitly requested, no native mapping was reported. All three runs ended at the configured budget. These checks establish switch behavior only.
+
+## 2026-12-31 22:30:15 +08:00 | Phase 5A Perf 2
+
+Added a single-entry cache owned by the boot child table for repeated small signed service launches. Each launch still opens the mounted file, compares every byte of the selected slice, requires the same immutable trust object and guest path, and checks caller and launch policy afresh. Extensions with external verification inputs, apps, large images and non-service launches bypass reuse. This reduces repeated initialization work without suppressing launches or changing guest crash policy.
+
+Compared this branch with 94d840c in separate x64 release builds on Windows. Each 24C69 run used a fresh copy of the same stopped data volume with 9,357 live owner records rebound, 192 slots, idle exit, clock divisor 3, network off and a 390x844@3 GPU window. Used the first launchd clock and the 64th metric-spawn timestamp, converted from guest ticks. Took the first host sample at or beyond that launch and closed the window about three seconds later. Both runs exited cleanly. This single pair measures early startup only. All 39 ARM64 runtime tests passed on both builds.
+
+A then B reached spawn 64 in 22.946 and 21.041 seconds. The first samples contained 48 and 47 hosts with 4,340.19 and 4,360.06 MiB private commit. Both runs had 45 observed proxy launches among the first 64. Their median check_us fell from 188 to 154 microseconds and the total fell from 8.83 to 7.77 ms. That difference accounts for only about one millisecond. Scheduling variability dominates the overall time comparison.
+
+Ran tests/service_image_cache.cpp with the prepared root and /usr/libexec/xpcproxy. The fixture rejects stale trust and changed content. Five repetitions yielded 25 batches of 128 opens per arm. Median batch time was 128.785 ms for original parse and verification and 126.109 ms with reuse. Smaller trial batches changed direction under different loads. This is a small local saving. The underlying guest service exits still need separate diagnosis.
+
+## 2027-01-01 13:09:10 +08:00 | Phase 5A Perf 2 service opens relative to the firmware mount
+
+The first Perf 2 change reused verification results but still walked the host path from the drive root for each launch. The boot child table now uses the existing MountRoots and Path resolver for launchd services on the firmware mount. The validated host directory handles stay open for the table lifetime. Guest directories and the file are opened afresh relative to the root, with reparse and alias checks on the selected handles. The child still receives the pinned file. Every inspection hit still requires the entire selected image to match under the same trust object and guest path. Application helpers, application containers, extensions and ordinary launches retain their existing paths. No guest executable names select this optimization.
+
+Added a standalone service_image_cache check to the test build. It exercises missing mounts, root changes, replacement of a guest directory, invalid components, aliases and recovery after an alias is removed. The optional signed-image fixture also checks changed bytes and missing trust. Pass a prepared firmware root and a service path to compare the old and new open paths with identical inspection reuse. Across three ABBA cycles of 128 opens per batch, median batch times in ms were 111.44 to 31.78 for xpcproxy, 96.66 to 20.61 for dirs_cleaner and 201.06 to 121.63 for usermanagerd. The 39 ARM64 runtime tests passed on each host.
+
+Compared the previous Perf 2 x64 release host at 8607003 (A) with this branch (B), independently of newer main changes. Used 24C69 and four fresh copies of the same stopped volume, rebinding 9,357 live owner records on each. Kept 192 slots, idle exit, clock divisor 3, network off and a 390x844@3 GPU window. Timed the first launchd clock to metric-spawn 64. Summed open_us for the first 64 launches including 45 proxy launches per run. All runs closed normally and no other iuwp host was observed.
+
+| Run | Seconds to spawn 64 | Open total (ms) | Median open (us) | Sample spawns / live hosts | Private commit (MiB) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| A1 | 19.592 | 144.421 | 2355.5 | 64 / 47 | 4314.74 |
+| B1 | 18.839 | 38.648 | 527.5 | 64 / 48 | 4245.38 |
+| B2 | 19.982 | 34.948 | 524.5 | 65 / 48 | 4383.14 |
+| A2 | 20.159 | 142.178 | 2294.5 | 65 / 48 | 4452.65 |
+
+Mean open time across 64 launches fell from 143.30 to 36.80 ms (74.3%). Mean time to launch 64 fell from 19.876 to 19.410 seconds (2.3%). The open savings explain only part of that difference. Summed create_us rose from 1,921 to 2,013 ms. Two pairs cannot establish a reliable overall speedup. The first host poll at or after the marker averaged 4,383.70 versus 4,314.26 MiB, with varying live counts. These early samples do not measure steady-state memory, first-frame time or input latency.
+
+## 2027-01-01 13:12:21 +08:00 | Integrate Perf 2 service initialization
+
+Integrated Perf 2 (04b74cb) with main at 973feeb. Service launches can reuse the pinned firmware mount and verified image facts. They still reopen guest components and compare the selected executable bytes under the same trust object. Application and extension handling stays on the existing path. Preserved both histories in this log.
+
+Built and linked the merged Windows x64 host and passed all 40 ARM64 runtime tests. The service image fixture passed the mount, replacement, alias and invalid path checks. It also verified the xpcproxy, dirs_cleaner and usermanagerd firmware samples with the changed-content and missing-trust checks. These integration checks did not measure boot performance.
+
+## 2027-01-01 13:13:07 +08:00 | Reconcile local main with the published Perf 2 merge
+
+Integrated the published Perf 2 merge (c8e3a01) with the local main history. Preserved the local scheduling and JIT changes, retained both walkthrough histories, and verified that the integrated service image fixture passed on temporary mounts and three signed firmware samples. The other local commits remain separate from the published Perf 2 merge.
