@@ -343,7 +343,7 @@ class GPU(unittest.TestCase):
         self.assertFalse(upload(retry, continuation, 8192))
         self.assertTrue(command(client, 5, retry, 0, None, 0, 0, 0, None))
 
-    def snapshot_probe(self, name, display):
+    def snapshot_probe(self, name, display, extra_frameworks=()):
         from bridge import build_library, METAL_FLAGS
         from gpu_bundle import build_metal
 
@@ -355,6 +355,7 @@ class GPU(unittest.TestCase):
             build_metal(output_directory=runtime)
             shutil.copyfile(args.runtime / "iUWPUIKit.dylib", runtime / "iUWPUIKit.dylib")
             frameworks = ("Foundation", "Metal", "IOSurface", "CoreFoundation", "CoreVideo")
+            frameworks += extra_frameworks
             inputs = [tests / "gpu/libSystem.tbd", tests / "gpu/objc.tbd",
                       *(tests / "system" / f"{framework}.tbd" for framework in frameworks),
                       *sorted((tests / "gpu/atx").glob("*.tbd"))]
@@ -374,6 +375,13 @@ class GPU(unittest.TestCase):
                           (result.stdout + b"\n".join(diagnostics) + b"\n" + result.stderr[-1000:]).decode(errors="replace"))
             with Image.open(capture) as frame:
                 return result, frame.convert("RGB")
+
+    def test_iosurface_compositor(self):
+        result, frame = self.snapshot_probe("compositor", "48x48", ("QuartzCore",))
+        self.assertIn(b"surface 1170x2097 ", result.stderr)
+        bindings = re.findall(rb"fragment texture index=\d+ format=80 size=1170x2097\b", result.stderr)
+        self.assertGreaterEqual(len(bindings), 2)
+        self.assertEqual(frame.getpixel((24, 24)), (255, 0, 0))
 
     def test_atx_roundtrip(self):
         result, frame = self.snapshot_probe("roundtrip", "320x480")

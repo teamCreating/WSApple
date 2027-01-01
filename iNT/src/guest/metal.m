@@ -2831,8 +2831,8 @@ TRACE_MISSING_SELECTOR
     return result;
 }
 #ifdef IUWP_SYSTEM_GPU
-// The base device has no Apple hardware profile. QuartzCore caches these
-// limits and rejects oversized layers before requesting their Metal views.
+// QuartzCore caches these before creating layer textures. The firmware's
+// default profile can advertise more bindings than the bridge accepts.
 - (UInt)maxTextureWidth2D { return IUWP_GPU_MAX_DIMENSION; }
 - (UInt)maxTextureHeight2D { return IUWP_GPU_MAX_DIMENSION; }
 - (UInt)maxFragmentTextures { return fragmentSlots; }

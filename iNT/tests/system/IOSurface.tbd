@@ -9,7 +9,7 @@ exports:
                _IOSurfaceInitDetachModeCode, _IOSurfaceGetDetachModeCode, _IOSurfaceSetDetachModeCode,
                _IOSurfaceSetYCbCrMatrix, _IOSurfaceGetYCbCrMatrix, _IOSurfaceQueryTransactionList,
                _IOSurfaceSetBulkAttachments2, _IOSurfaceGetBulkAttachments,
-               _IOSurfaceGetBaseAddress, _IOSurfaceLock, _IOSurfaceUnlock,
+               _IOSurfaceGetBaseAddress, _IOSurfaceLock, _IOSurfaceUnlock, _IOSurfaceGetSeed,
                _IOSurfaceGetPlaneCount, _IOSurfaceGetBaseAddressOfPlane, _IOSurfaceGetBytesPerRowOfPlane,
                _IOSurfaceGetWidthOfPlane, _IOSurfaceGetHeightOfPlane, _IOSurfaceGetBytesPerElementOfPlane,
                _IOSurfaceGetSizeOfPlane, _IOSurfaceGetOffsetOfPlane,
@@ -18,5 +18,6 @@ exports:
                _IOSurfaceGetRangeOfComponentOfPlane, _IOSurfaceGetNumberOfComponentsOfPlane,
                _kIOSurfaceAllocSize, _kIOSurfacePlaneInfo, _kIOSurfacePlaneWidth, _kIOSurfacePlaneHeight,
                _kIOSurfacePlaneOffset, _kIOSurfacePlaneSize, _kIOSurfacePlaneBytesPerElement, _kIOSurfacePlaneBytesPerRow,
-               _kIOSurfaceWidth, _kIOSurfaceHeight, _kIOSurfacePixelFormat, _kIOSurfaceBytesPerElement ]
+               _kIOSurfaceWidth, _kIOSurfaceHeight, _kIOSurfacePixelFormat, _kIOSurfaceBytesPerElement,
+               _kIOSurfaceBytesPerRow ]
 ...
