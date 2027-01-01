@@ -1556,6 +1556,7 @@ void pollShared(uint32_t requested = 0) {
                             auto alias = publishedImage && sender && audit.pid > 1 ? queueSurface(shared) : 0;
                             restorePort(alias ? alias : UINT32_MAX);
                             if (trace) std::fprintf(stderr, " ipc=surface size=%u accepted=%d ", length, int(bool(alias)));
+                            if (trace && alias && shared) IOSurfaceStore::tracePixels(*shared);
                             continue;
                         }
                         if ((policy || directory) && (!publishedImage || !sender || audit.pid <= 1)) {

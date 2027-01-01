@@ -2796,6 +2796,13 @@ public:
             environment.push_back(0);
         }
 
+        if (trace) {
+            wchar_t value[2]{};
+            if (GetEnvironmentVariableW(L"IUWP_TRACE_SURFACE_PIXELS", value, 2) == 1 && value[0] == L'1') {
+                environment += L"IUWP_TRACE_SURFACE_PIXELS=1";
+                environment.push_back(0);
+            }
+        }
         // Keep guest PC sampling out of the low-rate mode.
         if ((trace || bootMetrics()) && !application) {
             if (bootMetrics()) {

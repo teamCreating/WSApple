@@ -5963,3 +5963,9 @@ WebContent 227 accepted Safari and GPU semaphores at workers/227.stderr.log line
 Compared the shared state word at +0x18 with iDroid f8799cc5 kernel/iosurface.cpp. The old host failed the new category-1 assertion (build/red.log). Track two 32-bit use counts per task, update the shared pair atomically, ignore unowned decrements and return outstanding uses on final release. A retained mapping tests cleanup across both tasks.
 
 Replayed the sf11 WebKit page dimensions (1170 x 2097, stride 4736) through the Mach surface path for BGRA and w30r. Checked both edges and padding of every row in the forwarded view after producer and receiver release. trust_ports and --service-bootstrap passed, with a repeat taking 6.03 seconds. In sf11, compositor worker 30 accepted the 9977856-byte descriptors at lines 197192 and 219130. The relevant use traps only show category 0, so category isolation alone does not explain the blank page.
+
+## 2027-01-01 16:16:57 +08:00 — Trace shared surface pixel variation on receipt and use
+
+For traced Lite workers, set IUWP_TRACE_SURFACE_PIXELS=1 on the host to compare CPU-visible pixels on Mach receipt and use-count acquisition. Correlate surface-owner and layout across workers. pixel-diff counts active pixels unlike the first pixel, excluding row padding. Zero means uniform, not necessarily white. Locked or GPU-dirty mappings report unavailable. Sampling never requests readback or takes the writer lock, so concurrent writes can affect the result.
+
+Rebuilt the x64 host and ran trust_ports plus --service-bootstrap. Both formats reported the expected 2452321 differences on both descriptors. Tests also cover uniform rows with padding, the last pixel alone, and a locked backing. Repeating --service-bootstrap without the flag took 6.05 seconds and emitted no pixel counts. No new System Mode boot was performed. Synthetic content verifies the measurement and transport only.

@@ -3278,7 +3278,10 @@ static int bootSurfacePorts(auto& tx, auto& rx, uint32_t inbox, auto receive, ui
                             big, 0, 19 << 16, big, 0, 19 << 16, big, 0, 17 << 16};
     CHECK(tx.send(excess) == 0x1000000e);
     const uint32_t pair[]{0x80000013, 52, tx.dest, 0, 0, 101, 2, big, 0, 19 << 16, big, 0, 17 << 16};
+    const bool previousTrace = rx.ports.trace;
+    rx.ports.trace = true;
     CHECK(!tx.send(pair) && !receive(inbox) && msg[1] == 52 && msg[7] && msg[10]);
+    rx.ports.trace = previousTrace;
     auto first = msg[7], second = msg[10];
     take[4] = first;
     CHECK(!rpc(rx, target, take) && msg[1] == 340 && msg[16] && msg[24] == stride);
@@ -3292,6 +3295,11 @@ static int bootSurfacePorts(auto& tx, auto& rx, uint32_t inbox, auto receive, ui
     CHECK(length == 9977856);
     auto finalView = supervisor.mapping(base, length);
     CHECK(finalView);
+    const auto backing = iuwp::IOSurfaceStore::imported(finalView, length);
+    CHECK(backing && iuwp::IOSurfaceStore::differingPixels(*backing) == width * (height - 1) + 1);
+    CHECK(!rx.trap(M_iokit_user_client_trap, {target, 2, imported}));
+    CHECK(!iuwp::IOSurfaceStore::differingPixels(*backing));
+    CHECK(!rx.trap(M_iokit_user_client_trap, {target, 3, imported}));
     CHECK(!rx.trap(M_iokit_user_client_trap, {target, 5, imported}));
     CHECK(!rx.trap(M__kernelrpc_mach_port_deallocate_trap, {rx.task, first}));
     CHECK(!rx.trap(M__kernelrpc_mach_port_deallocate_trap, {rx.task, second}));
@@ -3302,6 +3310,11 @@ static int bootSurfacePorts(auto& tx, auto& rx, uint32_t inbox, auto receive, ui
         CHECK(row[0] == (0xff000000u | y) && row[width - 1] == (row[0] ^ 0x00ffffffu));
         CHECK(!row[width]);
     }
+    auto uniform = static_cast<uint32_t*>(finalView.get()) + 2 * 0x4000 / sizeof(uint32_t);
+    for (uint32_t y = 0; y < height; ++y) std::fill_n(uniform + y * (stride / 4), width, 0xffffffffu);
+    CHECK(iuwp::IOSurfaceStore::differingPixels(*backing) == 0);
+    uniform[(height - 1) * (stride / 4) + width - 1] = 0;
+    CHECK(iuwp::IOSurfaceStore::differingPixels(*backing) == 1);
     return 0;
 }
 

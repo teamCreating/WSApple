@@ -5,6 +5,7 @@
 #include <array>
 #include <atomic>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <map>
 #include <memory>
@@ -447,6 +448,39 @@ public:
     static std::shared_ptr<Shared> imported(std::shared_ptr<void> view, uint32_t length) {
         if (!checked(view, length)) return {};
         return std::make_shared<Shared>(Shared{std::move(view), 0, length});
+    }
+    // Diagnostic only. Never take the guest's surface lock or trigger a GPU
+    // download. Unlocked writers may still change pixels during this sample.
+    static std::optional<uint32_t> differingPixels(const Shared& s) {
+        if (!checked(s.view, s.length)) return {};
+        auto h = static_cast<Header*>(s.view.get());
+        auto unavailable = [&] { return InterlockedCompareExchange(&h->lock, 0, 0) || h->gpuDirty; };
+        if (unavailable()) return {};
+        const auto& p = h->layout;
+        const auto first = static_cast<const uint8_t*>(s.view.get()) + 2 * page + p.offset;
+        uint32_t different = 0;
+        for (uint32_t y = 0; y < p.height; ++y) {
+            const auto row = first + y * p.stride;
+            for (uint32_t x = 0; x < p.width; ++x)
+                different += std::memcmp(first, row + x * p.bytesPerElement, p.bytesPerElement) != 0;
+        }
+        if (unavailable()) return {};
+        return different;
+    }
+    static void tracePixels(const Shared& s) {
+        static const bool enabled = [] {
+            char value[2]{};
+            return GetEnvironmentVariableA("IUWP_TRACE_SURFACE_PIXELS", value, 2) == 1 && value[0] == '1';
+        }();
+        if (!enabled) return;
+        const auto h = checked(s.view, s.length);
+        if (!h) return;
+        const auto& p = h->layout;
+        const auto count = differingPixels(s);
+        std::fprintf(stderr, " surface-owner=%u/%llu layout=%ux%u/%u format=%08x ",
+                     h->creator, static_cast<unsigned long long>(h->serial), p.width, p.height, p.stride, p.format);
+        if (count) std::fprintf(stderr, "pixel-diff=%u ", *count);
+        else std::fprintf(stderr, "pixel-diff=unavailable ");
     }
     uint32_t fromPort(auto& guest, const std::shared_ptr<Shared>& shared, Output& out) {
         if constexpr (!maps<decltype(guest)>) return unsupported;

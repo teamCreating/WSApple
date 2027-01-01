@@ -3386,7 +3386,11 @@ public:
             auto it = ioObjects.find(uint32_t(a[0]));
             if (it == ioObjects.end() || !kernelSends.contains(it->first) || !isSurfaceClient(it->second))
                 return IOSurfaceStore::unsupported;
-            return surfaces.trap(memory, uint32_t(a[1]), uint32_t(a[2]), a[3], a[4]);
+            auto kr = surfaces.trap(memory, uint32_t(a[1]), uint32_t(a[2]), a[3], a[4]);
+            if (trace && !kr && !a[1]) {
+                if (auto surface = surfaces.share(uint32_t(a[2]))) IOSurfaceStore::tracePixels(*surface);
+            }
+            return kr;
         }
         case M_task_self_trap: return copySendRight(kTaskName);
         case M_mk_timer_create_trap: {
