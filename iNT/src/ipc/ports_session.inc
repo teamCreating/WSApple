@@ -844,7 +844,7 @@ std::optional<uint32_t> sendShared(Guest& guest, idroid::ipc::MsgArgs m, std::op
                 // Transporting a live alias requires a shared section at
                 // both endpoints. A copied payload would lose coherence.
                 if (!entry.shared.empty() && !entry.sessionAddress) return sendInvalidMemory;
-                if (entry.surface && (!systemTransport() || !publishedImage || !entry.surface->address))
+                if (entry.surface && (!systemTransport() || !publishedImage))
                     return rejected("surface");
                 const bool named = entry.purge && entry.purge->prefix;
                 auto length = uint32_t(entry.size() + (named || entry.dataOffset ? kPage : 0));
@@ -856,7 +856,10 @@ std::optional<uint32_t> sendShared(Guest& guest, idroid::ipc::MsgArgs m, std::op
                     snapshots.push_back(entry.policy.state);
                 } else if (entry.surface) {
                     temporary = entry.surface->address;
-                    snapshots.push_back(entry.surface->view);
+                    auto backing = temporary ? entry.surface->view :
+                        session.stageSurface(entry.surface->view, length, temporary);
+                    if (!backing) return rejected("surface-lease");
+                    snapshots.push_back(std::move(backing));
                 } else if (temporary) {
                     snapshots.push_back(entry.fileTransport ? entry.fileTransport : entry.shared.front());
                 } else {

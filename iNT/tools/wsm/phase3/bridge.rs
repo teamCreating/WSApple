@@ -233,6 +233,24 @@ pub extern "C" fn phase3_boot_semaphore_v1(task: &Task, addr: u64) -> *mut u8 {
         .map_or(std::ptr::null_mut(), |mapping| mapping.page_ptr(0))
 }
 
+/// Stage a received surface for another send without changing its lease.
+///
+/// # Safety
+/// The caller must retain the lease returned by phase3_section during this call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn phase3_stage_surface_v1(
+    task: &mut Task, lease: *const SharedMapping, len: u32,
+) -> u64 {
+    if lease.is_null() || len == 0 || len > 16 << 20 ||
+        !(len as u64).is_multiple_of(GUEST_PAGE_SIZE) {
+        return 0;
+    }
+    unsafe { Arc::increment_strong_count(lease) };
+    let mapping = unsafe { Arc::from_raw(lease) };
+    if mapping.len() != len as usize { return 0; }
+    task.1.import_shared(mapping).unwrap_or(0)
+}
+
 /// Duplicate a complete outgoing live section for a registered spawn port.
 /// The host owns the returned handle. The transport VM retains its mapping.
 #[unsafe(no_mangle)]

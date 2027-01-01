@@ -582,6 +582,17 @@ public:
         if (!view) return {};
         return {view, SectionRelease{releaseSection, module, lease ? nullptr : task, view, addr, length, lease, dataOffset}};
     }
+    // Guest views can outlive a session. Keep their lease independent
+    // and stage an additional VM reference only for the pending send.
+    std::shared_ptr<void> stageSurface(const std::shared_ptr<void>& view, uint32_t length, uint64_t& addr) {
+        auto origin = std::get_deleter<SectionRelease>(view);
+        if (!task || !origin || !origin->lease || origin->start != view.get() ||
+            origin->length != length || origin->release != releaseSection) return {};
+        using Stage = uint64_t(*)(void*, const void*, uint32_t);
+        static auto stage = std::bit_cast<Stage>(GetProcAddress(bootBridge(), "phase3_stage_surface_v1"));
+        if (!stage || !(addr = stage(task, origin->lease, length))) return {};
+        return {view.get(), SectionRelease{releaseSection, module, task, view.get(), addr, length, nullptr, 0}};
+    }
     bool canCloneSection() const { return task && cloneSection; }
     IpcHandle duplicateSection(uint64_t address, uint32_t length) const {
         return IpcHandle(canCloneSection() ? cloneSection(task, address, length) : nullptr);

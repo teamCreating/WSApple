@@ -5927,3 +5927,9 @@ Promote the local semaphore on first export to a private shared page. Migrate pa
 All 55 Rust bridge tests passed. Both trust_ports and --service-bootstrap passed with the paired x64 bridge. The new test covers a rejected double move, an already parked waiter, bidirectional permits, signal-all, last-right transfer and destruction while a waiter holds the object.
 
 The sf7 trace boot reused a private clone of the Lite stock volume with networking off, divisor 4 and 192 slots. Verified serviceProfile=idroid, windowPaint and exit 0. MobileSafari processes 287, 328 and 360 started WebContent but received SIGKILL before the address field appeared. Retesting with divisor 10 on the same volume.
+
+## 2027-01-01 15:13:44 +08:00 — Forward received IOSurface leases through the WebKit content process
+
+The sf8 offline boot (divisor 10, serviceProfile=idroid, exit 0) reached the tab overview, Safari start page and address keyboard. MobileSafari 190 and GPU 246 passed semaphores to WebContent 244, which successfully signalled them. After accepting two 9,469,952-byte GPU surfaces it hit reason=surface on a 1,676-byte MOVE_SEND to Safari and trapped in JavaScriptCore+0xaec67c.
+
+Stage an additional reference to the original received section for the lifetime of a pending surface send. The guest mapping retains its own independent lease. Validate the source, length and bridge before staging. The third-task test now receives the relayed surface at the supervisor port and observes writes from both endpoints for both tested pixel formats. Both native port suites and all 55 bridge tests passed.

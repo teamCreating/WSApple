@@ -3054,7 +3054,8 @@ static int bootTaskNames() {
 
 // Exercise the stock IOSurfaceCreateMachPort / IOSurfaceLookupFromMachPort ABI
 // through the two published boot services below, including the private WSM hop.
-static int bootSurfacePorts(auto& tx, auto& rx, uint32_t inbox, auto receive, uint32_t format) {
+static int bootSurfacePorts(auto& tx, auto& rx, uint32_t inbox, auto receive, uint32_t format,
+                            iuwp::SessionIpc& supervisor, uint32_t service) {
     using namespace idroid::ipc;
     auto rpc = [](auto& endpoint, uint32_t dest, std::span<const uint32_t> body,
                   uint32_t method = MIG_io_connect_method, uint32_t capacity = sizeof(Guest::words)) {
@@ -3184,7 +3185,24 @@ static int bootSurfacePorts(auto& tx, auto& rx, uint32_t inbox, auto receive, ui
     CHECK(!rpc(rx, target, take) && descriptor(msg) && !std::memcmp(saved, msg + 10, sizeof saved));
     CHECK(!rpc(rx, target, lookup) && descriptor(msg) && !std::memcmp(saved, msg + 10, sizeof saved));
 
-    CHECK(rx.sendName(name, 19) == MACH_SEND_INVALID_RIGHT);
+    // GPU -> content -> compositor. The third task must observe later
+    // pixel changes, even after the relay has retired its staging address.
+    const uint32_t relay[]{0x80000013, 40, rx.ports.kernel.bootstrapPort, 0, 0, 101, 1, name, 0, 19 << 16};
+    CHECK(!rx.send(relay));
+    std::vector<uint8_t> forwarded(128), attributes;
+    CHECK(!supervisor.pollQueued(service, forwarded, attributes) && forwarded.size() == 44);
+    uint64_t base;
+    uint32_t length;
+    std::memcpy(&base, forwarded.data() + 28, sizeof base);
+    std::memcpy(&length, forwarded.data() + 40, sizeof length);
+    CHECK(base && length == 3 * 0x4000);
+    auto third = supervisor.mapping(base, length);
+    CHECK(third);
+    auto visible = static_cast<uint32_t*>(third.get()) + 2 * 0x4000 / sizeof(uint32_t);
+    CHECK(visible[0] == from[0]);
+    to[0] = 0xff018293;
+    CHECK(visible[0] == to[0] && from[0] == to[0]);
+    to[0] = 0xff998877;
     CHECK(!tx.trap(M__kernelrpc_mach_port_deallocate_trap, {tx.task, port}));
     CHECK(!tx.trap(M_iokit_user_client_trap, {source, 5, id}) && tx.guest.sessionViews.empty());
     CHECK(!rx.trap(M__kernelrpc_mach_port_deallocate_trap, {rx.task, name}));
@@ -4166,7 +4184,7 @@ static int bootExplicitTaskNames() {
         const uint32_t forged[]{0x80000013, 44, tx.dest, 0, 0, 105, 1, 0, 0, 0x01440100, 0};
         CHECK(!tx.send(forged) && !receive(inbox) && msg[1] == 44 && (msg[9] >> 16) == 0x100);
         for (auto format : {0x42475241u, 0x77333072u})
-            CHECK(!bootSurfacePorts(tx, rx, inbox, receive, format));
+            CHECK(!bootSurfacePorts(tx, rx, inbox, receive, format, supervisor, service));
         std::puts("QuartzCore IOSurface commits resumed the waiting thread once per 28-byte reply");
         // A 24C69 fence transaction carries a physical COPY_SEND array, then
         // a separate virtual-copy buffer. Both offsets are sender addresses.
