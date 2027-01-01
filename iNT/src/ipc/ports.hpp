@@ -2038,7 +2038,29 @@ class Ports {
                 }
                 return KernelMessages::response(m, -303);
             };
+            auto readSelf = [&]() {
+                if (request.size() != 48 || (m.bits & complexMessage) ||
+                    field<uint32_t>(request.data() + 24) || field<uint32_t>(request.data() + 28) != 1)
+                    return KernelMessages::response(m, -304);
+                auto address = field<uint64_t>(request.data() + 32);
+                auto length = field<uint64_t>(request.data() + 40);
+                if (!length) return KernelMessages::response(m, invalidArgument);
+                // A reply that cannot fit even an empty queue must not be
+                // parked indefinitely. Charge the snapshot until copyout.
+                if (length > maxQueuedBytes - 56) return KernelMessages::response(m, shortage);
+                std::vector<uint8_t> snapshot(length);
+                if (!guest.copyIn(address, snapshot.data(), snapshot.size()))
+                    return KernelMessages::response(m, invalidAddress);
+                uint32_t words[]{0x80001200, 56, 0, m.local, 0, m.id + 100, 1,
+                                 uint32_t(address), uint32_t(address >> 32), 0x01000101,
+                                 uint32_t(length), 0, 1, uint32_t(length)};
+                std::vector<uint8_t> replyBytes(sizeof words);
+                std::memcpy(replyBytes.data(), words, sizeof words);
+                outOfLine = std::move(snapshot);
+                return replyBytes;
+            };
             auto bytes = identityToken && m.remote == identityToken ? identityReply(m, request) :
+                (m.remote == idroid::ipc::kTaskName && m.id == idroid::gen::MIG_mach_vm_read) ? readSelf() :
                 (m.id == idroid::gen::MIG_thread_get_exception_ports_from_user ||
                  m.id == idroid::gen::MIG_thread_set_exception_ports) ? threadExceptions() :
                 m.id == idroid::gen::MIG_thread_get_state_to_user ? getThreadState() :

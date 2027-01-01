@@ -95,6 +95,21 @@ int main(void) {
         if (!footprint || footprint > rss || rss > size || rss % 16384) return 26;
         if (cap == 93 && (!vm[51] || !(vm[94] | vm[95]))) return 27;
     }
+    // mach_vm_read returns an independent mapping, even for an unaligned source.
+    word source = (word)&relocated[1];
+    relocated[1] = 123;
+    message[8] = source;
+    message[9] = source >> 32;
+    message[10] = 4;
+    message[11] = 0;
+    if (query(message, 0, task, port, 4804, 48, 0) || message[1] != 56 ||
+        message[6] != 1 || message[10] != 4 || message[13] != 4) return 28;
+    word snapshot = message[7] | ((word)message[8] << 32);
+    relocated[1] = 456;
+    if (!snapshot || *(volatile u32*)snapshot != 123 || call(-12, task, snapshot, 4, 0, 0, 0)) return 29;
+    message[8] = message[9] = message[11] = 0;
+    message[10] = 4;
+    if (query(message, 0, task, port, 4804, 48, 0) || message[8] != 1) return 30;
     if (output(1, "end: reached\n", 13) != 13) return 18;
     return 0;
 }

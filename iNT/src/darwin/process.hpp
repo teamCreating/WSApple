@@ -524,6 +524,10 @@ class Process {
         for (; begin != end; ++begin) begin->second.reservedOnly = false;
     }
 
+    void reserveSparse(uint64_t base, uint64_t size) {
+        coldAnonymous.emplace(base, base + size);
+        occupy(base, base + size);
+    }
     // Ordinary faults commit a single page. A protection change can cover
     // a whole cold run, stopping at the next resident page or reservation end.
     uint64_t faultAnonymous(uint64_t base, uint64_t limit = kPage) {
@@ -3830,6 +3834,18 @@ class Process {
         auto size = round_up(length);
         constexpr uint32_t permanent = 0x80; // XNU vm_statistics.h
         if ((flags & permanent) && (flags & purgeable)) return krArgument;
+        // Like private anonymous mmap, large anywhere mappings reserve VA
+        // first and charge the existing private budget on each page fault.
+        if (size > maxMapped && initial.empty() && memory.canPageIn() && prot == 3 &&
+            maximum == 3 && (flags & 0x00ffffffu) == 1) {
+            if (mask >= guest_hi()) return krSpace;
+            auto alignment = std::max(kPage, std::bit_ceil(mask + 1));
+            auto base = freeRange(size, address, alignment, true, true);
+            if (!base) return krSpace;
+            reserveSparse(base, size);
+            address = base;
+            return krSuccess;
+        }
         if ((flags & permanent) && (flags & overwrite) && cache && range_in_guest(address, size) &&
             cache->overlaps(address, size)) {
             if (flags & ~(0xff000000u | permanent | overwrite)) return krArgument;
@@ -4437,8 +4453,7 @@ class Process {
         auto base = fixed ? a[0] : freeRange(size, a[0], kPage, !file, sparse);
         if (!base) return {ENOMEM_, true};
         if (sparse) {
-            coldAnonymous.emplace(base, base + size);
-            occupy(base, base + size);
+            reserveSparse(base, size);
             return {base};
         }
         const bool lazy = resilient && !noCache && files.readOnlyMount(a[4]) && memory.canPageIn();
