@@ -85,7 +85,7 @@ private:
         uint32_t refs = 1, pending = 0;
         uint32_t localTarget = 0;
         uint32_t localUses[2]{};
-        bool locked = false;
+        bool locked = false, writer = false;
         LONG privatePurgeability = 0;
         std::unique_ptr<IOSurfaceValues> privateValues;
         std::shared_ptr<Shared> shared;
@@ -112,6 +112,7 @@ private:
         void unlock() {
             if (locked && shared) InterlockedExchange(&header()->lock, 0);
             locked = false;
+            writer = false;
         }
         // The state page is shared across tasks, but a task can only drop
         // uses it acquired. Keep both categories coherent for 64-bit readers.
@@ -479,6 +480,25 @@ public:
         auto it = entries.find(n);
         return it != entries.end() && it->second.held() ? it->second.shared : nullptr;
     }
+    // Selector 35 publishes the backing to a different task. Unlike a Metal
+    // binding, that task may consume the mapped bytes directly. Keep the GPU
+    // resource live and synchronize only at the producer's handoff.
+    uint32_t publish(uint32_t n, std::shared_ptr<Shared>& out) const {
+        auto backing = share(n);
+        if (!backing) return missing;
+        if (graphics || surfaceSync) {
+            const auto& e = entries.at(n);
+            if (e.locked) {
+                // A producer may publish while retaining its CPU write lock.
+                if (e.writer && !transfer(*e.header(), true)) return busy;
+            } else {
+                SurfaceLock lock(*backing);
+                if (!lock.h || !transfer(*lock.h, false)) return busy;
+            }
+        }
+        out = std::move(backing);
+        return 0;
+    }
     static std::shared_ptr<Shared> imported(std::shared_ptr<void> view, uint32_t length) {
         if (!checked(view, length)) return {};
         return std::make_shared<Shared>(Shared{std::move(view), 0, length});
@@ -841,6 +861,7 @@ public:
             }
             if (index == 3 && !(options & 1) && !transfer(e, true)) return busy;
             put(state, 12, seed);
+            if (index == 2) e.writer = !(options & 1);
             if (index == 3) e.unlock();
             return 0;
         }

@@ -305,8 +305,9 @@ public:
             }
             // IOSurfaceClientCreateMachPortWithOptions
             if (q.scalars[1]) return response(m, int32_t(IOSurfaceStore::unsupported));
-            auto surface = surfaces.share(uint32_t(q.scalars[0]));
-            if (!surface) return response(m, int32_t(IOSurfaceStore::missing));
+            std::shared_ptr<IOSurfaceStore::Shared> surface;
+            if (auto code = surfaces.publish(uint32_t(q.scalars[0]), surface))
+                return response(m, int32_t(code));
             auto name = guest.createSurfacePort(surface);
             if (!name) return response(m, int32_t(IOSurfaceStore::noMemory));
             return response(m, 0, ioScalarOutput(std::array<uint64_t, 1>{name}));
