@@ -131,7 +131,7 @@ public sealed partial class MainWindow
             { Message(resources.GetString("UpdateError") + " " + ex.Message, InfoBarSeverity.Error); }
             finally { Cancel.Content = original; }
         }, preserveNotice: automatic);
-        if (restart) Close();
+        if (restart) window.Close();
     }
 
     void OpenReleases(object sender, RoutedEventArgs e) => Browse(Support.Releases);
@@ -152,7 +152,7 @@ public sealed partial class MainWindow
         if (await dialog.ShowAsync() != ContentDialogResult.Primary) return;
         var picker = new FileSavePicker { SuggestedFileName = $"WSUAP-{DateTime.Now:yyyyMMdd-HHmmss}" };
         picker.FileTypeChoices.Add("ZIP", new[] { ".zip" });
-        WinRT.Interop.InitializeWithWindow.Initialize(picker, WinRT.Interop.WindowNative.GetWindowHandle(this));
+        WinRT.Interop.InitializeWithWindow.Initialize(picker, WinRT.Interop.WindowNative.GetWindowHandle(window));
         var file = await picker.PickSaveFileAsync();
         if (file == null) return;
         ShowProgress("Exporting");

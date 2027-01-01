@@ -3,11 +3,11 @@ namespace Launcher;
 
 public partial class App : Application
 {
-    Window? window;
+    MainWindow? view;
     public App() => InitializeComponent();
     protected override void OnLaunched(LaunchActivatedEventArgs args)
     {
-        window = new MainWindow();
-        window.Activate();
+        view = new MainWindow();
+        view.StartShell();
     }
 }

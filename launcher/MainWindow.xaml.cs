@@ -7,7 +7,7 @@ using static Launcher.Runtime;
 
 namespace Launcher;
 
-public sealed partial class MainWindow : Window
+public sealed partial class MainWindow : UserControl
 {
     string library = "", system = "", image = "";
     string storage = State;
@@ -20,40 +20,15 @@ public sealed partial class MainWindow : Window
     public MainWindow()
     {
         InitializeComponent();
-        Activated += RefreshAfterWsm;
-        Closed += (_, _) => lifetime.Cancel();
+        window.Closed += (_, _) => lifetime.Cancel();
         elapsedTimer.Tick += (_, _) => Elapsed.Text = elapsed.Elapsed.ToString(elapsed.Elapsed.TotalHours >= 1
             ? @"h\:mm\:ss" : @"mm\:ss");
         InitializeLogos();
-        SystemBackdrop = new Microsoft.UI.Xaml.Media.MicaBackdrop();
-        AppWindow.Closing += (_, e) => {
+        window.AppWindow.Closing += (_, e) => {
             if (!busy) return;
             e.Cancel = true;
             Message("请等待当前操作完成，下载可以暂停。");
         };
-    }
-
-    void ResizeLayout(object sender, SizeChangedEventArgs e)
-    {
-        var width = e.NewSize.Width;
-        bool compact = width <= 640, wide = width >= 1008;
-        double inset = compact ? 16 : 32;
-        double side = Math.Max(inset, Math.Floor((width - 1024) / 2));
-        Body.Padding = new Thickness(side, inset, side, inset);
-        Brand.Width = Brand.Height = compact ? 64 : 96;
-        DownloadActions.Orientation = width < 400 ? Orientation.Vertical : Orientation.Horizontal;
-        MacActions.Orientation = MacCommands.Orientation = compact ? Orientation.Vertical : Orientation.Horizontal;
-        foreach (var grid in new[] { Steps, ModeGrid, Tools })
-        {
-            bool across = grid == Tools ? !compact : wide;
-            grid.ColumnSpacing = across ? 16 : 0;
-            grid.RowSpacing = across ? 0 : 12;
-            if (grid != Tools)
-                grid.ColumnDefinitions[1].Width = across ? new GridLength(1, GridUnitType.Star) : new GridLength(0);
-            var second = (FrameworkElement)grid.Children[1];
-            Grid.SetColumn(second, across ? 1 : 0);
-            Grid.SetRow(second, across ? 0 : 1);
-        }
     }
 
     void InitializeLogos()
@@ -74,7 +49,7 @@ public sealed partial class MainWindow : Window
             void ApplyLogo()
             {
                 Brand.Source = bitmap;
-                AppWindow.SetIcon(Path.Combine(assets, id + ".ico"));
+                window.AppWindow.SetIcon(Path.Combine(assets, id + ".ico"));
                 Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(Brand, "WSUAP · " + name);
             }
             if (Brand.Source == null || selected == id) ApplyLogo();
@@ -166,8 +141,9 @@ public sealed partial class MainWindow : Window
         Record($"Starting {operation}");
         operationId++;
         busy = true;
-        Platforms.IsEnabled = MacPage.IsHitTestVisible = InstallUpdate.IsEnabled = false;
-        Setup.IsHitTestVisible = Modes.IsHitTestVisible = Apps.IsHitTestVisible = Settings.IsEnabled = false;
+        InstallUpdate.IsEnabled = false;
+        Setup.IsHitTestVisible = Modes.IsHitTestVisible = Apps.IsHitTestVisible = false;
+        SyncShell();
         if (!preserveNotice) Message("");
         try { await action(); }
         catch (OperationCanceledException) when (download?.IsCancellationRequested == true)
@@ -181,29 +157,12 @@ public sealed partial class MainWindow : Window
             elapsedTimer.Stop();
             progressStage = null;
             Setup.IsHitTestVisible = Modes.IsHitTestVisible = Apps.IsHitTestVisible = true;
-            Settings.IsEnabled = !booting;
+
             busy = false;
-            Platforms.IsEnabled = profileReady;
-            MacPage.IsHitTestVisible = InstallUpdate.IsEnabled = true;
+            SyncShell();
+            InstallUpdate.IsEnabled = true;
             PromptWhenReady();
         }
-    }
-
-    void ShowPage(StackPanel page)
-    {
-        iosPage = page;
-        Record($"Page: {page.Name}");
-        Scroller.ChangeView(null, 0, null, true);
-        foreach (var panel in new[] { Setup, Modes, Apps })
-            panel.Visibility = panel == page ? Visibility.Visible : Visibility.Collapsed;
-        Settings.Visibility = page == Setup ? Visibility.Collapsed : Visibility.Visible;
-        Back.Visibility = system.Length == 0 || page == Modes ? Visibility.Collapsed : Visibility.Visible;
-        Heading.Text = page == Apps ? "应用库" : page == Modes ? "选择启动模式"
-            : system.Length == 0 ? "准备 iOS 运行环境" : "系统设置";
-        Summary.Text = page == Apps ? "管理已安装的 iOS 应用。"
-            : page == Modes ? "启动 iOS 系统，或直接运行单个应用。"
-            : "首次使用请先安装固件。已有系统目录可以直接导入。";
-        Message("");
     }
 
     void Ready(object sender, RoutedEventArgs e)
@@ -219,7 +178,8 @@ public sealed partial class MainWindow : Window
     {
         await LoadSettings();
         LoadDeveloperSettings();
-        profileReady = Platforms.IsEnabled = true;
+        profileReady = true;
+        SyncShell();
         PromptWhenReady();
         if (Environment.GetEnvironmentVariable("WSUAP_UPDATE_FAILED") is string folder)
         {
@@ -236,15 +196,15 @@ public sealed partial class MainWindow : Window
         LibraryPath.Text = library;
         var current = Directory.Exists(Destination) && !File.Exists(Runtime.Settings)
             ? Destination : folders.Sysroot;
-        if (string.IsNullOrEmpty(current)) ShowPage(Setup);
+        if (string.IsNullOrEmpty(current)) ShowPage(Welcome);
         else
         {
-            try { await Use(current); }
+            try { await Use(current, initial: true); }
             catch { ShowPage(Setup); throw; }
         }
     });
 
-    async Task Use(string path)
+    async Task Use(string path, bool initial = false)
     {
         ShowProgress("ImageVerify");
         await Check(path);
@@ -259,23 +219,14 @@ public sealed partial class MainWindow : Window
         Boot.IsEnabled = canBoot && !booting;
         BootState.Visibility = canBoot ? Visibility.Collapsed : Visibility.Visible;
         BootState.Text = "此目录缺少启动资源。请从系统设置安装完整固件，或使用应用模式。";
-        ShowPage(Modes);
-    }
-
-    void Configure(object sender, RoutedEventArgs e)
-    {
-        if (!busy && !booting) ShowPage(Setup);
-    }
-    void Home(object sender, RoutedEventArgs e)
-    {
-        if (!busy) ShowPage(Modes);
+        ShowPage(initial ? Welcome : Modes);
     }
 
     async Task<string?> Pick(string extension)
     {
         var picker = new FileOpenPicker();
         picker.FileTypeFilter.Add(extension);
-        WinRT.Interop.InitializeWithWindow.Initialize(picker, WinRT.Interop.WindowNative.GetWindowHandle(this));
+        WinRT.Interop.InitializeWithWindow.Initialize(picker, WinRT.Interop.WindowNative.GetWindowHandle(window));
         return (await picker.PickSingleFileAsync())?.Path;
     }
 
@@ -283,7 +234,7 @@ public sealed partial class MainWindow : Window
     {
         var picker = new FolderPicker();
         picker.FileTypeFilter.Add("*");
-        WinRT.Interop.InitializeWithWindow.Initialize(picker, WinRT.Interop.WindowNative.GetWindowHandle(this));
+        WinRT.Interop.InitializeWithWindow.Initialize(picker, WinRT.Interop.WindowNative.GetWindowHandle(window));
         return (await picker.PickSingleFolderAsync())?.Path;
     }
 
@@ -299,7 +250,9 @@ public sealed partial class MainWindow : Window
         Target.Text = storage;
     }
 
-    async void PickSystem(object sender, RoutedEventArgs e) => await Work(async () => {
+    async void PickSystem(object sender, RoutedEventArgs e) => await ChooseSystem();
+
+    Task ChooseSystem() => Work(async () => {
         if (await Folder() is string path) await Use(path);
     });
 
@@ -311,7 +264,9 @@ public sealed partial class MainWindow : Window
         Install.IsEnabled = true;
     }
 
-    async void PickImage(object sender, RoutedEventArgs e) => await Work(async () => {
+    async void PickImage(object sender, RoutedEventArgs e) => await ChooseImage();
+
+    Task ChooseImage() => Work(async () => {
         if (await Pick(".ipsw") is string path) SelectImage(path);
     });
 
@@ -356,7 +311,7 @@ public sealed partial class MainWindow : Window
             : resources.GetString("BootDefaultHint");
         DeveloperNetwork.Text = string.Format(resources.GetString("DevAccess"),
             resources.GetString("Dev_" + developer.SystemNetwork), resources.GetString("Dev_" + developer.AppNetwork));
-        DeveloperBadge.Visibility = developer.Enabled && Platforms.SelectedItem != MacTab ? Visibility.Visible : Visibility.Collapsed;
+        DeveloperBadge.Visibility = developer.Enabled ? Visibility.Visible : Visibility.Collapsed;
         CompatibilityClock.Visibility = developer.Enabled ? Visibility.Collapsed : Visibility.Visible;
     }
 
@@ -388,7 +343,8 @@ public sealed partial class MainWindow : Window
         if (booting || busy) return;
         Record($"Starting system: {developer.EffectiveProfile}");
         booting = true;
-        Boot.IsEnabled = CompatibilityClock.IsEnabled = Settings.IsEnabled = false;
+        Boot.IsEnabled = CompatibilityClock.IsEnabled = false;
+        SyncShell();
         Boot.Content = "系统运行中";
         try
         {
@@ -403,7 +359,7 @@ public sealed partial class MainWindow : Window
                 string.Format(resources.GetString("BootCapture"), plan.Arguments[capture + 1]));
         }
         catch (Exception ex) { Message(ex.Message, InfoBarSeverity.Error); }
-        finally { booting = false; Boot.IsEnabled = CompatibilityClock.IsEnabled = true; Settings.IsEnabled = !busy; Boot.Content = "启动系统"; }
+        finally { booting = false; Boot.IsEnabled = CompatibilityClock.IsEnabled = true; SyncShell(); Boot.Content = "启动系统"; }
     }
 
     async Task<bool> Confirm(string title, string content, string action) =>

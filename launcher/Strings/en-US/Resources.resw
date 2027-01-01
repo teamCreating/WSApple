@@ -200,36 +200,21 @@
   <data name="Notify_auto" xml:space="preserve"><value>Automatic</value></data>
   <data name="Notify_original" xml:space="preserve"><value>Require original notifyd</value></data>
   <data name="Notify_off" xml:space="preserve"><value>Off</value></data>
-  <data name="MacSummary" xml:space="preserve"><value>Manage macOS instances with WSM. No iOS firmware is required.</value></data>
-  <data name="MacMissing" xml:space="preserve"><value>Select Wsm.Launcher.exe from a complete WSM installation. WSM targets Windows 11 x64 with Vulkan and D3D12.</value></data>
-  <data name="MacReady" xml:space="preserve"><value>Use WSM to download or verify firmware, start a guest, or return to a running desktop. WSM targets Windows 11 x64.</value></data>
-  <data name="MacOpen.Content" xml:space="preserve"><value>Open WSM</value></data>
-  <data name="MacConnect.Content" xml:space="preserve"><value>Select launcher…</value></data>
-  <data name="MacDisconnect.Content" xml:space="preserve"><value>Forget selection</value></data>
-  <data name="MacInstances.Text" xml:space="preserve"><value>Instances</value></data>
-  <data name="MacCreate.Content" xml:space="preserve"><value>New instance</value></data>
-  <data name="MacImport.Content" xml:space="preserve"><value>Import instance…</value></data>
-  <data name="MacRefresh.Content" xml:space="preserve"><value>Refresh</value></data>
-  <data name="MacEmpty.Text" xml:space="preserve"><value>No instances yet. Prepare macOS firmware in WSM or import an existing instance folder.</value></data>
-  <data name="MacShow" xml:space="preserve"><value>View in WSM</value></data>
-  <data name="MacEdit" xml:space="preserve"><value>Edit</value></data>
-  <data name="MacTrustTitle" xml:space="preserve"><value>Connect to this WSM installation?</value></data>
-  <data name="MacTrust" xml:space="preserve"><value>WSUAP will run the launcher and instance manager from this folder. Only connect a trusted build.</value></data>
-  <data name="MacAllow" xml:space="preserve"><value>Connect</value></data>
-  <data name="MacNew" xml:space="preserve"><value>Create instance</value></data>
-  <data name="MacName" xml:space="preserve"><value>Instance name</value></data>
-  <data name="MacFirmware" xml:space="preserve"><value>Ready firmware</value></data>
-  <data name="MacReading" xml:space="preserve"><value>Reading the WSM instance library…</value></data>
-  <data name="MacCatalog" xml:space="preserve"><value>Checking the WSM firmware library…</value></data>
-  <data name="MacImporting" xml:space="preserve"><value>Checking and importing the instance…</value></data>
-  <data name="MacCreating" xml:space="preserve"><value>Creating the WSM instance…</value></data>
-  <data name="MacCreated" xml:space="preserve"><value>Instance created. Open it in WSM to start macOS.</value></data>
-  <data name="MacImported" xml:space="preserve"><value>Instance registered in its original location.</value></data>
-  <data name="MacNoFirmware" xml:space="preserve"><value>No ready firmware found. Open WSM and add a system in the firmware library.</value></data>
-  <data name="MacInvalidName" xml:space="preserve"><value>Enter a valid instance name.</value></data>
-  <data name="MacInvalidInstance" xml:space="preserve"><value>Select the original folder containing instance.json and Data.</value></data>
-  <data name="MacInvalidRuntime" xml:space="preserve"><value>Check the firmware and its location in WSM.</value></data>
-  <data name="MacTimeout" xml:space="preserve"><value>The WSM library did not respond. Refresh to try again.</value></data>
-  <data name="MacFailure" xml:space="preserve"><value>Check the selected WSM installation.</value></data>
-  <data name="MacStoreError" xml:space="preserve"><value>WSM could not complete the operation.</value></data>
+  <data name="HomeNav.Content" xml:space="preserve"><value>Home</value></data>
+  <data name="FirmwareNav.Content" xml:space="preserve"><value>Firmware</value></data>
+  <data name="SystemNav.Content" xml:space="preserve"><value>System mode</value></data>
+  <data name="AppsNav.Content" xml:space="preserve"><value>App library</value></data>
+  <data name="PreferencesNav.Content" xml:space="preserve"><value>Settings</value></data>
+  <data name="WelcomeTitle.Text" xml:space="preserve"><value>Windows Subsystem for Universal Apple Platforms</value></data>
+  <data name="HomeSystem" xml:space="preserve"><value>Open iOS system mode</value></data>
+  <data name="HomeApps" xml:space="preserve"><value>Open the app library</value></data>
+  <data name="HomePick" xml:space="preserve"><value>Choose an iOS IPSW</value></data>
+  <data name="HomeFolder" xml:space="preserve"><value>Use an existing system folder</value></data>
+  <data name="HomeFirmware.Text" xml:space="preserve"><value>Download or manage iOS firmware</value></data>
+  <data name="FirmwareTitle.Text" xml:space="preserve"><value>iOS firmware</value></data>
+  <data name="SystemTitle.Text" xml:space="preserve"><value>iOS system</value></data>
+  <data name="AppsTitle.Text" xml:space="preserve"><value>App library</value></data>
+  <data name="PreferencesTitle.Text" xml:space="preserve"><value>Settings</value></data>
+  <data name="DeveloperButton.Content" xml:space="preserve"><value>Developer mode</value></data>
+  <data name="UpdateButton.Content" xml:space="preserve"><value>Check for updates</value></data>
 </root>

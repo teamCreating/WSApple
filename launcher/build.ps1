@@ -8,3 +8,4 @@ if (!$Version) {
 }
 & dotnet build -p:Version=$Version "$PSScriptRoot/WSUAP.Launcher.csproj" -c Release -p:Platform=x64 -v:minimal
 if ($LASTEXITCODE) { throw 'WinUI 3 启动器构建失败。' }
+& "$PSScriptRoot/native/build.ps1" -Version $Version

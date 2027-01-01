@@ -1,6 +1,6 @@
 #requires -Version 7.4
 # Exercise the real WinUI window with an isolated profile. No downloads or boot.
-param([string]$Sysroot, [string]$Ipa, [string]$Identifier, [switch]$ExpectUpdate, [string]$WsmDirectory)
+param([string]$Sysroot, [string]$Ipa, [string]$Identifier, [switch]$ExpectUpdate)
 $ErrorActionPreference = 'Stop'
 $repo = (Resolve-Path "$PSScriptRoot/..").Path
 $exe = "$repo/build/Launcher/WSUAP.Launcher.exe"
@@ -34,6 +34,14 @@ function Invoke-LauncherButton([string]$name) {
     $element.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
 }
 
+function Select-LauncherPage([string]$id) {
+    (Wait-LauncherElement $id -ById).GetCurrentPattern([Windows.Automation.SelectionItemPattern]::Pattern).Select()
+}
+
+function Invoke-HomeAction([string]$id) {
+    (Wait-LauncherElement $id -ById).GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
+}
+
 function Test-StartupPrompt {
     if (!$ExpectUpdate) { return }
     $primary = Wait-LauncherElement 'PrimaryButton' -ById
@@ -47,75 +55,6 @@ function Test-StartupPrompt {
     Start-Sleep -Milliseconds 500
     [void](Wait-LauncherElement 'InstallUpdate' -ById)
     Write-Output 'Startup update prompt and deferred installation OK'
-}
-
-function Test-WsmActivation($instance) {
-    if (Get-Process -Name Wsm.Launcher -ErrorAction SilentlyContinue) {
-        throw 'Close the existing WSM launcher before running the isolated activation test.'
-    }
-    $button = Wait-LauncherElement "MacShow-$($instance.id)" -ById
-    $button.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
-    $deadline = [DateTime]::UtcNow.AddSeconds(30)
-    $native = $null
-    try {
-        do {
-            if (!$native) {
-                $child = Get-CimInstance Win32_Process -Filter "ParentProcessId=$($app.Id) AND Name='Wsm.Launcher.exe'"
-                if ($child) { $native = Get-Process -Id $child.ProcessId }
-            }
-            if ($native) {
-                $native.Refresh()
-                if ($native.HasExited) { throw 'WSM closed before selecting the instance.' }
-                if ($native.MainWindowHandle -ne [IntPtr]::Zero) {
-                    $window = [Windows.Automation.AutomationElement]::FromHandle($native.MainWindowHandle)
-                    $condition = [Windows.Automation.PropertyCondition]::new(
-                        [Windows.Automation.AutomationElement]::AutomationIdProperty, 'Heading')
-                    $heading = $window.FindFirst([Windows.Automation.TreeScope]::Descendants, $condition)
-                    if ($heading -and $heading.Current.Name -eq $instance.name) {
-                        Write-Output 'Native WSM opened the selected instance OK'
-                        return
-                    }
-                }
-            }
-            Start-Sleep -Milliseconds 200
-        } while ([DateTime]::UtcNow -lt $deadline)
-        throw 'WSM did not display the expected instance.'
-    } finally {
-        if ($native -and !$native.HasExited) {
-            [void]$native.CloseMainWindow()
-            if (!$native.WaitForExit(5000)) { $native.Kill() }
-        }
-    }
-}
-
-function Test-LauncherPlatforms {
-    function Select-Platform([string]$id) {
-        $tab = Wait-LauncherElement $id -ById
-        $tab.GetCurrentPattern([Windows.Automation.SelectionItemPattern]::Pattern).Select()
-    }
-    Select-Platform 'MacTab'
-    [void](Wait-LauncherElement 'MacConnect' -ById)
-    if ($WsmDirectory) {
-        [void](Wait-LauncherElement 'MacEmpty' -ById)
-        $storage = Join-Path $profile 'WSM/Instances'
-        $id = [guid]::NewGuid().ToString('N')
-        $instance = @{
-            id=$id; name='WSM 测试'; revision=1; version='27.3'; build='26C62'; runtimeId=('a' * 64)
-            runtime=(Join-Path $profile 'offline'); data=(Join-Path $storage "$id/Data"); dataKey='offline'
-            displayPolicy='follow'; guestScale='auto'; view='fit'; width=1920; height=1080
-        }
-        $fixture = @{ schemaVersion=1; storage=$storage; selected=$id; instances=@($instance) }
-        [IO.File]::WriteAllText("$profile/WSM/library.json", ($fixture | ConvertTo-Json -Depth 6))
-        (Wait-LauncherElement 'MacRefresh' -ById).GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
-        [void](Wait-LauncherElement $instance.name)
-        [void](Wait-LauncherElement 'MacOpen' -ById)
-        [void](Wait-LauncherElement "MacEdit-$id" -ById)
-        Write-Output 'WSM store, empty library and refreshed instance OK'
-        Test-WsmActivation $instance
-    }
-    Select-Platform 'IosTab'
-    [void](Wait-LauncherElement '下载 IPSW')
-    Write-Output 'Platform switching without iOS firmware OK'
 }
 
 function Test-LauncherStorage {
@@ -189,11 +128,7 @@ function Test-LauncherCapabilities {
 }
 
 function Start-LauncherCheck {
-    $variables = @{ INT_MANAGER_PROFILE = $profile; LOCALAPPDATA = $profile }
-    if ($WsmDirectory) {
-        [IO.File]::WriteAllText("$settings/wsm-launcher.txt", (Resolve-Path -LiteralPath $WsmDirectory).Path)
-    }
-    Start-Process -FilePath $exe -Environment $variables -PassThru -WindowStyle Hidden
+    Start-Process -FilePath $exe -Environment @{ INT_MANAGER_PROFILE = $profile } -PassThru -WindowStyle Hidden
 }
 
 function Close-LauncherCheck {
@@ -206,11 +141,17 @@ function Close-LauncherCheck {
 $app = Start-LauncherCheck
 try {
     Test-StartupPrompt
+    [void](Wait-LauncherElement 'WelcomeTitle' -ById)
+    Invoke-HomeAction 'ManageFirmware'
     [void](Wait-LauncherElement '下载 IPSW')
     [void](Wait-LauncherElement '使用已有系统目录')
     Write-Output 'First run OK'
-    Test-LauncherPlatforms
     Test-LauncherStorage
+    Invoke-HomeAction 'PART_BackButton'
+    [void](Wait-LauncherElement 'WelcomeTitle' -ById)
+    Select-LauncherPage 'FirmwareItem'
+    [void](Wait-LauncherElement '下载 IPSW')
+    Write-Output 'Native title bar, back history and sidebar OK'
     [void](Wait-LauncherElement 'WSUAP · 笑脸窗口')
     foreach ($name in '复古电脑','活力手机','蓝绿立方') {
         # Allow the previous flyout close animation to finish before reopening.
@@ -227,6 +168,7 @@ try {
     Invoke-LauncherButton '笑脸窗口'
     [void](Wait-LauncherElement 'WSUAP · 笑脸窗口')
     Write-Output 'Logo selection and persistence OK'
+    Select-LauncherPage 'SettingsItem'
     Test-LauncherCapabilities
     if ($Sysroot) {
         Close-LauncherCheck
@@ -256,6 +198,7 @@ try {
         }
         $app = Start-LauncherCheck
         Test-StartupPrompt
+        Invoke-HomeAction 'LaunchSystem'
         Test-LauncherProfiles
         $clock = (Wait-LauncherElement '使用兼容时钟').GetCurrentPattern([Windows.Automation.TogglePattern]::Pattern)
         if ($clock.Current.ToggleState -ne 'Off') { throw 'Unexpected default system clock' }
@@ -282,7 +225,12 @@ try {
         }
         # The list can render before the library refresh finishes. Wait
         # for Work to re-enable settings before requesting window close.
-        [void](Wait-LauncherElement '系统设置')
+        [void](Wait-LauncherElement 'HomeItem' -ById)
+        Select-LauncherPage 'HomeItem'
+        [void](Wait-LauncherElement 'WelcomeTitle' -ById)
+        Invoke-HomeAction 'LaunchApps'
+        [void](Wait-LauncherElement '还没有应用。选择可信的 IPA 开始安装。')
+        [void](Wait-LauncherElement 'HomeItem' -ById)
         Write-Output 'Application library OK'
     }
 } finally {

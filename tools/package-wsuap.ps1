@@ -55,6 +55,8 @@ try {
     $app = "$work/app"
     $package = Get-ChildItem "$src/build/Launcher/AppPackages" -Recurse -Filter *.msix
     & "$sdk/makeappx.exe" unpack /p $package.FullName /d $app /o | Out-Null
+    # Use the same C++/WinRT application host as the portable installation.
+    Copy-Item "$LauncherDirectory/WSUAP.Launcher.exe" "$app/WSUAP.Launcher.exe" -Force
     Remove-Item -LiteralPath "$app/AppxBlockMap.xml"
 
     # Reuse only the redistributable dependencies from the last complete release.

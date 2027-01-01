@@ -1,6 +1,32 @@
 #requires -Version 7.6
 # Run in a fresh pwsh process after building. All replacements use a disposable installation.
 $ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes
+
+function Close-RestartedLauncher([Diagnostics.Process]$Process) {
+    $deadline = [DateTime]::UtcNow.AddSeconds(20)
+    $condition = [Windows.Automation.PropertyCondition]::new(
+        [Windows.Automation.AutomationElement]::AutomationIdProperty, 'CloseButton')
+    do {
+        $Process.Refresh()
+        if ($Process.HasExited) { throw "Unexpected launcher exit: $($Process.ExitCode)" }
+        if ($Process.MainWindowHandle -ne [IntPtr]::Zero) {
+            # A live release can trigger the startup update prompt during the restart test.
+            $window = [Windows.Automation.AutomationElement]::FromHandle($Process.MainWindowHandle)
+            $later = $window.FindFirst([Windows.Automation.TreeScope]::Descendants, $condition)
+            if ($later -and $later.Current.IsEnabled) {
+                $later.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
+                Start-Sleep -Milliseconds 400
+            }
+            if ($Process.CloseMainWindow() -and $Process.WaitForExit(1000)) {
+                if ($Process.ExitCode) { throw "Launcher exit code: $($Process.ExitCode)" }
+                return
+            }
+        }
+        Start-Sleep -Milliseconds 150
+    } while ([DateTime]::UtcNow -lt $deadline)
+    throw 'Restarted launcher did not close.'
+}
 $bin = (Resolve-Path "$PSScriptRoot/../build/Launcher").Path
 $assembly = [Reflection.Assembly]::LoadFrom("$bin/WSUAP.Launcher.dll")
 $flags = [Reflection.BindingFlags]'NonPublic,Static'
@@ -71,7 +97,8 @@ try {
         } finally { if ($lock) { $lock.Dispose() } }
         Start-Sleep -Milliseconds 1200
         $app = Get-Process WSUAP.Launcher | Where-Object Path -eq ([IO.Path]::GetFullPath($exe))
-        if (!$app -or !$app.CloseMainWindow() -or !$app.WaitForExit(8000)) { throw "Restart failed ($mode)" }
+        if (!$app) { throw "Restart failed ($mode)" }
+        Close-RestartedLauncher $app
         $expected = if ($mode -eq 'locked') { 'old' } else { 'new' }
         if ([IO.File]::ReadAllText("$root/build/Launcher/check.txt") -ne $expected) { throw "Launcher mismatch ($mode)" }
         $runtime = if ($mode -eq 'full') { 'new' } else { 'old' }
@@ -81,5 +108,9 @@ try {
         Write-Output "Restart and file checks OK ($mode)"
     }
 } finally {
+    if ($app -and !$app.HasExited -and $app.Path -eq [IO.Path]::GetFullPath($exe)) {
+        $app.Kill()
+        [void]$app.WaitForExit(5000)
+    }
     $temp.Delete($true)
 }
