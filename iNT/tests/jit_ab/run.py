@@ -200,8 +200,8 @@ def run(args, tag):
     env = {k: v for k, v in os.environ.items()
            if not k.upper().startswith(("IUWP_", "WSM_"))}
     env.update(IUWP_BOOT_NATIVE_BODIES="1", IUWP_DYLD_PREWARM=str(args.build / "history"))
-    if j == 2:
-        env["IUWP_BOOT_NATIVE_PRODUCERS"] = "1" if args.directory_host else str(int(trial))
+    # Pin peer publication so other experiments retain their launchd-only baseline.
+    env["IUWP_BOOT_NATIVE_PRODUCERS"] = "1" if j == 2 and (args.directory_host or trial) else "0"
     if j == 4:
         env["IUWP_JIT_PRECISE"] = str(int(trial))
     command = [sys.executable, "-B", args.tree / "iNT/tests/phase5a.py", args.sysroot,

@@ -77,7 +77,7 @@ class Engine final : public Memory {
         const auto bytes = iuwp_native_bytes();
         if (paths.init) {
             auto setting = std::getenv("IUWP_BOOT_NATIVE_BODIES");
-            if (!setting || std::string_view(setting) != "1") return;
+            if (setting && std::string_view(setting) != "1") return;
             // Only the root can write this section. No mapping is exposed
             // to a guest. The optional peer sections use distinct handles.
             system_process::Handle section(CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr,
@@ -92,7 +92,7 @@ class Engine final : public Memory {
             reader = std::move(restricted);
             iuwp_native_attach(uc, nullptr, writer, nativeStats);
             auto peers = std::getenv("IUWP_BOOT_NATIVE_PRODUCERS");
-            if (peers && std::string_view(peers) == "1" && paths.signing.systemServiceLauncher)
+            if (paths.signing.systemServiceLauncher && (!peers || std::string_view(peers) == "1"))
                 for (size_t i = 0; i < table.nativePeers.size(); ++i)
                     reservePeer(table.nativePeers[i], table.nativePublishers[i], DWORD(bytes));
         } else if (reader && paths.systemParent == 1) {
