@@ -5919,3 +5919,11 @@ Integrated the published Perf 2 merge (c8e3a01) with the local main history. Pre
 ## 2027-01-01 14:29:39 +08:00 — Update the Safari branch to the current Lite runtime
 
 Merge main into the isolated Safari branch for the latest Lite host, IPC bridge and Phase 5A runner. Retain the new deferred-page path for small allocations alongside the existing contiguous sparse arena fault path. Checked the conflict resolution against main and retained both histories. Runtime tests follow with the paired bridge and host.
+
+## 2027-01-01 14:56:05 +08:00 — Transfer live Mach semaphores through the system bridge
+
+Promote the local semaphore on first export to a private shared page. Migrate parked waits and serialize permit grants with a per-object Windows mutex. Keep the transport address for forwarding, consume moved rights only on successful enqueue, and retain a reference for each wait and queued descriptor. The bridge capability check prevents old bridges from silently copying semaphore state. A shared page supports 672 waiting threads, with a 2 ms polling deadline while a remote grant is possible.
+
+All 55 Rust bridge tests passed. Both trust_ports and --service-bootstrap passed with the paired x64 bridge. The new test covers a rejected double move, an already parked waiter, bidirectional permits, signal-all, last-right transfer and destruction while a waiter holds the object.
+
+The sf7 trace boot reused a private clone of the Lite stock volume with networking off, divisor 4 and 192 slots. Verified serviceProfile=idroid, windowPaint and exit 0. MobileSafari processes 287, 328 and 360 started WebContent but received SIGKILL before the address field appeared. Retesting with divisor 10 on the same volume.

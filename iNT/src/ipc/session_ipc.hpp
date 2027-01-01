@@ -453,6 +453,15 @@ public:
         static auto open = std::bit_cast<Open>(GetProcAddress(bootBridge(), "phase3_boot_open_temp_v1"));
         return IpcHandle(open ? open(task, name) : nullptr);
     }
+    using SemaphoreView = void*(*)(void*, uint64_t);
+    static SemaphoreView semaphoreView() {
+        static auto view = std::bit_cast<SemaphoreView>(GetProcAddress(bootBridge(), "phase3_boot_semaphore_v1"));
+        return view;
+    }
+    std::shared_ptr<void> importSemaphore(uint64_t address, uint32_t length) {
+        auto view = semaphoreView()(task, address);
+        return {view, SectionRelease{releaseSection, module, task, view, address, length, nullptr, 0}};
+    }
     bool supportsPolicyTransfer(uint8_t marker) const {
         using Version = uint32_t(*)();
         static auto version = std::bit_cast<Version>(GetProcAddress(bootBridge(), "phase3_boot_necp_policy_v1"));

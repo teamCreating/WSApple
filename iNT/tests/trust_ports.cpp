@@ -3917,6 +3917,48 @@ static int bootExplicitTaskNames() {
         CHECK(rx.trap(M_task_name_for_pid, {rx.task, sender.pid, 512}) == 5 && !msg[128]);
 
         {
+            const uint32_t create[]{0x1513, 40, tx.task, tx.reply, 0, MIG_semaphore_create, 0, 1, 0, 0};
+            std::memcpy(tx.guest.words, create, sizeof create);
+            CHECK(!tx.trap(M_mach_msg_trap, {0, 3, sizeof create, sizeof tx.guest.words, tx.reply}));
+            auto sem = tx.guest.words[7];
+            CHECK(sem && !tx.trap(M_semaphore_wait_trap, {sem}) && tx.ports.blocking);
+            tx.ports.blocking = false;
+            const uint32_t overdraw[]{0x80000013, 52, tx.dest, 0, 0, 100, 2,
+                                      sem, 0, 17 << 16, sem, 0, 17 << 16};
+            CHECK(tx.send(overdraw) == MACH_SEND_INVALID_RIGHT);
+            CHECK(!tx.sendName(sem, 19) && !receive(inbox));
+            auto alias = msg[7];
+            CHECK(alias && msg[1] == 40 && msg[9] == (17 << 16));
+            CHECK(!rx.trap(M_semaphore_signal_trap, {alias}));
+            CHECK(tx.trap(M_semaphore_timedwait_trap, {sem, 0, 0}) == 49);
+            std::vector<uint32_t> wakes;
+            auto wake = [&](size_t, uint32_t kr) { wakes.push_back(kr); };
+            tx.ports.pollReceivers(tx.guest, wake);
+            CHECK(wakes == std::vector<uint32_t>{0});
+            CHECK(!tx.trap(M_semaphore_signal_trap, {sem}));
+            CHECK(!rx.trap(M_semaphore_timedwait_trap, {alias, 0, 0}));
+            CHECK(!tx.sendName(sem, 17));
+            CHECK(tx.trap(M_semaphore_signal_trap, {sem}) == 4);
+            CHECK(!receive(inbox));
+            auto moved = msg[7];
+            CHECK(!rx.trap(M_semaphore_wait_trap, {moved}) && rx.ports.blocking);
+            rx.ports.blocking = false;
+            CHECK(!rx.trap(M_semaphore_signal_all_trap, {alias}));
+            rx.ports.pollReceivers(rx.guest, wake);
+            CHECK(wakes.size() == 2 && !wakes.back());
+            CHECK(rx.trap(M_semaphore_timedwait_trap, {moved, 0, 0}) == 49);
+            CHECK(!rx.trap(M_semaphore_wait_trap, {moved}) && rx.ports.blocking);
+            rx.ports.blocking = false;
+            CHECK(!rx.trap(M__kernelrpc_mach_port_deallocate_trap, {rx.task, moved}));
+            const uint32_t destroy[]{0x80001513, 40, rx.task, rx.reply, 0, MIG_semaphore_destroy,
+                                     1, alias, 0, 17 << 16};
+            std::memcpy(msg, destroy, sizeof destroy);
+            CHECK(!rx.trap(M_mach_msg_trap, {0, 3, sizeof destroy, sizeof msg, rx.reply}));
+            rx.ports.pollReceivers(rx.guest, wake);
+            CHECK(wakes.size() == 3 && wakes.back() == 37);
+            std::puts("Mach semaphore migration, reserved grants and MOVE_SEND passed");
+        }
+        {
             iuwp::DirectoryPort dir{}, imported{};
             std::memcpy(dir.path, "/private/var/db", 16);
             dir.fileId[0] = 42;

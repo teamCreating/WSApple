@@ -10,6 +10,7 @@
 #include "../services/secitem.hpp"
 #include "../runtime/deadline.hpp"
 #include "session_ipc.hpp"
+#include "../runtime/entropy.hpp"
 #include "../network/policy_session.hpp"
 #include "../vfs/directory_port.hpp"
 #include <array>
@@ -312,14 +313,71 @@ class Ports {
     }
     std::vector<std::weak_ptr<PurgeState>> namedObjects;
     uint32_t inheritedBootstrap = 0, inheritedMemory = 0;
-    struct Semaphore { uint32_t count; bool lifo; };
+    // Only exported semaphores pay for a shared page. Slot indices stay
+    // private to waiting threads. A grant reserves the permit until wakeup.
+    struct SemaphorePage {
+        struct Slot {
+            uint64_t ticket = 0;
+            int64_t deadline = 0;
+            uint32_t pid = 0;
+            bool granted = false;
+        };
+        uint64_t key[2]{}, sequence = 0;
+        uint32_t count = 0;
+        bool lifo = false, destroyed = false;
+        Slot slots[672]{};
+    };
+    static_assert(sizeof(SemaphorePage) <= kPage);
+    struct Semaphore {
+        uint32_t count;
+        bool lifo, destroyed = false;
+        uint32_t inFlight = 0;
+        uint64_t address = 0;
+        std::shared_ptr<SemaphorePage> page;
+        IpcHandle mutex;
+        Semaphore(uint32_t permits, bool reverse) : count(permits), lifo(reverse) {}
+        bool attach(const std::shared_ptr<void>& mapping, uint64_t base) {
+            auto state = static_cast<SemaphorePage*>(mapping.get());
+            auto name = "Local\\WSApple.Semaphore." + std::to_string(state->key[0]) +
+                        "." + std::to_string(state->key[1]);
+            mutex.reset(CreateMutexA(nullptr, FALSE, name.c_str()));
+            if (!mutex) return false;
+            page = {mapping, state};
+            address = base;
+            return true;
+        }
+        struct Guard {
+            HANDLE handle;
+            explicit Guard(Semaphore& sem) : handle(sem.mutex.get()) {
+                if (!handle) return;
+                auto result = WaitForSingleObject(handle, INFINITE);
+                if (result == WAIT_ABANDONED) sem.page->destroyed = true;
+                else if (result != WAIT_OBJECT_0) throw std::runtime_error("Mach semaphore lock failed");
+            }
+            ~Guard() { if (handle) ReleaseMutex(handle); }
+        };
+        SemaphorePage::Slot* reserve(Clock::time_point deadline) {
+            for (auto& slot : page->slots) {
+                if (slot.ticket) continue;
+                slot = {++page->sequence, deadline.time_since_epoch().count(), GetCurrentProcessId()};
+                return &slot;
+            }
+            return nullptr;
+        }
+    };
     struct SemaphoreWait {
         size_t thread;
-        uint32_t name;
+        std::shared_ptr<Semaphore> object;
         Clock::time_point deadline;
         bool signalled = false;
+        SemaphorePage::Slot* slot = nullptr;
     };
-    std::map<uint32_t, Semaphore> semaphores;
+    std::map<uint32_t, std::shared_ptr<Semaphore>> semaphores;
+    void collectSemaphore(uint32_t name) {
+        auto it = semaphores.find(name);
+        if (it != semaphores.end() && !it->second->inFlight && !kernelSends.contains(name))
+            semaphores.erase(it);
+    }
     std::map<uint32_t, KernelMessages::IOObject> ioObjects;
     IODigitizerClient digitizer, powerButton;
     IOSurfaceStore surfaces;
@@ -586,6 +644,12 @@ class Ports {
     // restricted task name. The queue owns a reference independently of
     // visible urefs. It never conveys a task control right to another task.
     bool releaseLocalDescriptor(uint32_t name, bool deliver) {
+        if (auto it = semaphores.find(name); it != semaphores.end()) {
+            if (deliver) copySendRight(name);
+            --it->second->inFlight;
+            collectSemaphore(name);
+            return true;
+        }
         if (!name || name != restrictedName) return releaseEntry(name, deliver);
         if (deliver) copySendRight(name);
         if (!--queuedTaskNames && !kernelSends.contains(name)) restrictedName = 0;
@@ -1078,7 +1142,7 @@ class Ports {
                 continue;
             }
             auto& delta = changes[name];
-            if (name == restrictedName || memoryEntries.contains(name)) {
+            if (name == restrictedName || semaphores.contains(name) || memoryEntries.contains(name)) {
                 auto send = kernelSends.find(name);
                 if (send == kernelSends.end() || send->second <= delta.sends ||
                     (desc[10] != copySend && desc[10] != moveSend)) return MACH_SEND_INVALID_RIGHT;
@@ -1121,8 +1185,9 @@ class Ports {
             nameGone(name, false);
         }
         for (auto& [name, delta] : changes) {
-            if (auto entry = memoryEntries.find(name); name == restrictedName || entry != memoryEntries.end()) {
+            if (auto entry = memoryEntries.find(name); name == restrictedName || semaphores.contains(name) || entry != memoryEntries.end()) {
                 if (name == restrictedName) queuedTaskNames += delta.held;
+                else if (semaphores.contains(name)) semaphores.at(name)->inFlight += delta.held;
                 else entry->second.inFlight += delta.held;
                 auto& refs = kernelSends.at(name);
                 refs -= delta.sends;
@@ -1998,11 +2063,16 @@ class Ports {
                 [this](bool live) { return pasteboardListener(live); }) :
                 kernel.reply(m, request, outOfLine, [&](uint32_t count, uint32_t policy) {
                 auto name = semaphores.size() < 4096 ? newName() : 0;
-                if (name) semaphores.emplace(name, Semaphore{count, (policy & 2u) != 0});
+                if (name) semaphores.emplace(name, std::make_shared<Semaphore>(count, (policy & 2u) != 0));
                 return name;
             }, [&](uint32_t name) {
-                if (!kernelSends.contains(name) || !semaphores.erase(name)) return invalidArgument;
+                if (!kernelSends.contains(name) || !semaphores.contains(name)) return invalidArgument;
+                auto sem = semaphores.at(name);
+                Semaphore::Guard lock(*sem);
+                if (sem->page) sem->page->destroyed = true;
+                else sem->destroyed = true;
                 kernelSends.erase(name);
+                collectSemaphore(name);
                 return success;
             }, [&](uint64_t& length, uint64_t source, uint32_t permission, uint32_t& name) {
                 auto kr = makeEntry(guest, length, source, permission, name);
@@ -2578,7 +2648,11 @@ public:
             earliest = sendPoll;
         }
         for (auto& w : semaphoreWaiters) {
-            if (w.signalled || !semaphores.contains(w.name)) return true;
+            if (w.signalled || w.object->destroyed) return true;
+            if (w.slot) {
+                Semaphore::Guard lock(*w.object);
+                if (w.slot->granted || w.object->page->destroyed) return true;
+            }
             earliest = std::min(earliest, w.deadline);
         }
         for (auto& w : receivers) {
@@ -2595,8 +2669,20 @@ public:
         auto next = sendPoll;
         for (auto it = semaphoreWaiters.begin(); it != semaphoreWaiters.end();) {
             uint32_t result;
-            if (it->signalled) result = success;
-            else if (!semaphores.contains(it->name)) result = terminated;
+            if (it->slot) {
+                Semaphore::Guard lock(*it->object);
+                if (it->slot->granted) result = success;
+                else if (it->object->page->destroyed) result = terminated;
+                else if (it->deadline <= Clock::now()) result = timedOut;
+                else {
+                    // A remote grant does not enqueue a Mach message.
+                    next = std::min({next, it->deadline, Clock::now() + std::chrono::milliseconds(2)});
+                    ++it;
+                    continue;
+                }
+                *it->slot = {};
+            } else if (it->signalled) result = success;
+            else if (it->object->destroyed) result = terminated;
             else if (it->deadline != Clock::time_point::max() && it->deadline <= Clock::now()) result = timedOut;
             else {
                 next = std::min(next, it->deadline);
@@ -3393,15 +3479,42 @@ public:
         case M_semaphore_wait_trap: case M_semaphore_timedwait_trap: {
             auto name = uint32_t(a[0]);
             if (!kernelSends.contains(name) || !semaphores.contains(name)) return invalidArgument;
-            auto& sem = semaphores.at(name);
+            auto object = semaphores.at(name);
+            auto& sem = *object;
+            Semaphore::Guard lock(sem);
+            if (sem.destroyed || (sem.page && sem.page->destroyed)) return terminated;
+            auto& count = sem.page ? sem.page->count : sem.count;
             // Only a single signal without a waiter creates a future permit.
             // Reserve each grant immediately so another wait cannot steal it.
             if (number == M_semaphore_signal_trap || number == M_semaphore_signal_all_trap) {
                 bool all = number == M_semaphore_signal_all_trap;
                 auto now = Clock::now();
+                if (sem.page) {
+                    SemaphorePage::Slot* selected = nullptr;
+                    for (auto& slot : sem.page->slots) {
+                        if (!slot.ticket || slot.granted || slot.deadline <= now.time_since_epoch().count()) continue;
+                        if (slot.pid != GetCurrentProcessId()) {
+                            IpcHandle process(OpenProcess(SYNCHRONIZE, FALSE, slot.pid));
+                            if ((!process && GetLastError() == ERROR_INVALID_PARAMETER) ||
+                                (process && WaitForSingleObject(process.get(), 0) == WAIT_OBJECT_0)) {
+                                slot = {};
+                                continue;
+                            }
+                        }
+                        if (all) slot.granted = true;
+                        else if (!selected || (sem.page->lifo ? slot.ticket > selected->ticket :
+                                                               slot.ticket < selected->ticket)) selected = &slot;
+                    }
+                    if (selected) selected->granted = true;
+                    else if (!all) {
+                        if (count == INT32_MAX) return shortage;
+                        ++count;
+                    }
+                    return success;
+                }
                 SemaphoreWait* chosen = nullptr;
                 for (auto& waiter : semaphoreWaiters) {
-                    if (waiter.name != name || waiter.signalled || waiter.deadline <= now) continue;
+                    if (waiter.object != object || waiter.signalled || waiter.deadline <= now) continue;
                     if (all) waiter.signalled = true;
                     else {
                         chosen = &waiter;
@@ -3418,7 +3531,7 @@ public:
             bool timed = number == M_semaphore_timedwait_trap;
             auto sec = uint32_t(a[1]), nsec = uint32_t(a[2]);
             if (timed && nsec >= 1000000000) return invalidValue;
-            if (sem.count) { --sem.count; return success; }
+            if (count) { --count; return success; }
             if (timed && !sec && !nsec) return timedOut;
             if (!guest.memory.hasThreadPointer()) return unsupported;
             auto deadline = Clock::time_point::max();
@@ -3426,7 +3539,9 @@ public:
                 auto now = Clock::now();
                 deadline = now + guestDelay(now, uint64_t(sec) * 1'000'000'000 + nsec);
             }
-            semaphoreWaiters.push_back({guest.current, name, deadline});
+            auto slot = sem.page ? sem.reserve(deadline) : nullptr;
+            if (sem.page && !slot) return shortage;
+            semaphoreWaiters.push_back({guest.current, object, deadline, false, slot});
             blocking = true;
             return success;
         }
@@ -3624,7 +3739,7 @@ public:
             send->second = uint32_t(refs);
             if (!refs) {
                 nameGone(send->first, false);
-                semaphores.erase(send->first);
+                auto releasedName = send->first;
                 digitizer.unmapOwner(send->first, memory);
                 powerButton.unmapOwner(send->first, memory);
                 releaseIOObject(send->first);
@@ -3634,6 +3749,7 @@ public:
                 childTaskNames.erase(send->first);
                 bankViews.erase(send->first);
                 kernelSends.erase(send);
+                collectSemaphore(releasedName);
                 collectEntry(uint32_t(a[1]));
             }
             return success;

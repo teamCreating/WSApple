@@ -26,7 +26,27 @@ static constexpr uint8_t entryFileReader = 0x4d; // live read-only file prefix
 static constexpr uint8_t entryFileTail = 0x51; // padded EOF page following entryFileReader
 static constexpr uint8_t entryPolicy = 0x53; // private NECP state, never guest-mappable
 static constexpr uint8_t entryDirectory = 0x55; // immutable directory identity, never guest-mappable
+static constexpr uint8_t entrySemaphore = 0x57;
 size_t pendingSessionBytes = 0;
+
+bool exportSemaphore(Semaphore& sem) {
+    if (sem.page) return true;
+    auto waiting = std::count_if(semaphoreWaiters.begin(), semaphoreWaiters.end(),
+        [&](const auto& w) { return w.object.get() == &sem && !w.signalled; });
+    if (size_t(waiting) > std::extent_v<decltype(SemaphorePage::slots)>) return false;
+    uint64_t base = 0;
+    auto mapping = session.mapping(base, kPage);
+    if (!mapping) return false;
+    auto page = new(mapping.get()) SemaphorePage{};
+    if (!randomBytes(page->key, sizeof page->key) || !sem.attach(mapping, base)) return false;
+    page->count = sem.count;
+    page->lifo = sem.lifo;
+    page->destroyed = sem.destroyed;
+    for (auto& wait : semaphoreWaiters)
+        if (wait.object.get() == &sem && !wait.signalled) wait.slot = sem.reserve(wait.deadline);
+    return true;
+}
+
 struct SessionReply {
     uint32_t raw;
     PeerIdentity requester{}; // Only a successfully received header reply right.
@@ -747,7 +767,7 @@ std::optional<uint32_t> sendShared(Guest& guest, idroid::ipc::MsgArgs m, std::op
             auto peer = peerTaskNames.find(name);
             uint8_t marker = 0;
             if (auto it = memoryEntries.find(name); bank || name == restrictedName ||
-                it != memoryEntries.end() || peer != peerTaskNames.end()) {
+                semaphores.contains(name) || it != memoryEntries.end() || peer != peerTaskNames.end()) {
                 if (peer != peerTaskNames.end()) {
                     if (d[10] != copySend) return rejected("task-name-disposition");
                     auto reply = once == sessionOnce.end() ? nullptr : &once->second;
@@ -797,6 +817,24 @@ std::optional<uint32_t> sendShared(Guest& guest, idroid::ipc::MsgArgs m, std::op
                     d[9] = 1;
                     d[10] = bank ? senderBankQuery : senderTaskName;
                     d[11] = 1;
+                    continue;
+                }
+                if (auto found = semaphores.find(name); found != semaphores.end()) {
+                    if (!systemTransport() || !publishedImage || !session.semaphoreView())
+                        return rejected("semaphore-bridge");
+                    if (kPage > maxSessionPayload - total || snapshots.size() >= maxSessionSections)
+                        return sendTooLarge;
+                    auto& sem = *found->second;
+                    if (!exportSemaphore(sem)) return sendInvalidMemory;
+                    snapshots.push_back(sem.page);
+                    total += kPage;
+                    constexpr uint32_t length = kPage;
+                    std::memcpy(d, &sem.address, 8);
+                    d[8] = 0;
+                    d[9] = 1;
+                    d[10] = entrySemaphore;
+                    d[11] = 1;
+                    std::memcpy(d + 12, &length, 4);
                     continue;
                 }
                 const auto& entry = it->second;
@@ -866,7 +904,6 @@ std::optional<uint32_t> sendShared(Guest& guest, idroid::ipc::MsgArgs m, std::op
                 // Classify rejected rights without exposing local port names.
                 auto kind = !kernelSends.contains(name) ? "unknown" :
                     bankViews.contains(name) ? "bank-view" :
-                    semaphores.contains(name) ? "semaphore" :
                     ioObjects.contains(name) ? "io-object" :
                     name == idroid::ipc::kTaskName ? "task-self" :
                     name == idroid::ipc::kHostName ? "host" :
@@ -934,7 +971,7 @@ std::optional<uint32_t> sendShared(Guest& guest, idroid::ipc::MsgArgs m, std::op
     if (trace && kr == MACH_SEND_INVALID_RIGHT) std::fprintf(stderr, " ipc=right-rejected reason=transport");
     if (kr == MACH_SEND_TIMED_OUT && park && Clock::now() < packet->deadline) {
         for (auto [name, _] : used) {
-            if (name == restrictedName || name == KernelMessages::taskVoucher || memoryEntries.contains(name))
+            if (name == restrictedName || name == KernelMessages::taskVoucher || semaphores.contains(name) || memoryEntries.contains(name))
                 continue;
             const auto& port = ports.at(name);
             packet->sources[name] = {port.shared, port.transit, port.sends};
@@ -980,7 +1017,7 @@ void commitShared(SendWait& packet) {
         }
     }
     for (auto [name, n] : packet.used) {
-        if (name == restrictedName || name == KernelMessages::taskVoucher || memoryEntries.contains(name)) {
+        if (name == restrictedName || name == KernelMessages::taskVoucher || semaphores.contains(name) || memoryEntries.contains(name)) {
             auto& refs = kernelSends.at(name);
             refs -= n;
             if (!refs) {
@@ -988,6 +1025,7 @@ void commitShared(SendWait& packet) {
                 kernelSends.erase(name);
                 if (name == restrictedName && !queuedTaskNames) restrictedName = 0;
                 else if (memoryEntries.contains(name)) collectEntry(name);
+                else collectSemaphore(name);
             }
             continue;
         }
@@ -1027,7 +1065,7 @@ uint32_t retryShared(SendWait& packet) {
         if (packet.sources.contains(name)) continue;
         auto send = kernelSends.find(name);
         if ((name != restrictedName && name != KernelMessages::taskVoucher &&
-             !memoryEntries.contains(name)) || send == kernelSends.end() ||
+             !semaphores.contains(name) && !memoryEntries.contains(name)) || send == kernelSends.end() ||
             !send->second || send->second < n) return MACH_SEND_INVALID_RIGHT;
     }
     for (auto name : packet.moved) {
@@ -1457,18 +1495,34 @@ void pollShared(uint32_t requested = 0) {
                     const bool surface = d[10] == entrySurface && d[8] == 1 && d[9] == 1 && systemTransport();
                     const bool policy = d[10] == entryPolicy && length == kPage && d[8] == 1 && d[9] == 1 &&
                                         systemTransport() && session.supportsPolicyTransfer(entryPolicy);
+                    const bool semaphore = d[10] == entrySemaphore && length == kPage && d[8] == 1 &&
+                                           d[9] == 1 && systemTransport() && session.semaphoreView();
                     const bool directory = d[10] == entryDirectory && length == kPage && d[8] == 1 && d[9] == 1 &&
                                            systemTransport();
                     const bool broker = (d[10] == brokerTaskName || d[10] == foregroundTaskReply ||
                                          d[10] == launchTaskReply) &&
                                         d[11] == 1 && d[8] == 1 && d[9] == 1 &&
                                         length == sizeof(PeerIdentity) && systemTransport();
-                    if (d[10] && !broker && (d[11] != 1 || (!named && !surface && !policy && !directory && d[10] != (entrySnapshot | 1) &&
+                    if (d[10] && !broker && (d[11] != 1 || (!named && !surface && !policy && !semaphore && !directory && d[10] != (entrySnapshot | 1) &&
                         d[10] != (entrySnapshot | 3) && !live) || !length || length % kPage))
                         throw std::runtime_error("invalid shared memory entry");
                     if (length) {
                         if (!addr || length > maxSessionPayload - total || ++sections > maxSessionSections)
                             throw std::runtime_error("invalid shared Mach payload");
+                        if (semaphore) {
+                            auto view = session.importSemaphore(addr, length);
+                            auto object = std::make_shared<Semaphore>(0, false);
+                            auto alias = view && publishedImage && sender && audit.pid > 1 &&
+                                semaphores.size() < 4096 && object->attach(view, addr) ? newName() : 0;
+                            if (alias) {
+                                object->inFlight = 1;
+                                semaphores.emplace(alias, std::move(object));
+                            } else e.entryShortage = true;
+                            total += length;
+                            restorePort(alias);
+                            if (trace) std::fprintf(stderr, " ipc=semaphore accepted=%d ", int(bool(alias)));
+                            continue;
+                        }
                         auto view = fileReader ? session.fileMapping(addr, length, nullptr) : session.mapping(addr, length);
                         if (!view) throw std::runtime_error("failed to import shared Mach payload");
                         total += length;
