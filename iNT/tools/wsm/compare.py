@@ -9,7 +9,8 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
 BUILD = ROOT / "build"
-HOSTS = [BUILD / "iuwp.exe", ROOT / ".cache/wsm-probe/probe.exe"]
+UNICORN = BUILD / "iuwp.exe"
+HOSTS = [UNICORN, ROOT / ".cache/wsm-probe/probe.exe"]
 
 
 def check(name, args=(), code=0, stdout=b"", stderr=b"", *, options=()):
@@ -32,7 +33,10 @@ def check_limits():
     for options, guest in ((one, ("hello",)), (one, ("traps", "loop")), (timed, ("traps", "loop"))):
         for host in HOSTS:
             p = subprocess.run([host, *options, BUILD / guest[0], *guest[1:]], capture_output=True, timeout=5)
-            if p.returncode != 125 or p.stdout or b"execution budget" not in p.stderr:
+            # Unicorn distinguishes wall time from the instruction budget.
+            # The experimental host reports both limits as budget exhaustion.
+            expected = b"execution deadline" if options == timed and host == UNICORN else b"execution budget"
+            if p.returncode != 125 or p.stdout or expected not in p.stderr:
                 raise RuntimeError(f"{host.name} failed {options}: {p!r}")
         print(f"Matched {' '.join(guest)} interruption ({options[0]} {options[1]})")
 

@@ -2,6 +2,8 @@
 
 实验宿主通过 Rust 动态库复用工作区内 [共享 VM 和时钟](../../../core/ipc/src/)及 [DynarmicCpu](../../../engines/dynarmic/)，共用 iNT 的 Mach-O 加载器、Darwin 接口、IPA 启动器和 Win32 窗口。日常运行和桌面应用库仍默认使用 Unicorn。下文的 iOS 27.3、TapLamp 与 Aidoku v0.9-4 测量记录来自迁移前的实验版本。
 
+最新的 [Windows x64 后端对照研究](../../../docs/ios-arm64-backend.md)比较了 Unicorn、Dynarmic 和扩大页表后的探针，包含可复测的指令循环、Foundation 和 TapLamp 数据。
+
 ## 运行
 
 准备 PowerShell 7、uv、Visual Studio 的 MSVC x64 工具集和 Windows CMake 工具、Rust 1.90 x86_64-pc-windows-msvc 及 Cargo。从 `iNT/` 目录执行下列命令。脚本在子进程中设置构建环境，输出在 `.cache/wsm-probe`。
