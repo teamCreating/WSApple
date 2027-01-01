@@ -6105,3 +6105,9 @@ Local instruction microbenchmarks compared the previous two-lane build with this
 - Use the existing reduced preview on the initial tap refresh when the last full paint exceeded 100 ms. Keep a full-resolution follow-up. For scripted waits, include painting in the capture interval. In one 390x844 TapLamp run per build, first-to-fifth composition starts were 2.930 s before and 2.077 s after, with identical BMP hashes. This measures scripted cadence only. X took 4.63 s from pointer release to the next preview and 16.56 s to settle during a login transition.
 - X reached the username form without credentials. LangEasyLexis reached the first quiz in guest mode after downloading a book. Local shortcuts use client networking and the isolated test library. X and Musiver use software rendering. No accounts or external music servers were configured.
 - The IPA suite passed 44 tests with 4 skipped. All 15 GPU tests passed. Six firmware display, scroll and window tests passed after updating TapLamp to recognize a matched notifyd lifecycle on complete system roots while rejecting unrelated diagnostics. The keychain remains process-local and real-time performance is still limited.
+
+## 2027-01-01 23:31:49 +08:00 — Follow SwiftUI's scheduled display run loop
+
+Musiver could still stop partway through its welcome animation on relaunch. Schedule and remove the view graph timer on the loop supplied to the display link, including the dedicated rendering loop. Keep other application and scroll callbacks restricted to the main loop and make the background flag atomic. Rebuilt the bridge and passed the two display link tests, paging and TapLamp.
+
+Verified all three local shortcuts. X reopened its login options and LangEasyLexis retained the guest plan. Musiver showed the complete welcome screen with software rendering. Two Add Server attempts did not expose a configuration form. Server setup, music playback and persistent credentials remain unverified.

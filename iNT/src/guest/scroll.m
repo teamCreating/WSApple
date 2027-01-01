@@ -55,7 +55,7 @@ static _Bool diagnostics, uncapped;
 @public
     id target;
     SEL action;
-    _Bool takesLink, delivering;
+    _Bool takesLink, delivering, viewGraph;
     unsigned calls;
     CFRunLoopTimerRef timer;
     double time, interval, nextPulse;
@@ -168,7 +168,7 @@ static void (*invalidateLink)(id, SEL);
 
 // Schedule application callbacks and the SwiftUI view graph.
 // Leave QuartzCore and UIKit's own private scheduler callbacks alone.
-static unsigned clientArguments(id target, SEL action) {
+static unsigned clientArguments(id target, SEL action, _Bool *viewGraph) {
     Class cls = object_getClass(target);
     // Delegate proxies and KVO subclasses allocated at runtime have no
     // Mach-O image. Classify them by the nearest image-backed superclass,
@@ -179,9 +179,9 @@ static unsigned clientArguments(id target, SEL action) {
     if (!image) return 0;
     // SwiftUI schedules the app's view graph on a framework-owned link.
     // Without pulses an entrance animation can remain at its initial opacity.
-    if (strncmp(image, "/App/", 5) &&
-        (strcmp(image, "/System/Library/Frameworks/SwiftUICore.framework/SwiftUICore") ||
-         strcmp(class_getName(cls), "SwiftUI.ViewGraphDisplayLink"))) return 0;
+    *viewGraph = !strcmp(image, "/System/Library/Frameworks/SwiftUICore.framework/SwiftUICore") &&
+                 !strcmp(class_getName(cls), "SwiftUI.ViewGraphDisplayLink");
+    if (!*viewGraph && strncmp(image, "/App/", 5)) return 0;
     void *method = class_getInstanceMethod(cls, action);
     if (!method) return 0;
     char type[8];
@@ -196,17 +196,20 @@ static unsigned clientArguments(id target, SEL action) {
 
 static id create(id cls, SEL cmd, id display, id target, SEL action) {
     id link = makeLink(cls, cmd, display, target, action);
-    if (!link || !target || !action || CFRunLoopGetCurrent() != CFRunLoopGetMain()) return link;
+    if (!link || !target || !action) return link;
     _Bool scroll = action == @selector(_smoothScrollDisplayLink:) &&
         [target isKindOfClass:objc_getClass("UIScrollView")] &&
         [target respondsToSelector:@selector(_smoothScrollWithUpdateTime:)];
-    unsigned args = scroll ? 0 : clientArguments(target, action);
+    _Bool viewGraph = 0;
+    unsigned args = scroll ? 0 : clientArguments(target, action, &viewGraph);
+    if (!viewGraph && CFRunLoopGetCurrent() != CFRunLoopGetMain()) return link;
     if (scroll || args) {
         IUWPDisplayClock *clock = [IUWPDisplayClock new];
         CFRunLoopTimerContext context = {.info = link};
         clock->target = [target retain];
         clock->action = scroll ? 0 : action;
         clock->takesLink = args == 3;
+        clock->viewGraph = viewGraph;
         clock->time = CACurrentMediaTime();
         clock->timer = CFRunLoopTimerCreate(0, CFAbsoluteTimeGetCurrent() + period, period, 0, 0, pulse, &context);
         if (clock->timer) objc_setAssociatedObject(link, &key, clock, 1); // RETAIN_NONATOMIC
@@ -217,17 +220,25 @@ static id create(id cls, SEL cmd, id display, id target, SEL action) {
 
 // Keep the original scheduling and ownership. The timer borrows its link,
 // is owned by the associated clock, and follows the same run-loop modes.
+// SwiftUI can move rendering to its own run loop after the first pulse.
+// Follow the link's actual destination instead of forcing UI work onto it.
 static void add(id link, SEL cmd, NSRunLoop *loop, id mode) {
     addLink(link, cmd, loop, mode);
     IUWPDisplayClock *clock = clockFor(link);
-    if (clock && [loop getCFRunLoop] == CFRunLoopGetMain())
-        CFRunLoopAddTimer(CFRunLoopGetMain(), clock->timer, (CFStringRef)mode);
+    if (clock) {
+        CFRunLoopRef destination = [loop getCFRunLoop];
+        if (destination && (clock->viewGraph || destination == CFRunLoopGetMain()))
+            CFRunLoopAddTimer(destination, clock->timer, (CFStringRef)mode);
+    }
 }
 
 static void removeMode(id link, SEL cmd, NSRunLoop *loop, id mode) {
     IUWPDisplayClock *clock = clockFor(link);
-    if (clock && [loop getCFRunLoop] == CFRunLoopGetMain())
-        CFRunLoopRemoveTimer(CFRunLoopGetMain(), clock->timer, (CFStringRef)mode);
+    if (clock) {
+        CFRunLoopRef destination = [loop getCFRunLoop];
+        if (destination && (clock->viewGraph || destination == CFRunLoopGetMain()))
+            CFRunLoopRemoveTimer(destination, clock->timer, (CFStringRef)mode);
+    }
     removeLink(link, cmd, loop, mode);
 }
 

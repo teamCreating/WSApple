@@ -188,7 +188,9 @@ static NSUUID *vendorID(id device, SEL selector) {
 - (void)endBackgroundTask:(unsigned long)identifier {}
 @end
 
-static _Bool trace, interactive, needsFrame, background, activationFrame;
+static _Bool trace, interactive, needsFrame, activationFrame;
+// SwiftUI's rendering run loop also checks lifecycle state before a pulse.
+static _Atomic(_Bool) background;
 extern void (*iuwp_frame_marker)(const char *);
 extern int snprintf(char *, unsigned long, const char *, ...);
 
