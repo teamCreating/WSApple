@@ -870,9 +870,10 @@ public:
             // makes MobileGestalt wait five guest seconds for an impossible match.
             unsupported = chosen && m.id == ioNotify64 && event == "IOServiceMatched" &&
                           match->provider == "AppleDiagnosticDataAccessReadOnly";
-            // The scanout-only panel cannot hot-plug a GPU. A successful empty
-            // enumeration makes QuartzCore wait for one for 30 guest seconds.
-            if (!gpuService && scanout && display.available() && match->provider == "IOAcceleratorES" &&
+            // A display without a GPU service cannot hot-plug one. Returning
+            // an empty iterator makes QuartzCore retry for 30 guest seconds
+            // even for an offline IOSurface context with no scanout sink.
+            if (!gpuService && display.available() && match->provider == "IOAcceleratorES" &&
                 m.id == idroid::gen::MIG_io_service_get_matching_services_bin)
                 return response(m, int32_t(0xe00002c7)); // kIOReturnUnsupported
             if (match->provider == "AppleMobileFileIntegrity") service = amfiService;

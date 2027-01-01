@@ -247,6 +247,7 @@ private:
         put(out.data(), 0x40, uint64_t(p.offset));
         put(out.data(), 0x48, p.format);
         put(out.data(), 0x60, 0x01010000u | p.bytesPerElement);
+        put(out.data(), 0x64, p.cacheMode);
         put(out.data(), 0x78, e.shared ? e.header()->serial : 0x100001000ull + n);
         if (biPlanar(p.format)) {
             put(out.data(), 0x58, 2u);

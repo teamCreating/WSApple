@@ -2174,6 +2174,9 @@ class Ports {
                 std::fprintf(stderr, " mig=%u kr=%d", m.id, field<int32_t>(bytes.data() + 32));
                 if (bytes.size() == 40)
                     std::fprintf(stderr, " driver-kr=%x", field<uint32_t>(bytes.data() + 36));
+            } else if (trace && m.id == idroid::gen::MIG_mach_vm_read && !outOfLine.empty()) {
+                // Offset 32 is the high address word in a successful OOL reply.
+                std::fprintf(stderr, " mig=%u read-size=%zu kr=0", m.id, outOfLine.size());
             } else if (trace && request.size() >= 40 && m.remote != KernelMessages::bootstrap) {
                 std::fprintf(stderr, " mig=%u ndr=%u arg0=%u arg1=%u kr=%d", m.id,
                     unsigned(request[28]), field<uint32_t>(request.data() + 32),

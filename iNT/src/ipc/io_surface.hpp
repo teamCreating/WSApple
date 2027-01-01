@@ -27,6 +27,7 @@ inline constexpr uint32_t surfaceElementSize(uint32_t format) {
 
 struct IOSurfaceLayout {
     uint32_t width, height, stride, offset, format, allocSize, bytesPerElement;
+    uint32_t cacheMode = 0;
     bool operator==(const IOSurfaceLayout&) const = default;
 };
 
@@ -249,7 +250,7 @@ inline std::optional<IOSurfaceLayout> ioSurfaceLayout(std::span<const uint8_t> d
             info = {planes[0][PO], pitch, planes[0][PS]};
         } else if (fields[Stride] || fields[Bytes] || fields[Offset]) return std::nullopt;
         IOSurfaceLayout result{w, h, fields[Stride].value_or(pitch), 0, *fields[Format],
-                               fields[Alloc].value_or(0), fields[Bytes].value_or(bytes)};
+                               fields[Alloc].value_or(0), fields[Bytes].value_or(bytes), fields[CacheMode].value_or(0)};
         if (!validSurfaceLayout(result, info)) return std::nullopt;
         const auto luma = video ? info.lumaSize : pitch * h;
         for (unsigned i = 0; i < 2; ++i) {
@@ -273,7 +274,7 @@ inline std::optional<IOSurfaceLayout> ioSurfaceLayout(std::span<const uint8_t> d
     uint64_t end = offset + uint64_t(stride) * h;
     if (end > maxBytes) return std::nullopt;
     uint32_t size = fields[Alloc].value_or(uint32_t(end));
-    IOSurfaceLayout p{w, h, stride, offset, *fields[Format], size, bytes};
+    IOSurfaceLayout p{w, h, stride, offset, *fields[Format], size, bytes, fields[CacheMode].value_or(0)};
     if (!validSurfaceLayout(p)) return std::nullopt;
     return p;
 }

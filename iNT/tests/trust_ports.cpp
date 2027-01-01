@@ -1010,7 +1010,7 @@ static int mobileFramebuffer() {
             return !rpc(main, MIG_io_service_get_matching_services_bin, gpu) && msg[1] == 40 && msg[7] &&
                    !rpc(msg[7], MIG_io_iterator_next) && msg[1] == 40 && !msg[7];
         };
-        CHECK(enumerateEmpty());
+        CHECK(!rpc(main, MIG_io_service_get_matching_services_bin, gpu) && msg[1] == 36 && msg[8] == 0xe00002c7);
         app.kernel.scanout = [](iuwp::Frame, uint32_t, uint32_t) { return false; };
         CHECK(!rpc(main, MIG_io_service_get_matching_services_bin, gpu) && msg[1] == 36 && msg[8] == 0xe00002c7);
         CHECK(!rpc(main, MIG_io_service_get_matching_service_bin, gpu) && msg[1] == 40 && !msg[7]);
@@ -1409,7 +1409,7 @@ static int mobileFramebuffer() {
     panel.push_back(0x0b000001);
     keyField("IOSurfaceName");
     textField(0x89000000, "SpringBoard");
-    const iuwp::IOSurfaceLayout wide{1170, 2532, 4864, 0, 0x77333072, 12320768, 4};
+    const iuwp::IOSurfaceLayout wide{1170, 2532, 4864, 0, 0x77333072, 12320768, 4, 1024};
     CHECK(panel.size() * 4 == 392 && layout() == wide);
     auto invalidWide = wide;
     invalidWide.allocSize = wide.stride * wide.height - 1;
