@@ -4,6 +4,9 @@
 uint32_t inheritedNotificationService = 0;
 Clock::time_point inheritedNotificationPoll = Clock::time_point::min();
 static constexpr size_t maxSessionPayload = 16u << 20;
+// Live surfaces are already backed by sections. A double-buffered frame
+// can exceed the snapshot quota even when each surface fits on its own.
+static constexpr size_t maxSurfaceBatch = 2 * maxSessionPayload;
 // A single Core Animation transaction can carry more than 64 small
 // backing stores. Bound both per-message and pending section references
 // independently of the existing 16 MiB payload limit.
@@ -375,7 +378,7 @@ struct SendWait {
     std::map<uint32_t, uint32_t> exports, used;
     std::map<uint32_t, uint32_t> localOnce; // name -> local receiver until enqueue
     std::vector<uint32_t> moved;
-    size_t total = 0;
+    size_t total = 0, surfaceBytes = 0;
     Clock::time_point deadline = Clock::time_point::max();
     uint64_t bankGeneration = 0;
     // An acknowledged private send watch can replace retries until the
@@ -433,13 +436,16 @@ Clock::time_point sendPoll = Clock::time_point::max();
 bool canHoldSend(const SendWait& packet) const {
     // Bound every retained resource independently of guest thread count.
     if (senders.size() >= 64) return false;
+    size_t surfaceBytes = packet.surfaceBytes;
     size_t payload = packet.total, sections = packet.snapshots.size(), aliases = packet.exports.size();
     for (auto& pending : senders) {
         payload += pending->total;
+        surfaceBytes += pending->surfaceBytes;
         sections += pending->snapshots.size();
         aliases += pending->exports.size();
     }
-    return payload <= maxSessionPayload && sections <= maxSessionSections && aliases <= 256;
+    return payload <= maxSessionPayload && surfaceBytes <= maxSurfaceBatch &&
+           sections <= maxSessionSections && aliases <= 256;
 }
 
 uint32_t anonymousHandoff(const idroid::ipc::MsgArgs& m, Bytes bytes) const {
@@ -848,7 +854,9 @@ std::optional<uint32_t> sendShared(Guest& guest, idroid::ipc::MsgArgs m, std::op
                     return rejected("surface");
                 const bool named = entry.purge && entry.purge->prefix;
                 auto length = uint32_t(entry.size() + (named || entry.dataOffset ? kPage : 0));
-                if (length > maxSessionPayload - total ||
+                auto& charged = entry.surface ? packet->surfaceBytes : total;
+                auto limit = entry.surface ? maxSurfaceBatch : maxSessionPayload;
+                if (length > maxSessionPayload || length > limit - charged ||
                     snapshots.size() + (entry.fileTail ? 2 : 1) > maxSessionSections) return sendTooLarge;
                 uint64_t temporary = entry.sessionAddress;
                 if (entry.policy.state) {
@@ -868,7 +876,7 @@ std::optional<uint32_t> sendShared(Guest& guest, idroid::ipc::MsgArgs m, std::op
                     std::memcpy(view.get(), entry.bytes.data(), length);
                     snapshots.push_back(std::move(view));
                 }
-                total += length;
+                charged += length;
                 if (entry.fileTail) {
                     if (bytes.size() > 65536 - 16) return sendTooLarge;
                     auto tailAddress = readerAddress(entry.fileTail, kPage, 0);
@@ -1416,7 +1424,7 @@ void pollShared(uint32_t requested = 0) {
             throw std::runtime_error("unsupported session reply disposition");
         auto n = descriptors(e);
         if (n) {
-            size_t total = 0, sections = 0;
+            size_t total = 0, surfaceBytes = 0, sections = 0;
             auto rest = std::span(e.bytes).subspan(28);
             auto importPort = [&](uint32_t raw, uint8_t disposition) {
                 if (!raw || raw == UINT32_MAX) return raw;
@@ -1510,7 +1518,10 @@ void pollShared(uint32_t requested = 0) {
                         d[10] != (entrySnapshot | 3) && !live) || !length || length % kPage))
                         throw std::runtime_error("invalid shared memory entry");
                     if (length) {
-                        if (!addr || length > maxSessionPayload - total || ++sections > maxSessionSections)
+                        auto& charged = surface ? surfaceBytes : total;
+                        auto limit = surface ? maxSurfaceBatch : maxSessionPayload;
+                        if (!addr || length > maxSessionPayload || length > limit - charged ||
+                            ++sections > maxSessionSections)
                             throw std::runtime_error("invalid shared Mach payload");
                         if (semaphore) {
                             auto view = session.importSemaphore(addr, length);
@@ -1528,7 +1539,7 @@ void pollShared(uint32_t requested = 0) {
                         }
                         auto view = fileReader ? session.fileMapping(addr, length, nullptr) : session.mapping(addr, length);
                         if (!view) throw std::runtime_error("failed to import shared Mach payload");
-                        total += length;
+                        charged += length;
                         if (broker) {
                             PeerIdentity target;
                             std::memcpy(&target, view.get(), sizeof target);

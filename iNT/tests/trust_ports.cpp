@@ -3239,6 +3239,24 @@ static int bootSurfacePorts(auto& tx, auto& rx, uint32_t inbox, auto receive, ui
     }
     CHECK(!rx.trap(M_iokit_user_client_trap, {target, 5, lookup[4]}) && views.empty());
     CHECK(!rpc(rx, target, lookup) && msg[1] == 36 && msg[8]);
+
+    // Two 9 MiB pixel buffers plus headers must fit together. A fourth
+    // such descriptor exceeds the live batch quota without consuming refs.
+    auto large = linearSurface(format);
+    large[15] = large[23] = 1536;
+    CHECK(!rpc(tx, source, large) && sent[1] == 340 && sent[16]);
+    make[4] = sent[16];
+    CHECK(!rpc(tx, source, make) && sent[1] == 60 && sent[11]);
+    auto big = sent[11];
+    const uint32_t excess[]{0x80000013, 76, tx.dest, 0, 0, 101, 4, big, 0, 19 << 16,
+                            big, 0, 19 << 16, big, 0, 19 << 16, big, 0, 17 << 16};
+    CHECK(tx.send(excess) == 0x1000000e);
+    const uint32_t pair[]{0x80000013, 52, tx.dest, 0, 0, 101, 2, big, 0, 19 << 16, big, 0, 17 << 16};
+    CHECK(!tx.send(pair) && !receive(inbox) && msg[1] == 52 && msg[7] && msg[10]);
+    auto first = msg[7], second = msg[10];
+    CHECK(!rx.trap(M__kernelrpc_mach_port_deallocate_trap, {rx.task, first}));
+    CHECK(!rx.trap(M__kernelrpc_mach_port_deallocate_trap, {rx.task, second}));
+    CHECK(!tx.trap(M_iokit_user_client_trap, {source, 5, make[4]}));
     return 0;
 }
 

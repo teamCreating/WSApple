@@ -5933,3 +5933,9 @@ The sf7 trace boot reused a private clone of the Lite stock volume with networki
 The sf8 offline boot (divisor 10, serviceProfile=idroid, exit 0) reached the tab overview, Safari start page and address keyboard. MobileSafari 190 and GPU 246 passed semaphores to WebContent 244, which successfully signalled them. After accepting two 9,469,952-byte GPU surfaces it hit reason=surface on a 1,676-byte MOVE_SEND to Safari and trapped in JavaScriptCore+0xaec67c.
 
 Stage an additional reference to the original received section for the lifetime of a pending surface send. The guest mapping retains its own independent lease. Validate the source, length and bridge before staging. The third-task test now receives the relayed surface at the supervisor port and observes writes from both endpoints for both tested pixel formats. Both native port suites and all 55 bridge tests passed.
+
+## 2027-01-01 15:27:08 +08:00 — Account for live IOSurface batches separately from Mach snapshots
+
+In sf9 (serviceProfile=idroid, divisor 8, exit 0), MobileSafari 232 launched and the software keyboard submitted data:,ok. WebContent 273 accepted semaphores from Safari and GPU 274 and two shared surfaces. Its 1,684-byte message with two descriptors returned MACH_SEND_TOO_LARGE and JavaScriptCore trapped at +0xaec688. The address bar changed to data: but the page was blank.
+
+Charge existing live surface references separately from copied payloads. Limit the surface batch and all parked sends together to 32 MiB, while retaining the 16 MiB single-section and ordinary payload limits and the receiver's existing memory-entry quota. Both native port suites passed. For both pixel formats, a four-descriptor overdraw preserves the right and two 1536 by 1536 buffers fit in one message.
