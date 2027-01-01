@@ -157,10 +157,10 @@ def other_boot():
     return int(result.strip()) > 0
 
 
-def ready():
+def ready(min_available=8500):
     while True:
         a = sample()
-        if a["other"] or a["headroom"] < 7500 or a["available"] < 8500:
+        if a["other"] or a["headroom"] < 7500 or a["available"] < min_available:
             log("Waiting for isolated boot", a)
             time.sleep(25)
             continue
@@ -171,7 +171,7 @@ def ready():
         time.sleep(5)
         b = sample()
         load = 1 - (b["idle"] - a["idle"]) / (b["total"] - a["total"])
-        if not b["other"] and b["headroom"] >= 7500 and b["available"] >= 8500 and load < .45 and not other_boot():
+        if not b["other"] and b["headroom"] >= 7500 and b["available"] >= min_available and load < .45 and not other_boot():
             return round(load * 100, 1)
         log("Waiting for background CPU", round(load * 100, 1))
         time.sleep(10)
@@ -190,7 +190,10 @@ def run(args, tag):
     exe = folder / "iuwp.exe"
     counters = folder / "counters"
     counters.mkdir()
-    shutil.copy2(args.build / str(variant) / "iuwp.exe", exe)
+    host = args.build / str(variant) / "iuwp.exe"
+    if args.directory_host and trial:
+        host = args.directory_host
+    shutil.copy2(host, exe)
     shutil.copy2(args.build / "iuwp_phase3.dll", folder)
     shutil.copytree(args.build / "Runtime", folder / "Runtime")
     evidence = folder / "boot"
@@ -198,7 +201,7 @@ def run(args, tag):
            if not k.upper().startswith(("IUWP_", "WSM_"))}
     env.update(IUWP_BOOT_NATIVE_BODIES="1", IUWP_DYLD_PREWARM=str(args.build / "history"))
     if j == 2:
-        env["IUWP_BOOT_NATIVE_PRODUCERS"] = str(int(trial))
+        env["IUWP_BOOT_NATIVE_PRODUCERS"] = "1" if args.directory_host else str(int(trial))
     if j == 4:
         env["IUWP_JIT_PRECISE"] = str(int(trial))
     command = [sys.executable, "-B", args.tree / "iNT/tests/phase5a.py", args.sysroot,
@@ -212,6 +215,11 @@ def run(args, tag):
     meta = dict(tag=tag, sha=digest(exe), bridge=digest(folder / "iuwp_phase3.dll"),
                 efficiency=topology(), variant=variant, profile=args.profile, limit=args.seconds,
                 slots=args.slots, gpu=bool(args.gpu))
+    if args.directory_host:
+        command.remove("--boot-metrics")
+        env["IUWP_PROFILE_TRANSLATION"] = "1"
+        meta.update(directory=trial, producers=env["IUWP_BOOT_NATIVE_PRODUCERS"],
+                    gpu_sha=digest(args.gpu), trace=True)
     free = shutil.disk_usage(folder).free
     if free < 12000 * 2**20:
         raise RuntimeError(f"Only {free >> 20} MiB free before {tag}")
@@ -219,7 +227,7 @@ def run(args, tag):
         from volume import clone
         if args.profile != "idroid":
             raise ValueError("The stock volume is an iDroid profile")
-        ready()
+        ready(args.min_available)
         target = folder / ("v" * (len(str(args.seed)) - len(str(folder)) - 1))
         if len(str(target)) != len(str(args.seed)):
             raise ValueError("Shorten the output directory for equal length data paths")
@@ -234,7 +242,7 @@ def run(args, tag):
     if args.divisor != 1:
         command.extend(["--boot-clock-divisor", str(args.divisor)])
     meta["divisor"] = args.divisor
-    meta["preload"] = ready()
+    meta["preload"] = ready(args.min_available)
     meta["diskBeforeMiB"] = shutil.disk_usage(folder).free >> 20
     if meta["diskBeforeMiB"] < 12000:
         raise RuntimeError("Not enough disk after waiting")
@@ -274,6 +282,9 @@ if __name__ == "__main__":
     for flag in ("build", "tree", "output", "sysroot"):
         parser.add_argument("--" + flag, required=True, type=lambda s: Path(s).resolve())
     parser.add_argument("--seed", type=lambda s: Path(s).resolve())
+    parser.add_argument("--directory-host", type=lambda s: Path(s).resolve(),
+                        help="JIT 2 B executable for a traced iDroid directory comparison")
+    parser.add_argument("--min-available", type=int, default=8500, help="minimum available RAM in MiB")
     parser.add_argument("--divisor", type=int, default=1)
     parser.add_argument("--gpu", type=lambda s: Path(s).resolve())
     parser.add_argument("--seconds", type=int, default=180)
@@ -281,6 +292,16 @@ if __name__ == "__main__":
     parser.add_argument("--profile", choices=["full", "idroid"], default="full")
     parser.add_argument("tags", nargs="+")
     args = parser.parse_args()
+    if args.directory_host:
+        if (args.profile != "idroid" or not args.gpu or not args.seed or
+                any(not tag.startswith("2") for tag in args.tags)):
+            parser.error("Directory trials require JIT 2, iDroid, a seed volume and the GPU bridge")
+        with (args.seed / ".iuwp-boot-memory.bin").open("rb") as f:
+            header = f.read(12)
+        if header[:8] != b"IUWPBM01" or not 2 <= int.from_bytes(header[8:], "little") <= 8:
+            parser.error("Incompatible volume for the JIT 2 host")
+        if digest(args.directory_host) == digest(args.build / "2/iuwp.exe"):
+            parser.error("Directory trials need distinct baseline and candidate hosts")
     args.output.mkdir(parents=True, exist_ok=True)
     with locked():
         for tag in args.tags:

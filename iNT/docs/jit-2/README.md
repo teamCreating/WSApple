@@ -1,7 +1,8 @@
 # JIT 2 · Additional native body producers
 
-The [directory unit probe](directory.md) measures a later lookup change.
-All system trials below predate that change.
+The [directory unit probe](directory.md) and [iDroid Lite system comparison](lite.md)
+measure the later lookup change. Full-service testing is on hold.
+The historical trials on this page predate that change.
 
 Measured locally on 2027-01-01 (UTC+08:00) from npu 5a63030 and 28dfcae.
 One full-service cold boot per arm, B then A, with a separate test-only probe.

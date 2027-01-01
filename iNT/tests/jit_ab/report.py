@@ -46,11 +46,16 @@ def host_cost(series):
                 min_disk_mib=min(x["diskMiB"] for x in series))
 
 
-def log_stats(folder, divisor):
+def log_stats(folder, divisor, trace=False):
     text = (folder / "startup.stderr.log").read_text(encoding="utf-8", errors="replace")
     first = re.search(r"metric-first-clock tick=(\d+)", text)
     ticks = list(map(int, re.findall(r"metric-spawn pid=\d+ suspended=\d+ tick=(\d+)", text)))
     result = {"spawns": len(ticks)}
+    if trace:
+        # The metrics-only clock markers are absent in syscall traces.
+        result["spawns"] = len(re.findall(
+            r"^pc=[0-9a-f]+ posix_spawn\[244\] .*? pid=\d+ host-pid=\d+ suspended=\d+ -> 0$",
+            text, re.M))
     for n in (64, 128, 192, 256, 320, 384):
         result[f"spawn{n}_s"] = (round((ticks[n-1] - int(first[1])) * divisor / FREQUENCY, 3)
                                   if first and len(ticks) >= n else None)
@@ -62,7 +67,7 @@ def log_stats(folder, divisor):
             paths.setdefault(int(pid), []).append(path)
     result["logged_images"] = sum(map(len, paths.values()))
     result["springboard"] = any(p.endswith("/SpringBoard") for group in paths.values() for p in group)
-    return result
+    return result, paths
 
 
 def panel_stats(folder, info, meta, divisor):
@@ -94,7 +99,7 @@ def panel_stats(folder, info, meta, divisor):
     return result
 
 
-def read_arm(path):
+def read_arm(path, images=()):
     meta = json.loads((path/"run.json").read_text())
     series = [json.loads(line) for line in (path/"host.jsonl").read_text().splitlines()]
     info = json.loads((path/"boot/phase5a.json").read_text(encoding="utf-8-sig"))
@@ -104,18 +109,31 @@ def read_arm(path):
                 guest_s=round(meta["timing"]["guestRunMs"]/1000, 3))
     item.update(host_cost(series))
     divisor = info["bootClockDivisor"]
-    item.update(log_stats(path/"boot", divisor))
+    logged, programs = log_stats(path/"boot", divisor, meta.get("trace", False))
+    item.update(logged)
     if meta.get("seed"):
         item.update(panel_stats(path/"boot", info, meta, divisor))
+    if meta.get("trace"):
+        item.update(directory=meta["directory"], producers=meta["producers"],
+                    gpu_sha=meta["gpu_sha"], mode=info["bootMode"], evidence=info["evidenceMode"],
+                    first_frame=info["firstFrame"], home_screen=info["homeScreen"],
+                    operable=info["timing"]["operable"])
+        if "panel" in meta:
+            prefix = host_cost([row for row in series if row["tick"] <= meta["panel"]])
+            for key in ("host_cpu_s", "host_gcycles", "other_pct"):
+                item["to_panel_poll_" + key] = prefix[key]
     cpus = meta["efficiency"]
     totals = collections.Counter()
     sites, overflow, engines = [], 0, 0
+    starts = collections.defaultdict(list)
     keys = FIELDS + DETAILS[meta["variant"]]
     if not keys[len(FIELDS):]:
         keys = FIELDS + ["heat_samples", "spared"]
     for f in sorted((path/"counters").glob("*.bin")):
         with f.open("rb") as stream:
             rec = dict(zip(keys, TOTAL.unpack(stream.read(TOTAL.size))))
+            if images:
+                starts[rec["guest"]].append(rec["start"])
             n = rec["samples"]
             overflow += max(n-4096, 0)
             for pc, flags, cflags, size, length, cpu, tick in SITE.iter_unpack(
@@ -127,6 +145,18 @@ def read_arm(path):
             engines += 1
     if not engines or not sites:
         raise ValueError(f"Missing probes in {path}")
+    if images:
+        # An exec may create a second engine in one PID. Only pair unambiguous
+        # sequences, as in matched.py. These are attach times, not readiness.
+        by_image = collections.defaultdict(list)
+        for pid, names in programs.items():
+            stamps = starts[pid]
+            if len(names) == len(stamps) == len(set(stamps)):
+                for name, stamp in zip(names, sorted(stamps)):
+                    by_image[Path(name).name].append(stamp)
+        for name in images:
+            stamps = by_image[name]
+            item[f"{name}_attach_s"] = (min(stamps) - meta["tick"]) / 1000 if stamps else None
     seen = set()
     owners = {}
     same = cross = any_repeat = on_big = 0
@@ -154,9 +184,11 @@ def read_arm(path):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
+    parser.add_argument("--image", action="append", default=[],
+                        help="report earliest observed engine attach for a worker basename")
     parser.add_argument("arms", nargs="+", type=Path)
     args = parser.parse_args()
-    rows = [read_arm(folder) for folder in args.arms]
+    rows = [read_arm(folder, args.image) for folder in args.arms]
     output = csv.DictWriter(sys.stdout, fieldnames=list(dict.fromkeys(k for row in rows for k in row)),
                             lineterminator="\n")
     output.writeheader()
