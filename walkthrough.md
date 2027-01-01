@@ -5861,3 +5861,10 @@ Built and linked the merged Windows x64 host and passed all 40 ARM64 runtime tes
 ## 2027-01-01 13:13:07 +08:00 | Reconcile local main with the published Perf 2 merge
 
 Integrated the published Perf 2 merge (c8e3a01) with the local main history. Preserved the local scheduling and JIT changes, retained both walkthrough histories, and verified that the integrated service image fixture passed on temporary mounts and three signed firmware samples. The other local commits remain separate from the published Perf 2 merge.
+
+## 2027-01-01 13:16:30 UTC+08:00 · Developer-only system service profiles and launch controls
+
+- Ordinary launches use Lite (iDroid). The developer dialog selects Lite, experimental Full or a custom policy. Disabling developer mode retains the chosen profile while restoring the normal launch plan. Preserve legacy Full and app service settings, existing Lite and Full volumes, and give each custom policy path a separate data volume.
+- Map the system controls to wsapple.ps1 and the native boot interface. Lite always requests idle exit. GPU policy is separate from the service profile. Added display and capture modes, execution limits, session-only guest and system environment entries, CPU and IPC controls and x64 translation sharing. An explicit --trace-boot-ipc request enables boot IPC tracing after inherited private session flags have been removed.
+- Give app launches automatic, private in-process, isolated and disabled clipboard choices and automatic, original or disabled notifyd. Private boards select UIKit as required by the app CLI.
+- Verified a warning-free Release build, developer plan and migration tests, support and storage checks, and isolated WinUI automation with a prepared 24C69 system root. Confirmed the normal Lite view, Full selection, saved settings and return to Lite. Two offline smoke boots used independent temporary volumes and reached launchd. Only Lite enabled the iDroid policy and automatic idle exit. Both stopped at the requested 50,000-instruction limit (exit 125), before SpringBoard.

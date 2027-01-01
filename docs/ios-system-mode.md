@@ -6,7 +6,7 @@
 
 | 入口 | Lite 选择方式 |
 | --- | --- |
-| 启动器 | 保持“完整服务”关闭 |
+| 启动器 | 普通模式固定为 Lite。开发者模式下选择“系统服务 → Lite · 精简服务（iDroid）” |
 | `wsapple.ps1 ios --boot` 和 `phase5a.py` | `--service-profile idroid` |
 | `test.ps1 -Suite Phase5A-iOS` 整机采集 | `-ServiceProfile idroid` |
 | JIT 启动对比脚本 | 显式传入 `--profile idroid`，省略时脚本会选择 Full |

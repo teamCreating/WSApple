@@ -344,6 +344,12 @@ public sealed partial class MainWindow : Window
 
     void ShowDeveloperStatus()
     {
+        var effective = developer.Enabled ? developer : new DeveloperSettings();
+        BootSummary.Text = resources.GetString("Profile_" + effective.ServiceProfile);
+        BootDetails.Text = developer.Enabled
+            ? string.Format(resources.GetString("BootSummaryFormat"), resources.GetString("Output_" + effective.Output),
+                resources.GetString("Dev_" + effective.GpuMode), effective.ProcessLimit)
+            : resources.GetString("BootDefaultHint");
         DeveloperNetwork.Text = string.Format(resources.GetString("DevAccess"),
             resources.GetString("Dev_" + developer.SystemNetwork), resources.GetString("Dev_" + developer.AppNetwork));
         DeveloperBadge.Visibility = developer.Enabled ? Visibility.Visible : Visibility.Collapsed;
@@ -376,7 +382,7 @@ public sealed partial class MainWindow : Window
     async void StartSystem(object sender, RoutedEventArgs e)
     {
         if (booting || busy) return;
-        Record("Starting system");
+        Record($"Starting system: {developer.EffectiveProfile}");
         booting = true;
         Boot.IsEnabled = CompatibilityClock.IsEnabled = Settings.IsEnabled = false;
         Boot.Content = "系统运行中";
@@ -386,8 +392,11 @@ public sealed partial class MainWindow : Window
                 System.Text.Encoding.UTF8.GetBytes(Path.GetFullPath(system).ToUpperInvariant()));
             var volume = Path.Combine(State, "SystemData", Convert.ToHexString(key)[..16]);
             var plan = developer.SystemPlan(system, volume, CompatibilityClock.IsChecked == true);
+            int capture = Array.FindIndex(plan.Arguments, arg => arg is "--frame" or "--boot-touch-test");
+            if (capture >= 0) Directory.CreateDirectory(Path.GetDirectoryName(volume)!);
             await Shell("wsapple.ps1", plan.Arguments, plan: plan);
-            Message("系统会话已结束。");
+            Message(capture < 0 ? resources.GetString("BootEnded") :
+                string.Format(resources.GetString("BootCapture"), plan.Arguments[capture + 1]));
         }
         catch (Exception ex) { Message(ex.Message, InfoBarSeverity.Error); }
         finally { booting = false; Boot.IsEnabled = CompatibilityClock.IsEnabled = true; Settings.IsEnabled = !busy; Boot.Content = "启动系统"; }

@@ -98,22 +98,17 @@
   <data name="DevClock.Header" xml:space="preserve"><value>Clock divisor (1–64)</value></data>
   <data name="DevClockHint" xml:space="preserve"><value>At 3, one guest second takes three host seconds. Use 6 for the compatibility clock.</value></data>
   <data name="DevRealtime" xml:space="preserve"><value>Networking requires real time. The effective divisor is 1 until networking is off.</value></data>
-  <data name="DevFullServices.Content" xml:space="preserve"><value>Use the full service profile</value></data>
-  <data name="DevServicesHint.Text" xml:space="preserve"><value>Uses a separate data volume. Turn off to return to the default iDroid volume.</value></data>
   <data name="DevAppNpu.Content" xml:space="preserve"><value>Allow Core ML to use the NPU</value></data>
   <data name="DevMetal.Content" xml:space="preserve"><value>Allow Metal acceleration</value></data>
   <data name="DevUIKit.Content" xml:space="preserve"><value>Force the UIKit bridge</value></data>
   <data name="DevReuse.Content" xml:space="preserve"><value>Reuse running windows</value></data>
   <data name="DevGroup.Content" xml:space="preserve"><value>Select a single private app group automatically</value></data>
-  <data name="DevPasteboard.Content" xml:space="preserve"><value>Allow automatic and saved clipboard settings</value></data>
-  <data name="DevNotifications.Content" xml:space="preserve"><value>Allow automatic notifyd startup</value></data>
   <data name="DevAutoHint.Text" xml:space="preserve"><value>Features still require compatible hardware, components and apps. Environment overrides still apply.</value></data>
   <data name="DevLogs.Content" xml:space="preserve"><value>Save system and app session logs</value></data>
   <data name="DevMetrics.Content" xml:space="preserve"><value>Record system boot metrics</value></data>
   <data name="DevServiceTrace.Content" xml:space="preserve"><value>Trace application services</value></data>
   <data name="DevTrace.Content" xml:space="preserve"><value>Trace system and app execution</value></data>
   <data name="DevLogHint.Text" xml:space="preserve"><value>Metrics and tracing automatically save the relevant logs. Each log is limited to 256 MiB and may include paths or private data. Tracing can slow down sessions.</value></data>
-  <data name="DevValidation.Text" xml:space="preserve"><value>Enter whole numbers for the process limit and clock divisor.</value></data>
   <data name="DevLoadError" xml:space="preserve"><value>Could not load developer settings. Default launch settings are in use.</value></data>
   <data name="DevSaved" xml:space="preserve"><value>Developer settings saved for new sessions.</value></data>
   <data name="DevOff" xml:space="preserve"><value>Developer mode is off. Default launch settings restored.</value></data>
@@ -154,4 +149,55 @@
   <data name="SpaceChange" xml:space="preserve"><value>Change location…</value></data>
   <data name="SpaceFuture" xml:space="preserve"><value>Changing this location affects future downloads and installs. Existing files stay in place.</value></data>
   <data name="SpaceOther" xml:space="preserve"><value>Other storage locations</value></data>
+  <data name="BootProfile.Header" xml:space="preserve"><value>System services</value></data>
+  <data name="Profile_idroid" xml:space="preserve"><value>Lite · Reduced services (iDroid)</value></data>
+  <data name="Profile_full" xml:space="preserve"><value>Full · Complete services</value></data>
+  <data name="Profile_custom" xml:space="preserve"><value>Custom · Policy file</value></data>
+  <data name="ProfileHint_idroid" xml:space="preserve"><value>Skips initial setup on a fresh volume. Idle exit is required by the iDroid policy.</value></data>
+  <data name="ProfileHint_full" xml:space="preserve"><value>Experimental. Uses a separate data volume and can require more memory. GPU mode is independent.</value></data>
+  <data name="ProfileHint_custom" xml:space="preserve"><value>Use a trusted service policy instead of a preset. Each policy path has its own volume.</value></data>
+  <data name="BootPolicy.Header" xml:space="preserve"><value>Service policy · absolute TSV path</value></data>
+  <data name="BootIdle.Content" xml:space="preserve"><value>Allow idle services to exit</value></data>
+  <data name="BootOutput.Header" xml:space="preserve"><value>System display output</value></data>
+  <data name="Output_window" xml:space="preserve"><value>Interactive window</value></data>
+  <data name="Output_windowFrame" xml:space="preserve"><value>Window and BMP capture</value></data>
+  <data name="Output_frame" xml:space="preserve"><value>BMP capture only</value></data>
+  <data name="Output_touch" xml:space="preserve"><value>Offline touch diagnostics</value></data>
+  <data name="Output_headless" xml:space="preserve"><value>Display without a window</value></data>
+  <data name="Output_noDisplay" xml:space="preserve"><value>No display device</value></data>
+  <data name="BootWindowHint" xml:space="preserve"><value>Optional limits apply to each boot. Captures go to Launcher/SystemData.</value></data>
+  <data name="BootLimitHint" xml:space="preserve"><value>Without a window, set a timeout or instruction limit. Logs are saved automatically.</value></data>
+  <data name="BootTimeout.Header" xml:space="preserve"><value>Timeout in milliseconds · optional</value></data>
+  <data name="BootInstructions.Header" xml:space="preserve"><value>Instruction limit · optional</value></data>
+  <data name="BootPerformance.Header" xml:space="preserve"><value>CPU, translation and IPC</value></data>
+  <data name="BootCpu.Content" xml:space="preserve"><value>Force CPU composition</value></data>
+  <data name="BootHeadroom.Content" xml:space="preserve"><value>Reserve CPU headroom</value></data>
+  <data name="BootInherit.Text" xml:space="preserve"><value>A dash inherits the host setting. Check to enable or clear to disable.</value></data>
+  <data name="BootReserve.Content" xml:space="preserve"><value>Reserve IPC server threads</value></data>
+  <data name="BootBodies.Content" xml:space="preserve"><value>Share translated code on x64</value></data>
+  <data name="BootProducers.Content" xml:space="preserve"><value>Allow peer workers to publish shared code</value></data>
+  <data name="BootEnvironment.Header" xml:space="preserve"><value>Guest environment</value></data>
+  <data name="BootEnvHint.Text" xml:space="preserve"><value>One NAME=VALUE per line. Used until the launcher closes. Values appear in process arguments. Avoid secrets.</value></data>
+  <data name="BootSystemEnv.Header" xml:space="preserve"><value>System-wide</value></data>
+  <data name="BootGuestEnv.Header" xml:space="preserve"><value>Initial process</value></data>
+  <data name="BootIpcTrace.Content" xml:space="preserve"><value>Trace system IPC and enable detailed boot tracing</value></data>
+  <data name="BootInvalidNumbers" xml:space="preserve"><value>Use positive whole numbers within the supported limits. Leave optional limits blank to disable them.</value></data>
+  <data name="BootInvalidPolicy" xml:space="preserve"><value>Enter the absolute path of an existing policy file.</value></data>
+  <data name="BootInvalidEnv" xml:space="preserve"><value>Use unique, non-reserved names and one NAME=VALUE per line.</value></data>
+  <data name="BootTouchOffline" xml:space="preserve"><value>Turn off system networking for touch diagnostics.</value></data>
+  <data name="BootInvalidDisplay" xml:space="preserve"><value>Use a positive display size such as 390x844@3.</value></data>
+  <data name="BootSummaryFormat" xml:space="preserve"><value>{0} · GPU: {1} · Up to {2} processes</value></data>
+  <data name="BootDefaultHint" xml:space="preserve"><value>Start iOS in a separate window with persistent system data.</value></data>
+  <data name="BootEnded" xml:space="preserve"><value>System session ended.</value></data>
+  <data name="BootCapture" xml:space="preserve"><value>Session ended. Capture target: {0}</value></data>
+  <data name="DevPasteboard.Header" xml:space="preserve"><value>Clipboard service</value></data>
+  <data name="DevNotifications.Header" xml:space="preserve"><value>Notification service</value></data>
+  <data name="DevBoardHint.Text" xml:space="preserve"><value>Private clipboard modes require UIKit. Isolated clipboard and original notifyd require the x64 host.</value></data>
+  <data name="Board_auto" xml:space="preserve"><value>Automatic and saved settings</value></data>
+  <data name="Board_local" xml:space="preserve"><value>Private · in process</value></data>
+  <data name="Board_isolated" xml:space="preserve"><value>Private · separate process</value></data>
+  <data name="Board_off" xml:space="preserve"><value>Off</value></data>
+  <data name="Notify_auto" xml:space="preserve"><value>Automatic</value></data>
+  <data name="Notify_original" xml:space="preserve"><value>Require original notifyd</value></data>
+  <data name="Notify_off" xml:space="preserve"><value>Off</value></data>
 </root>

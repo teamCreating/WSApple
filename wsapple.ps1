@@ -45,10 +45,17 @@ foreach ($key in $private + @('WSM_SESSION_JOB', 'WSM_PHASE5', 'IUWP_PRIVATE_APP
     [void]$start.Environment.Remove($key)
 }
 $profileIndex = -1
+$ipcTraceIndex = -1
 $policy = $null
 $coreMlSession = $null
 [void]$start.Environment.Remove('IUWP_BOOT_COREML')
 if ($Platform -eq 'ios' -and $args[1] -ceq '--boot') {
+    # An explicit request applies only to this boot. Never trust inherited session flags.
+    $ipcTraceIndex = [Array]::IndexOf($args, '--trace-boot-ipc')
+    if ($ipcTraceIndex -ge 0) {
+        if (($args -ceq '--trace-boot-ipc').Count -gt 1) { throw 'Use --trace-boot-ipc only once.' }
+        $start.Environment['IUWP_BOOT_IPC_TRACE'] = '1'
+    }
     $rootIndex = [Array]::IndexOf($args, '--sysroot')
     $profileIndex = [Array]::IndexOf($args, '--service-profile')
     $dataIndex = [Array]::IndexOf($args, '--system-data')
@@ -103,6 +110,10 @@ try {
         }
     }
     for ($index = 1; $index -lt $args.Count; ++$index) {
+        if ($index -eq $ipcTraceIndex) {
+            if ($args -cnotcontains '--trace') { $start.ArgumentList.Add('--trace') }
+            continue
+        }
         if ($index -eq $profileIndex) { ++$index; continue }
         $start.ArgumentList.Add($args[$index])
         if ($index -eq 1 -and $policy) {

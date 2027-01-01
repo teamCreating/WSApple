@@ -98,22 +98,17 @@
   <data name="DevClock.Header" xml:space="preserve"><value>时钟除数（1–64）</value></data>
   <data name="DevClockHint" xml:space="preserve"><value>设为 3 时，系统内 1 秒对应本机 3 秒。设为 6 可使用兼容时钟。</value></data>
   <data name="DevRealtime" xml:space="preserve"><value>联网要求原速时钟。关闭网络前，实际除数为 1。</value></data>
-  <data name="DevFullServices.Content" xml:space="preserve"><value>使用完整服务配置</value></data>
-  <data name="DevServicesHint.Text" xml:space="preserve"><value>完整服务使用独立的数据卷。关闭此项即可返回默认 iDroid 数据卷。</value></data>
   <data name="DevAppNpu.Content" xml:space="preserve"><value>允许 Core ML 使用 NPU</value></data>
   <data name="DevMetal.Content" xml:space="preserve"><value>允许 Metal 加速</value></data>
   <data name="DevUIKit.Content" xml:space="preserve"><value>强制使用 UIKit 桥</value></data>
   <data name="DevReuse.Content" xml:space="preserve"><value>复用运行中的窗口</value></data>
   <data name="DevGroup.Content" xml:space="preserve"><value>自动选择唯一的私有应用组</value></data>
-  <data name="DevPasteboard.Content" xml:space="preserve"><value>允许自动及已保存的剪贴板设置</value></data>
-  <data name="DevNotifications.Content" xml:space="preserve"><value>允许自动启动 notifyd</value></data>
   <data name="DevAutoHint.Text" xml:space="preserve"><value>功能仍需兼容的硬件、组件和应用。已有环境变量限制仍然生效。</value></data>
   <data name="DevLogs.Content" xml:space="preserve"><value>保存系统和应用会话日志</value></data>
   <data name="DevMetrics.Content" xml:space="preserve"><value>记录系统启动指标</value></data>
   <data name="DevServiceTrace.Content" xml:space="preserve"><value>跟踪应用服务</value></data>
   <data name="DevTrace.Content" xml:space="preserve"><value>跟踪系统与应用执行</value></data>
   <data name="DevLogHint.Text" xml:space="preserve"><value>指标和跟踪会自动保存相应日志。每份日志上限 256 MiB，可能包含路径或隐私数据。跟踪可能降低运行速度。</value></data>
-  <data name="DevValidation.Text" xml:space="preserve"><value>进程上限和时钟除数必须是整数。</value></data>
   <data name="DevLoadError" xml:space="preserve"><value>无法读取开发者设置，已使用默认启动设置。</value></data>
   <data name="DevSaved" xml:space="preserve"><value>开发者设置已保存，将在新会话中生效。</value></data>
   <data name="DevOff" xml:space="preserve"><value>已关闭开发者模式，恢复默认启动设置。</value></data>
@@ -154,4 +149,55 @@
   <data name="SpaceChange" xml:space="preserve"><value>更改位置…</value></data>
   <data name="SpaceFuture" xml:space="preserve"><value>仅影响之后的下载和安装。已有文件保留在原位置。</value></data>
   <data name="SpaceOther" xml:space="preserve"><value>其他存储位置</value></data>
+  <data name="BootProfile.Header" xml:space="preserve"><value>系统服务</value></data>
+  <data name="Profile_idroid" xml:space="preserve"><value>Lite · 精简服务（iDroid）</value></data>
+  <data name="Profile_full" xml:space="preserve"><value>Full · 完整服务</value></data>
+  <data name="Profile_custom" xml:space="preserve"><value>自定义 · 策略文件</value></data>
+  <data name="ProfileHint_idroid" xml:space="preserve"><value>新数据卷默认跳过设置向导。iDroid 策略自动启用空闲退出。</value></data>
+  <data name="ProfileHint_full" xml:space="preserve"><value>实验性配置。使用独立数据卷，可能需要更多内存。GPU 策略独立生效。</value></data>
+  <data name="ProfileHint_custom" xml:space="preserve"><value>使用可信服务策略替代预设。每个策略路径使用独立数据卷。</value></data>
+  <data name="BootPolicy.Header" xml:space="preserve"><value>服务策略 · TSV 绝对路径</value></data>
+  <data name="BootIdle.Content" xml:space="preserve"><value>允许空闲服务退出</value></data>
+  <data name="BootOutput.Header" xml:space="preserve"><value>系统显示输出</value></data>
+  <data name="Output_window" xml:space="preserve"><value>交互窗口</value></data>
+  <data name="Output_windowFrame" xml:space="preserve"><value>窗口并保存 BMP</value></data>
+  <data name="Output_frame" xml:space="preserve"><value>仅保存 BMP</value></data>
+  <data name="Output_touch" xml:space="preserve"><value>离线触控诊断</value></data>
+  <data name="Output_headless" xml:space="preserve"><value>有显示设备，无窗口</value></data>
+  <data name="Output_noDisplay" xml:space="preserve"><value>无显示设备</value></data>
+  <data name="BootWindowHint" xml:space="preserve"><value>运行限额可留空。截图保存在 Launcher/SystemData。</value></data>
+  <data name="BootLimitHint" xml:space="preserve"><value>无窗口时请设置超时或指令上限。日志将自动保存。</value></data>
+  <data name="BootTimeout.Header" xml:space="preserve"><value>超时毫秒数（可选）</value></data>
+  <data name="BootInstructions.Header" xml:space="preserve"><value>指令上限（可选）</value></data>
+  <data name="BootPerformance.Header" xml:space="preserve"><value>CPU、翻译与 IPC</value></data>
+  <data name="BootCpu.Content" xml:space="preserve"><value>强制使用 CPU 合成</value></data>
+  <data name="BootHeadroom.Content" xml:space="preserve"><value>预留 CPU 资源</value></data>
+  <data name="BootInherit.Text" xml:space="preserve"><value>横线表示沿用宿主设置。勾选启用，取消勾选禁用。</value></data>
+  <data name="BootReserve.Content" xml:space="preserve"><value>预留 IPC 服务线程</value></data>
+  <data name="BootBodies.Content" xml:space="preserve"><value>共享 x64 翻译代码</value></data>
+  <data name="BootProducers.Content" xml:space="preserve"><value>允许其他工作进程发布共享代码</value></data>
+  <data name="BootEnvironment.Header" xml:space="preserve"><value>客体环境变量</value></data>
+  <data name="BootEnvHint.Text" xml:space="preserve"><value>每行填写 NAME=VALUE。仅本次启动器运行期间有效，值会出现在进程参数中，请勿填写密钥。</value></data>
+  <data name="BootSystemEnv.Header" xml:space="preserve"><value>整个系统</value></data>
+  <data name="BootGuestEnv.Header" xml:space="preserve"><value>初始进程</value></data>
+  <data name="BootIpcTrace.Content" xml:space="preserve"><value>跟踪系统 IPC 并启用详细启动跟踪</value></data>
+  <data name="BootInvalidNumbers" xml:space="preserve"><value>请输入范围内的正整数。可选限额留空表示不限制。</value></data>
+  <data name="BootInvalidPolicy" xml:space="preserve"><value>请输入现有策略文件的绝对路径。</value></data>
+  <data name="BootInvalidEnv" xml:space="preserve"><value>请使用不重复的非保留名称，每行填写 NAME=VALUE。</value></data>
+  <data name="BootTouchOffline" xml:space="preserve"><value>触控诊断需要关闭系统网络。</value></data>
+  <data name="BootInvalidDisplay" xml:space="preserve"><value>请输入正数显示尺寸，例如 390x844@3。</value></data>
+  <data name="BootSummaryFormat" xml:space="preserve"><value>{0} · GPU：{1} · 最多 {2} 个进程</value></data>
+  <data name="BootDefaultHint" xml:space="preserve"><value>在独立窗口中启动 iOS，系统数据单独保存。</value></data>
+  <data name="BootEnded" xml:space="preserve"><value>系统会话已结束。</value></data>
+  <data name="BootCapture" xml:space="preserve"><value>系统会话已结束。采集目标：{0}</value></data>
+  <data name="DevPasteboard.Header" xml:space="preserve"><value>剪贴板服务</value></data>
+  <data name="DevNotifications.Header" xml:space="preserve"><value>通知服务</value></data>
+  <data name="DevBoardHint.Text" xml:space="preserve"><value>私有剪贴板会启用 UIKit。独立进程剪贴板和原版 notifyd 需要 x64 宿主。</value></data>
+  <data name="Board_auto" xml:space="preserve"><value>自动及已保存的设置</value></data>
+  <data name="Board_local" xml:space="preserve"><value>私有 · 进程内</value></data>
+  <data name="Board_isolated" xml:space="preserve"><value>私有 · 独立进程</value></data>
+  <data name="Board_off" xml:space="preserve"><value>关闭</value></data>
+  <data name="Notify_auto" xml:space="preserve"><value>自动</value></data>
+  <data name="Notify_original" xml:space="preserve"><value>强制使用原版 notifyd</value></data>
+  <data name="Notify_off" xml:space="preserve"><value>关闭</value></data>
 </root>

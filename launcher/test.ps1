@@ -72,6 +72,33 @@ function Test-LauncherStorage {
     Write-Output 'Storage preview, cancellation, selected cleanup and rescan OK'
 }
 
+function Test-LauncherProfiles {
+    function Invoke-ProfileControl([string]$id) {
+        (Wait-LauncherElement $id -ById).GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
+    }
+    $summary = Wait-LauncherElement 'BootSummary' -ById
+    if ($summary.Current.Name -notlike 'Lite*') { throw 'Normal mode should select Lite' }
+    Invoke-ProfileControl 'Support'
+    Invoke-ProfileControl 'DeveloperItem'
+    (Wait-LauncherElement 'EnableDeveloper' -ById).GetCurrentPattern([Windows.Automation.TogglePattern]::Pattern).Toggle()
+    $combo = Wait-LauncherElement 'BootProfile' -ById
+    $combo.GetCurrentPattern([Windows.Automation.ExpandCollapsePattern]::Pattern).Expand()
+    $item = Wait-LauncherElement 'Profile_full' -ById
+    $item.GetCurrentPattern([Windows.Automation.SelectionItemPattern]::Pattern).Select()
+    [void](Wait-LauncherElement 'Idle' -ById)
+    Invoke-ProfileControl 'PrimaryButton'
+    [void](Wait-LauncherElement 'DeveloperBadge' -ById)
+    if ((Wait-LauncherElement 'BootSummary' -ById).Current.Name -notlike 'Full*') { throw 'Full not applied' }
+    Invoke-ProfileControl 'DeveloperBadge'
+    (Wait-LauncherElement 'EnableDeveloper' -ById).GetCurrentPattern([Windows.Automation.TogglePattern]::Pattern).Toggle()
+    Invoke-ProfileControl 'PrimaryButton'
+    [void](Wait-LauncherElement '使用兼容时钟')
+    if ((Wait-LauncherElement 'BootSummary' -ById).Current.Name -notlike 'Lite*') { throw 'Full leaked outside developer mode' }
+    $saved = Get-Content "$settings/developer.json" -Raw | ConvertFrom-Json
+    if ($saved.Enabled -or $saved.ServiceProfile -ne 'full') { throw 'Lost saved Full selection' }
+    Write-Output 'Lite default, developer-only Full, persistence and restore OK'
+}
+
 function Test-LauncherCapabilities {
     $control = Wait-LauncherElement 'Capabilities' -ById
     $expander = $control.GetCurrentPattern([Windows.Automation.ExpandCollapsePattern]::Pattern)
@@ -155,6 +182,7 @@ try {
         }
         $app = Start-LauncherCheck
         Test-StartupPrompt
+        Test-LauncherProfiles
         $clock = (Wait-LauncherElement '使用兼容时钟').GetCurrentPattern([Windows.Automation.TogglePattern]::Pattern)
         if ($clock.Current.ToggleState -ne 'Off') { throw 'Unexpected default system clock' }
         $clock.Toggle()
