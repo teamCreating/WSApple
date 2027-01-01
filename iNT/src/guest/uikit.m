@@ -111,7 +111,38 @@ extern NSString *NSHomeDirectory(void);
 @interface NSString : NSObject
 + (instancetype)stringWithUTF8String:(const char *)bytes;
 + (instancetype)stringWithFormat:(NSString *)format, ...;
++ (instancetype)stringWithContentsOfFile:(NSString *)path encoding:(unsigned long)encoding error:(id *)error;
+- (_Bool)writeToFile:(NSString *)path atomically:(_Bool)atomic encoding:(unsigned long)encoding error:(id *)error;
 @end
+@interface NSUUID : NSObject
+- (instancetype)init;
+- (instancetype)initWithUUIDString:(NSString *)string;
+- (NSString *)UUIDString;
+@end
+
+// An isolated app container has no trusted cross-app vendor registry. If
+// LaunchServices cannot supply an IDFV, keep a random identity in this
+// installation's Library. Never derive it from the host or an advertising ID.
+static NSUUID *(*originalVendorID)(id, SEL);
+static NSUUID *localVendorID;
+static void loadVendorID(void *unused) {
+    const unsigned long utf8 = 4;
+    Class uuid = objc_getClass("NSUUID");
+    NSString *path = [NSString stringWithFormat:@"%@/Library/.iuwp-idfv", NSHomeDirectory()];
+    NSString *saved = [NSString stringWithContentsOfFile:path encoding:utf8 error:0];
+    if (saved) localVendorID = [[uuid alloc] initWithUUIDString:saved];
+    if (!localVendorID) {
+        localVendorID = [[uuid alloc] init];
+        [[localVendorID UUIDString] writeToFile:path atomically:1 encoding:utf8 error:0];
+    }
+}
+static NSUUID *vendorID(id device, SEL selector) {
+    NSUUID *value = originalVendorID(device, selector);
+    if (value) return value;
+    static long once;
+    dispatch_once_f(&once, 0, loadVendorID);
+    return localVendorID;
+}
 @interface NSBundle : NSObject
 + (instancetype)mainBundle;
 - (NSString *)bundleIdentifier;
@@ -520,6 +551,8 @@ static void observeApplication(void) {
     TRACE("loaded");
     @autoreleasepool {
         installLocalRendering();
+        void *vendor = class_getInstanceMethod(objc_getClass("UIDevice"), @selector(identifierForVendor));
+        if (vendor) originalVendorID = method_setImplementation(vendor, vendorID);
         iuwp_install_audio(trace);
         iuwp_install_display_clock(trace);
         iuwp_install_photos(trace);

@@ -205,7 +205,11 @@ class Process {
     // Workqueue slots retain their stack and TLS between upcalls. Ordinary
     // pthreads use a separate range and bring their own libpthread stack.
     static constexpr size_t firstPthread = 33;
-    std::array<ThreadState, firstPthread + 32> threads{};
+    // Engine, audio and SDK pools can occupy 32 pthreads before a managed
+    // runtime starts its timer and task workers. Keep the workqueue range
+    // fixed and bound ordinary pthreads separately from spawn policy limits.
+    static constexpr size_t pthreadCapacity = 128;
+    std::array<ThreadState, firstPthread + pthreadCapacity> threads{};
     uint64_t nextThreadId = firstPthread + 1;
     size_t pendingPthread = 0;
     Args pthreadArguments{};

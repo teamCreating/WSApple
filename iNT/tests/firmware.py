@@ -41,7 +41,7 @@ def build_scene_probe(folder, sample):
     ui_stub = guest / ("board.tbd" if sample == "board" else "scroll.tbd")
     if sample == "legacy":
         ui_stub = shared / "UIKit.tbd"
-    objc_stub = shared / "libobjc.tbd"
+    objc_stub = ROOT / "tests/system/objc.tbd" if sample == "displaylink" else shared / "libobjc.tbd"
     if sample == "documents":
         ui_stub = SOURCE / "DocumentPickerProbe/UIKit.tbd"
         objc_stub = SOURCE / "ControlProbe/libobjc.tbd"  # objc_msgSendSuper2 for the delegate
@@ -942,10 +942,11 @@ class Firmware(unittest.TestCase):
         p = subprocess.run([HOST, "--sysroot", SYSROOT, "--trace", BUILD / "pthread"],
                            capture_output=True, timeout=25)
         self.assertEqual((p.returncode, p.stdout), (0, b"pthread ok\n"), p.stderr[-1500:])
-        self.assertEqual(p.stderr.count(b"bsdthread_create[360]"), 42)
-        self.assertEqual(p.stderr.count(b"bsdthread_terminate[361]"), 42)
+        total = 2 + 40 + 40  # suspension pair, concurrent pool, sequential reuse
+        self.assertEqual(p.stderr.count(b"bsdthread_create[360]"), total)
+        self.assertEqual(p.stderr.count(b"bsdthread_terminate[361]"), total)
         ports = re.findall(rb"pthread=\d+ port=([0-9a-f]+)", p.stderr)
-        self.assertEqual(len(set(ports)), 42)
+        self.assertEqual(len(set(ports)), total)
 
     def test_firstfit_mutex(self):
         p = subprocess.run([HOST, "--sysroot", SYSROOT, "--trace", BUILD / "mutex"],

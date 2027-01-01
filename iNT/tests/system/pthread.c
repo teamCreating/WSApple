@@ -10,6 +10,7 @@ extern int thread_resume(unsigned);
 extern int thread_get_state(unsigned, int, unsigned *, unsigned *);
 extern int pthread_threadid_np(pthread_t, unsigned long long *);
 extern long write(int, const void *, unsigned long);
+extern int usleep(unsigned);
 
 struct Result {
     pthread_t self;
@@ -30,6 +31,10 @@ static void *worker(void *arg) {
 
 // Force two simultaneous pthreads and a join on a still-running thread.
 static _Atomic unsigned ready, proceed;
+static void *pooled(void *arg) {
+    while (!proceed) usleep(10000);
+    return arg;
+}
 static _Atomic unsigned ticks[2];
 static void *parallel(void *arg) {
     unsigned slot = ((struct Result *)arg)->slot;
@@ -69,7 +74,19 @@ int main(void) {
     }
     if (pair[0].id == pair[1].id || pair[0].port == pair[1].port) return 6;
 
-    // Exceed the 32 worker slots, but only require one worker at a time.
+    // Startup pools stay resident while a managed runtime starts its timers.
+    // Sleep instead of burning a guest quantum for every blocked worker.
+    enum { poolSize = 40 };
+    pthread_t pool[poolSize];
+    proceed = 0;
+    for (int i = 0; i < poolSize; ++i)
+        if (pthread_create(&pool[i], 0, pooled, &pool[i])) return 252;
+    proceed = 1;
+    for (int i = 0; i < poolSize; ++i) {
+        void *value = 0;
+        if (pthread_join(pool[i], &value) || value != &pool[i]) return 253;
+    }
+
     // Each join must return this round's pointer, even if pthread_t is reused.
     enum { rounds = 40 };
     struct Result results[rounds];

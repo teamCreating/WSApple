@@ -13,6 +13,7 @@ extern unsigned method_getNumberOfArguments(void *);
 extern void method_getReturnType(void *, char *, unsigned long);
 extern void method_getArgumentType(void *, unsigned, char *, unsigned long);
 extern const char *class_getImageName(Class);
+extern Class class_getSuperclass(Class);
 extern Class object_getClass(id);
 extern int strncmp(const char *, const char *, unsigned long);
 extern int snprintf(char *, unsigned long, const char *, ...);
@@ -167,7 +168,12 @@ static void (*invalidateLink)(id, SEL);
 // Leave QuartzCore and UIKit's own private scheduler callbacks alone.
 static unsigned clientArguments(id target, SEL action) {
     Class cls = object_getClass(target);
-    const char *image = class_getImageName(cls);
+    // Delegate proxies and KVO subclasses allocated at runtime have no
+    // Mach-O image. Classify them by the nearest image-backed superclass,
+    // but validate the actual callback dispatched on the concrete target.
+    const char *image = 0;
+    for (Class owner = cls; owner && !image; owner = class_getSuperclass(owner))
+        image = class_getImageName(owner);
     if (!image || strncmp(image, "/App/", 5)) return 0;
     void *method = class_getInstanceMethod(cls, action);
     if (!method) return 0;

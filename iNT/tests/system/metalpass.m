@@ -819,6 +819,8 @@ static int compileShaders(id device, id *result) {
              " if (rint(c.w) == 0.0f) discard_fragment();"
              " float4 v = fma(swapRG ? c.yxzw : c, float4(3), float4(-1));"
              " return clamp(v, float4(0), float4(sqrt(abs(dot(c.xy,c.xy))) * exp2(c.z))); }\n"
+             "fragment Pixel mathOps(constant float4 &c [[buffer(0)]]) {"
+             " return float4(log2(c.xy), rsqrt(c.z), float(rsqrt(half(c.w)))) + fract(sin(c)); }\n"
              "#include <metal_texture>\n"
              "fragment float4 sampleFloat(texture2d<float> tex [[texture(0)]], sampler s [[sampler(0)]])"
              " { return tex.sample(s, float2(1.25f, 0.5f)); }\n"

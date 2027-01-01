@@ -89,6 +89,10 @@ static const char metalTexture[] =
     "inline " #t #n " fma(" #t #n " x," #t #n " y," #t #n " z){" \
     "for(int i=0;i<" #n ";++i)x[i]=fma(x[i],y[i],z[i]);return x;}\n" \
     "inline " #t #n " sqrt(" #t #n " x){for(int i=0;i<" #n ";++i)x[i]=sqrt(x[i]);return x;}\n" \
+    "inline " #t #n " rsqrt(" #t #n " x){for(int i=0;i<" #n ";++i)x[i]=rsqrt(x[i]);return x;}\n" \
+    "inline " #t #n " log2(" #t #n " x){for(int i=0;i<" #n ";++i)x[i]=log2(x[i]);return x;}\n" \
+    "inline " #t #n " sin(" #t #n " x){for(int i=0;i<" #n ";++i)x[i]=sin(x[i]);return x;}\n" \
+    "inline " #t #n " fract(" #t #n " x){for(int i=0;i<" #n ";++i)x[i]=fract(x[i]);return x;}\n" \
     "inline " #t #n " rint(" #t #n " x){for(int i=0;i<" #n ";++i)x[i]=rint(x[i]);return x;}\n" \
     "inline " #t #n " exp2(" #t #n " x){for(int i=0;i<" #n ";++i)x[i]=exp2(x[i]);return x;}\n" \
     "inline " #t " dot(" #t #n " x," #t #n " y){" #t " d=x[0]*y[0];" \
@@ -96,6 +100,11 @@ static const char metalTexture[] =
 #define MATH_FLOAT(t) MATH_COMMON(t) \
     "inline " #t " fma(" #t " x," #t " y," #t " z){return " #t "(__builtin_fmaf(x,y,z));}\n" \
     "inline " #t " sqrt(" #t " x){return " #t "(__builtin_sqrtf(x));}\n" \
+    "inline " #t " rsqrt(" #t " x){return " #t "(1.0f/__builtin_sqrtf(x));}\n" \
+    "inline " #t " log2(" #t " x){return " #t "(__builtin_log2f(x));}\n" \
+    "inline " #t " sin(" #t " x){return " #t "(__builtin_sinf(x));}\n" \
+    "inline " #t " fract(" #t " x){return min(" #t "(x-__builtin_floorf(x))," \
+    #t "(sizeof(" #t ")==2 ? 0x1.ffcp-1f : 0x1.fffffep-1f));}\n" \
     "inline " #t " rint(" #t " x){return " #t "(roundEvenFloat(x));}\n" \
     "inline " #t " exp2(" #t " x){return " #t "(__builtin_exp2f(x));}\n" \
     MATH_VECTOR(t, 2) MATH_VECTOR(t, 3) MATH_VECTOR(t, 4)

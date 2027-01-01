@@ -15,6 +15,13 @@ extern Class objc_getClass(const char *);
 #define LOG(s) ((void)write(1, s "\n", sizeof(s)))
 
 @interface NSString : NSObject
+- (unsigned long)length;
+@end
+@interface NSObject (DeviceProbe)
++ (id)currentDevice;
+- (id)identifierForVendor;
+- (NSString *)UUIDString;
+- (_Bool)isEqual:(id)other;
 @end
 extern NSString *NSStringFromClass(Class);
 @class NSDictionary;
@@ -165,6 +172,9 @@ extern int UIApplicationMain(int, char **, NSString *, NSString *);
 - (_Bool)application:(UIApplication *)app didFinishLaunchingWithOptions:(NSDictionary *)options {
     LOG("UIApplicationDelegate didFinishLaunching");
     if (checkForeground) {
+        id device = [objc_getClass("UIDevice") currentDevice];
+        id vendor = [device identifierForVendor];
+        if ([[vendor UUIDString] length] != 36 || ![vendor isEqual:[device identifierForVendor]]) exit(7);
         if (![app respondsToSelector:@selector(connectedScenes)] ||
             [app respondsToSelector:@selector(beginBackgroundTaskWithExpirationHandler:)] ||
             [app respondsToSelector:@selector(beginBackgroundTaskWithName:expirationHandler:)] ||

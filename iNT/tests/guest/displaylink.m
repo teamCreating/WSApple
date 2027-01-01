@@ -1,6 +1,10 @@
 // Exercise public display links using both supported callback signatures.
 #import "../../third_party/ioswine/TapLamp/UIKitAPI.h"
 extern int puts(const char *), fflush(void *);
+extern Class objc_allocateClassPair(Class, const char *, unsigned long);
+extern void objc_registerClassPair(Class);
+extern Class object_getClass(id);
+extern Class object_setClass(id, Class);
 extern NSString *const NSDefaultRunLoopMode;
 @interface NSRunLoop : NSObject
 + (instancetype)mainRunLoop;
@@ -63,6 +67,12 @@ extern NSString *const NSDefaultRunLoopMode;
     self.window.rootViewController.view.backgroundColor = [UIColor blueColor];
     [self.window makeKeyAndVisible];
     driver = [CADisplayLink displayLinkWithTarget:self selector:@selector(advance)];
+    // A runtime-generated delegate subclass inherits the app callback
+    // without having an image of its own.
+    Class proxy = objc_allocateClassPair(object_getClass(self), "DisplayProxy", 0);
+    if (!proxy) return;
+    objc_registerClassPair(proxy);
+    object_setClass(self, proxy);
     client = [CADisplayLink displayLinkWithTarget:self selector:@selector(paint:)];
     client.paused = 1;
     client.preferredFramesPerSecond = 30;

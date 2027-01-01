@@ -45,6 +45,15 @@ int main() {
     guest.mount(paths);
     {
         using namespace idroid::darwin;
+        constexpr auto flags = O_WRONLY_ | O_APPEND_ | O_CREAT_;
+        auto log = guest.createProtected("/Data/record", flags, 0644, AT_FDCWD_, BootMemory::classD);
+        CHECK(!log.error && !guest.close(log.value).error && fs::exists(home / "record"));
+        CHECK(guest.createProtected("/Data/record", flags, 0644, AT_FDCWD_, BootMemory::classC).error);
+        CHECK(guest.createProtected("/App/record", flags, 0644, AT_FDCWD_, BootMemory::classD).error);
+        CHECK(fs::remove(home / "record"));
+    }
+    {
+        using namespace idroid::darwin;
         CHECK(fs::create_directory(home / "journal"));
         auto parent = guest.open("/Data/journal", O_RDONLY_);
         CHECK(!parent.error);

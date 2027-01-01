@@ -1220,7 +1220,10 @@ public:
     Result createProtected(std::string_view path, uint32_t flags, uint16_t privateMode, int32_t dir,
                            BootMemory::ProtectionClass protection) {
         using namespace idroid::darwin;
-        if (!hasSystemData()) return {ENOTSUP_, true};
+        // A private app home can also service class D (no passcode
+        // protection). Keep dataPath confinement and the host-backed
+        // volume's mode/class restrictions below.
+        if (systemMode() ? !hasSystemData() : !hasHome()) return {ENOTSUP_, true};
         std::string name;
         auto result = dataPath(path, dir, name, false);
         if (result.error) return result;
