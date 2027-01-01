@@ -42,6 +42,6 @@ tags need a manual launcher update to recognize snapshots.
 
 Push a new `vX.Y.Z` tag to publish a stable release with the same checks.
 Only the release job has write access. It verifies both ZIP checksums before
-publishing. Snapshot notes cover changes since the previous matching build,
-while stable notes skip snapshot tags. Both show up to 20 non-merge commits
-and link to the full comparison. Pull requests and manual runs never publish.
+publishing. Both channels list every commit since the most recently published
+GitHub release, including merges. Drafts and unpublished tags do not count.
+The first release lists the full history. Pull requests and manual runs never publish.

@@ -5880,3 +5880,8 @@ Integrated the published Perf 2 merge (c8e3a01) with the local main history. Pre
 - Generate Markdown with build provenance, recent commits, comparison and package guidance. Use stable-only history for version tags. Teach the launcher to order snapshot revisions between stable versions and verify the downloaded revision.
 - Use runner.temp for build tests to avoid the short user profile alias seen in failing hosted spawn tests. The targeted test passed locally with ordinary and long paths. Hosted confirmation is pending.
 - Checked both metadata paths, YAML parsing, launcher build (0.1.3.48), support and update tests locally.
+
+## 2027-01-01 13:43:57 UTC+08:00 · Complete release history
+
+- Generate Changes in the publishing job using the most recent published GitHub release across channels. Ignore drafts and bare tags. Include all commits and merges without a count limit.
+- Compared generated commit links against git rev-list v0.1.3..f59c3c2. All 59 commits matched, including 14 merges. Parsed the workflow YAML successfully.
