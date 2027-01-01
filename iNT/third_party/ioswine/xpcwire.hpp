@@ -33,6 +33,7 @@ enum class Field { other, lookup, name, channel, cid, reverse, command, selector
 struct Decoded {
     std::string_view name;
     Message message;
+    uint32_t remainingOnce = 0;
 };
 
 // Only a dictionary on the exact BoardServices path can supply a service name.
@@ -123,6 +124,10 @@ struct Reader {
         default: if (type != dictionary) return false;
         }
         switch (type) {
+        case 0x1b000: // XPC Mach send-once values consume a descriptor, no inline payload.
+            if (!out.remainingOnce) return false;
+            --out.remainingOnce;
+            return true;
         case nullValue: return true;
         case boolean: return word(low) && low <= 1;
         case signedInt: case unsignedInt: case real: case date: return advance(8);
@@ -163,9 +168,11 @@ inline std::optional<std::string_view> lookupName(std::span<const uint8_t> body)
     return out.name;
 }
 
-inline std::optional<Message> decode(std::span<const uint8_t> body, uint32_t magic = detail::magic) {
+inline std::optional<Message> decode(std::span<const uint8_t> body, uint32_t magic = detail::magic,
+                                     uint32_t sendOnceCount = 0) {
     detail::Decoded out;
-    if (!detail::Reader{body}.body(magic, detail::Field::channel, out)) return {};
+    out.remainingOnce = sendOnceCount;
+    if (!detail::Reader{body}.body(magic, detail::Field::channel, out) || out.remainingOnce) return {};
     return out.message;
 }
 

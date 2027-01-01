@@ -1518,12 +1518,15 @@ class Ports {
         }
     }
 
-    uint32_t dispatchService(const idroid::ipc::MsgArgs& m, Bytes request, Connection& service) {
+    uint32_t dispatchService(const idroid::ipc::MsgArgs& m, Bytes request, Connection& service,
+                             std::optional<uint32_t> descriptorCount) {
         using namespace idroid::ipc;
         constexpr uint32_t oneway = 0x10000000, sync = 0x40000000;
         // Asynchronous XPC also carries a send-once right when the sender
         // supplied a completion handler. Only synchronous calls require it.
-        if ((m.id != oneway && m.id != sync) || m.bits != (m.local ? 0x1513u : copySend) ||
+        const bool complex = service.board && (m.bits & complexMessage);
+        const auto expected = (m.local ? 0x1513u : copySend) | (complex ? complexMessage : 0u);
+        if ((m.id != oneway && m.id != sync) || m.bits != expected ||
             (!m.local && m.id == sync)) return MACH_SEND_INVALID_HEADER;
         if (!ports.at(m.remote).sends || (m.local && !canReceive(m.local))) return MACH_SEND_INVALID_RIGHT;
         if (!service.board) {
@@ -1557,7 +1560,25 @@ class Ports {
             return deliverService(m.local, body, true);
         }
         auto& connection = *service.board;
-        auto message = ioswine::xpc::decode(request.subspan(sizeof(Header)));
+        // Scene transitions can carry action completion rights. Validate the
+        // entire message before consuming any rights or changing channel state.
+        auto body = request.subspan(sizeof(Header));
+        std::map<uint32_t, uint32_t> completions;
+        if (complex) {
+            if (body.size() < 4) return MACH_SEND_INVALID_DATA;
+            const auto n = field<uint32_t>(body.data());
+            body = body.subspan(4);
+            if ((descriptorCount && *descriptorCount != n) || n > body.size() / 12)
+                return MACH_SEND_INVALID_DATA;
+            for (uint32_t i = 0; i < n; ++i, body = body.subspan(12)) {
+                if (body[11] || body[10] != 18) return sendInvalidType;
+                auto right = sendOnce.find(field<uint32_t>(body.data()));
+                if (right == sendOnce.end() || !canReceive(right->second) ||
+                    !completions.emplace(right->first, right->second).second)
+                    return MACH_SEND_INVALID_RIGHT;
+            }
+        }
+        auto message = ioswine::xpc::decode(body, ioswine::xpc::detail::magic, uint32_t(completions.size()));
         if (!message) return MACH_SEND_INVALID_DATA;
         if (trace) {
             std::fprintf(stderr, " channel=%llu", static_cast<unsigned long long>(message->cid.value_or(0)));
@@ -1569,6 +1590,12 @@ class Ports {
         if (!result) return MACH_SEND_INVALID_DATA;
         if (result->target) {
             if (auto error = deliverService(result->target, result->body, m.local != 0)) return error;
+        }
+        // A fixed display cannot perform orientation actions. Dispose of
+        // unused completion rights as Mach does when the receiver drops them.
+        for (auto [name, target] : completions) {
+            sendOnce.erase(name);
+            notify(target, 71, 0);
         }
         connection = nextState;
         return success;
@@ -1836,7 +1863,7 @@ class Ports {
         if (auto it = connections.find(m.remote); it != connections.end()) {
             std::vector<uint8_t> request(m.send_size);
             if (!guest.copyIn(m.buf, request.data(), request.size())) return MACH_SEND_INVALID_DATA;
-            return dispatchService(m, request, it->second);
+            return dispatchService(m, request, it->second, count);
         }
         if (memoryEntries.contains(m.remote)) return MACH_SEND_INVALID_DEST;
         if (localLookup || kernelSends.contains(m.remote)) {

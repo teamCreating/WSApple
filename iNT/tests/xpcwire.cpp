@@ -46,6 +46,14 @@ int main() {
         "635f43494400000000400000010000000000000062737870635f53454c000000009000002b000000696e6974"
         "69616c697a65436c69656e7457697468506172616d65746572733a636f6d706c6574696f6e3a0000");
 
+    // Nested action rights must match the descriptor count exactly.
+    auto action = nested(3);
+    CHECK(!decode(action, detail::magic, 1));
+    action[action.size() - 3] = 0xb0;
+    action[action.size() - 2] = 1;
+    CHECK(!decode(action));
+    CHECK(decode(action, detail::magic, 1));
+    CHECK(!decode(action, detail::magic, 2));
     CHECK(!decode(handshake));
     auto hello = decode(handshake, 0x42133742);
     CHECK(hello && !hello->cid && !hello->reverse && hello->command.empty());

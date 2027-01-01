@@ -6068,3 +6068,9 @@ The offline game reached age selection and presented via D3D12 at 390×844. Conf
 Gameplay samples included vector-heavy Unity code. Lower FP32 vector FADD, FSUB and FMUL to one vector helper per instruction. Use SSE for four bounded lanes when the guest already has sticky inexact, both rounding modes are nearest-even and host exceptions are masked. Other cases use the existing per-lane SoftFloat operations. Keep this change in the x64 Unicorn build and include the patch in its cache signature.
 
 Built the x64 runtime and passed 1,200 scalar equivalence cases including flags, aliasing, special values and upper-lane clearing. Eight existing Unicorn regression programs passed. A local loop of six million vector instructions took roughly 31 ms versus 65 ms previously. Stopped Subway Surf during loading at the user's request. Gameplay FPS and the 60 FPS target remain unverified.
+
+## 2027-01-01 23:10:11 +08:00 — Phase 5B application startup and scene actions
+
+Installed four unencrypted ARM64 packages in an isolated library on 24C69. Musiver 2.0.2 repeatedly trapped at libxpc +0x1b034. A FrontBoard transition carried a nested XPC send-once value and a matching Mach descriptor. Validate descriptor ownership, counts and the nested payload before dispatch, then release unused completion rights with the standard send-once notification. Do not claim an orientation change on a fixed display.
+
+The original 1,224-byte transition now gets a reply. Musiver migrated its databases and then reported a separate SecItem parameter error. The xpcwire, scene and trust_ports executables passed. With client networking, LangEasyLexis 5.11.14 opened the book catalog and X 12.55 reached notification setup. Subway Surf 3.73.1 presented Metal loading frames and was closed at the user's request.
