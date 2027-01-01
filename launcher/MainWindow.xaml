@@ -1,4 +1,4 @@
-<Window x:Class="Launcher.MainWindow" Title="WSUAP · iOS 启动器"
+<Window x:Class="Launcher.MainWindow" Title="WSUAP"
  xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
  xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
  <Grid x:Name="Root" Loaded="Ready" SizeChanged="ResizeLayout">
@@ -46,7 +46,7 @@
          <MenuFlyoutItem x:Name="CheckItem" x:Uid="Check" Click="CheckNow"/>
          <MenuFlyoutItem x:Uid="Releases" Click="OpenReleases"/>
          <MenuFlyoutSeparator/>
-         <MenuFlyoutItem x:Uid="StorageMenu" Click="ManageStorage"/>
+         <MenuFlyoutItem x:Name="StorageItem" x:Uid="StorageMenu" Click="ManageStorage"/>
          <MenuFlyoutItem x:Name="DeveloperItem" x:Uid="DeveloperItem" Click="EditDeveloperSettings"/>
          <MenuFlyoutItem x:Uid="Export" Click="ExportLogs"/>
          <MenuFlyoutItem x:Uid="Issue" Click="OpenIssue"/>
@@ -55,6 +55,10 @@
       </Button>
      </StackPanel>
     </Grid>
+    <SelectorBar x:Name="Platforms" SelectionChanged="PlatformChanged" IsEnabled="False">
+     <SelectorBarItem x:Name="IosTab" Text="iOS" IsSelected="True"/>
+     <SelectorBarItem x:Name="MacTab" Text="macOS"/>
+    </SelectorBar>
     <Button x:Name="DeveloperBadge" Click="EditDeveloperSettings" Visibility="Collapsed" HorizontalAlignment="Stretch">
      <StackPanel Spacing="3">
       <TextBlock x:Uid="DevActive" Style="{ThemeResource BodyStrongTextBlockStyle}" TextWrapping="Wrap"/>
@@ -92,6 +96,30 @@
       <Button x:Uid="Rescan" x:Name="Rescan" Click="RescanClick"/>
      </StackPanel>
     </Expander>
+    <StackPanel x:Name="MacPage" Spacing="16" Visibility="Collapsed">
+     <Border Style="{StaticResource Card}">
+      <StackPanel Spacing="10">
+       <TextBlock Text="Windows Subsystem for macOS" Style="{StaticResource Section}" TextWrapping="Wrap"/>
+       <TextBlock x:Name="MacStatus" Style="{StaticResource Detail}"/>
+       <TextBlock x:Name="MacLocation" Style="{StaticResource Detail}" IsTextSelectionEnabled="True"/>
+       <StackPanel x:Name="MacActions" Orientation="Horizontal" Spacing="8">
+        <Button x:Name="MacOpen" x:Uid="MacOpen" Click="OpenWsm" Style="{StaticResource AccentButtonStyle}"/>
+        <Button x:Name="MacConnect" x:Uid="MacConnect" Click="ConnectWsm"/>
+        <Button x:Name="MacDisconnect" x:Uid="MacDisconnect" Click="DisconnectWsm" Visibility="Collapsed"/>
+       </StackPanel>
+      </StackPanel>
+     </Border>
+     <StackPanel x:Name="MacLibrary" Spacing="12" Visibility="Collapsed">
+      <TextBlock x:Uid="MacInstances" Style="{StaticResource Section}"/>
+      <StackPanel x:Name="MacCommands" Orientation="Horizontal" Spacing="8">
+       <Button x:Name="MacCreate" x:Uid="MacCreate" Click="CreateMac"/>
+       <Button x:Name="MacImport" x:Uid="MacImport" Click="ImportMac"/>
+       <Button x:Name="MacRefresh" x:Uid="MacRefresh" Click="RefreshMac"/>
+      </StackPanel>
+      <TextBlock x:Name="MacEmpty" x:Uid="MacEmpty" Style="{StaticResource Detail}"/>
+      <StackPanel x:Name="MacRows" Spacing="8"/>
+     </StackPanel>
+    </StackPanel>
     <StackPanel x:Name="Setup" Spacing="16" Visibility="Collapsed">
      <Grid x:Name="Steps">
       <Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="0"/></Grid.ColumnDefinitions>

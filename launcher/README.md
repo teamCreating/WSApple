@@ -15,6 +15,28 @@
 
 界面参照 Microsoft 的[响应式布局断点](https://learn.microsoft.com/zh-cn/windows/apps/design/layout/screen-sizes-and-breakpoints-for-responsive-design)。窗口宽度达到 1008 有效像素时，安装步骤和启动模式并排显示。640 有效像素及以下时缩小页边距，应用库操作移到搜索框下方。
 
+## macOS 与 WSM
+
+首屏可直接切换到 **macOS**，无需先配置 iOS。点击“选择启动器…”并确认可信的完整 [WSM 启动器](https://github.com/teamCreating/wsm/tree/b054a4d59f398e1c2b21d7d4a3ecb19167c84c9d/launcher) 目录中的 `Wsm.Launcher.exe`。WSM 面向 Windows 11 x64，客户机需要 Vulkan 和 D3D12。选择会保存在当前用户的 `Launcher/wsm-launcher.txt`。忘记路径会恢复自动查找，依次检查 `build/WSM` 和 `wsm/target/launcher`，不会删除实例。
+
+WSUAP 通过 WSM 自带的实例库工具读取列表、使用已就绪的固件创建实例或导入原实例目录。点击“打开 WSM”管理固件，点击“在 WSM 中查看”后可在原生窗口启动或返回客户机。编辑也由 WSM 负责。返回 WSUAP 时列表自动刷新，也可手动刷新。两边使用同一份 WSM 数据，iOS 空间清理不管理这些数据。
+
+开发时可选择将完整输出复制到本项目的 `build/WSM`。请使用独立的上游仓库，避免混用本项目中的旧版命令行组件。源码构建还需要上游要求的 Rust、C++、WinUI 工具和 NuGet CLI。
+
+```powershell
+# 已有上游构建产物时
+./launcher/build-wsm.ps1 -LauncherDirectory C:/src/wsm/target/launcher
+
+# 或从已验证的上游版本构建
+git clone https://github.com/teamCreating/wsm.git C:/src/wsm
+git -C C:/src/wsm checkout --detach b054a4d59f398e1c2b21d7d4a3ecb19167c84c9d
+git -C C:/src/wsm submodule update --init --recursive
+./launcher/build-wsm.ps1 -SourceDirectory C:/src/wsm
+
+# 先关闭 WSM，再使用隔离配置验证原生窗口和实例选择
+./launcher/test.ps1 -WsmDirectory ./build/WSM
+```
+
 ## 空间管理
 
 在「系统设置」的下载位置旁或右上角「更新与支持」菜单中选择「空间管理」。可以查看各位置的磁盘可用空间，展开系统、系统数据、应用和卸载归档，按大小查看详细目录。点击路径可在文件资源管理器中打开。更改位置只影响之后的固件下载和安装，原有文件不会迁移。

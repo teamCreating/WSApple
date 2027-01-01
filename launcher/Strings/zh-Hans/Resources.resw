@@ -200,4 +200,36 @@
   <data name="Notify_auto" xml:space="preserve"><value>自动</value></data>
   <data name="Notify_original" xml:space="preserve"><value>强制使用原版 notifyd</value></data>
   <data name="Notify_off" xml:space="preserve"><value>关闭</value></data>
+  <data name="MacSummary" xml:space="preserve"><value>通过 WSM 管理 macOS 实例，无需安装 iOS 固件。</value></data>
+  <data name="MacMissing" xml:space="preserve"><value>请选择完整 WSM 安装目录中的 Wsm.Launcher.exe。WSM 面向支持 Vulkan 和 D3D12 的 Windows 11 x64。</value></data>
+  <data name="MacReady" xml:space="preserve"><value>在 WSM 中下载或校验固件、启动客户机或返回运行中的桌面。WSM 面向 Windows 11 x64。</value></data>
+  <data name="MacOpen.Content" xml:space="preserve"><value>打开 WSM</value></data>
+  <data name="MacConnect.Content" xml:space="preserve"><value>选择启动器…</value></data>
+  <data name="MacDisconnect.Content" xml:space="preserve"><value>忘记所选路径</value></data>
+  <data name="MacInstances.Text" xml:space="preserve"><value>实例</value></data>
+  <data name="MacCreate.Content" xml:space="preserve"><value>新建实例</value></data>
+  <data name="MacImport.Content" xml:space="preserve"><value>导入实例…</value></data>
+  <data name="MacRefresh.Content" xml:space="preserve"><value>刷新</value></data>
+  <data name="MacEmpty.Text" xml:space="preserve"><value>还没有实例。请先在 WSM 中准备 macOS 固件，或导入已有实例目录。</value></data>
+  <data name="MacShow" xml:space="preserve"><value>在 WSM 中查看</value></data>
+  <data name="MacEdit" xml:space="preserve"><value>编辑</value></data>
+  <data name="MacTrustTitle" xml:space="preserve"><value>连接此 WSM 安装？</value></data>
+  <data name="MacTrust" xml:space="preserve"><value>WSUAP 将运行该目录下的启动器和实例管理程序。请只连接可信版本。</value></data>
+  <data name="MacAllow" xml:space="preserve"><value>连接</value></data>
+  <data name="MacNew" xml:space="preserve"><value>创建实例</value></data>
+  <data name="MacName" xml:space="preserve"><value>实例名称</value></data>
+  <data name="MacFirmware" xml:space="preserve"><value>已就绪的固件</value></data>
+  <data name="MacReading" xml:space="preserve"><value>正在读取 WSM 实例库…</value></data>
+  <data name="MacCatalog" xml:space="preserve"><value>正在检查 WSM 固件库…</value></data>
+  <data name="MacImporting" xml:space="preserve"><value>正在校验并导入实例…</value></data>
+  <data name="MacCreating" xml:space="preserve"><value>正在创建 WSM 实例…</value></data>
+  <data name="MacCreated" xml:space="preserve"><value>实例已创建。在 WSM 中打开实例即可启动 macOS。</value></data>
+  <data name="MacImported" xml:space="preserve"><value>已在原位置登记实例。</value></data>
+  <data name="MacNoFirmware" xml:space="preserve"><value>未找到已就绪的固件。请打开 WSM，在固件库中添加系统。</value></data>
+  <data name="MacInvalidName" xml:space="preserve"><value>请输入有效的实例名称。</value></data>
+  <data name="MacInvalidInstance" xml:space="preserve"><value>请选择包含 instance.json 和 Data 的原实例目录。</value></data>
+  <data name="MacInvalidRuntime" xml:space="preserve"><value>请在 WSM 中检查固件和存放位置。</value></data>
+  <data name="MacTimeout" xml:space="preserve"><value>WSM 实例库未响应，请刷新重试。</value></data>
+  <data name="MacFailure" xml:space="preserve"><value>请检查所选 WSM 安装。</value></data>
+  <data name="MacStoreError" xml:space="preserve"><value>WSM 未能完成此操作。</value></data>
 </root>

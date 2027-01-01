@@ -6056,3 +6056,9 @@ The offline game reached age selection and presented via D3D12 at 390×844. Conf
 - Reuse the existing GitHub release ID and change its versioned tag and assets after a successful main build. Keep old Git tags for comparisons and launcher compatibility. Stable releases explicitly opt out of Latest.
 - Ordered rolling snapshots by the current ZIP upload time because editing a release preserves the original publication date. Checked the live comparison starts at v0.1.5 and simulated replacement and stable commands offline.
 - Marked snapshot-0.1.4.30 Latest and removed the superseded .29 release. The current snapshot predates v0.1.5 until the next successful main publication.
+
+## 2027-01-01 22:45:41 UTC+08:00 — Connect WSUAP to the WSM WinUI launcher
+
+- Added a macOS page before iOS setup, with English and Simplified Chinese resources, trusted installation selection, instance listing, creation from ready firmware, import, and native show/edit commands. Refresh the library on return and restore the prior iOS page.
+- Use WSM's own store protocol and leave firmware preparation, guest sessions and data volumes with WSM. Keep its dependencies separate from the older CLI. Added an optional build and staging script and documented the Windows 11 x64 requirements.
+- Built WSUAP without warnings and built teamCreating/wsm b054a4d locally. Staged its full runtime in build/WSM and passed all 21 upstream store tests. Ran launcher/test.ps1 -ExpectUpdate -WsmDirectory ./build/WSM -Sysroot .local/phase5a/apps-24C69. Verified an empty library, a Unicode fixture, native instance selection, return to iOS, update deferral, storage, logos, capabilities, mode settings and app library. No guest boot or real firmware installation was performed.

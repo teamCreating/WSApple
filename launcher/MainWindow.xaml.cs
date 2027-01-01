@@ -20,6 +20,7 @@ public sealed partial class MainWindow : Window
     public MainWindow()
     {
         InitializeComponent();
+        Activated += RefreshAfterWsm;
         Closed += (_, _) => lifetime.Cancel();
         elapsedTimer.Tick += (_, _) => Elapsed.Text = elapsed.Elapsed.ToString(elapsed.Elapsed.TotalHours >= 1
             ? @"h\:mm\:ss" : @"mm\:ss");
@@ -41,6 +42,7 @@ public sealed partial class MainWindow : Window
         Body.Padding = new Thickness(side, inset, side, inset);
         Brand.Width = Brand.Height = compact ? 64 : 96;
         DownloadActions.Orientation = width < 400 ? Orientation.Vertical : Orientation.Horizontal;
+        MacActions.Orientation = MacCommands.Orientation = compact ? Orientation.Vertical : Orientation.Horizontal;
         foreach (var grid in new[] { Steps, ModeGrid, Tools })
         {
             bool across = grid == Tools ? !compact : wide;
@@ -164,7 +166,7 @@ public sealed partial class MainWindow : Window
         Record($"Starting {operation}");
         operationId++;
         busy = true;
-        InstallUpdate.IsEnabled = false;
+        Platforms.IsEnabled = MacPage.IsHitTestVisible = InstallUpdate.IsEnabled = false;
         Setup.IsHitTestVisible = Modes.IsHitTestVisible = Apps.IsHitTestVisible = Settings.IsEnabled = false;
         if (!preserveNotice) Message("");
         try { await action(); }
@@ -181,13 +183,15 @@ public sealed partial class MainWindow : Window
             Setup.IsHitTestVisible = Modes.IsHitTestVisible = Apps.IsHitTestVisible = true;
             Settings.IsEnabled = !booting;
             busy = false;
-            InstallUpdate.IsEnabled = true;
+            Platforms.IsEnabled = profileReady;
+            MacPage.IsHitTestVisible = InstallUpdate.IsEnabled = true;
             PromptWhenReady();
         }
     }
 
     void ShowPage(StackPanel page)
     {
+        iosPage = page;
         Record($"Page: {page.Name}");
         Scroller.ChangeView(null, 0, null, true);
         foreach (var panel in new[] { Setup, Modes, Apps })
@@ -215,7 +219,7 @@ public sealed partial class MainWindow : Window
     {
         await LoadSettings();
         LoadDeveloperSettings();
-        profileReady = true;
+        profileReady = Platforms.IsEnabled = true;
         PromptWhenReady();
         if (Environment.GetEnvironmentVariable("WSUAP_UPDATE_FAILED") is string folder)
         {
@@ -352,7 +356,7 @@ public sealed partial class MainWindow : Window
             : resources.GetString("BootDefaultHint");
         DeveloperNetwork.Text = string.Format(resources.GetString("DevAccess"),
             resources.GetString("Dev_" + developer.SystemNetwork), resources.GetString("Dev_" + developer.AppNetwork));
-        DeveloperBadge.Visibility = developer.Enabled ? Visibility.Visible : Visibility.Collapsed;
+        DeveloperBadge.Visibility = developer.Enabled && Platforms.SelectedItem != MacTab ? Visibility.Visible : Visibility.Collapsed;
         CompatibilityClock.Visibility = developer.Enabled ? Visibility.Collapsed : Visibility.Visible;
     }
 
