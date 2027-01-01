@@ -5977,3 +5977,9 @@ Existing Lite logs show WebKit GPU returning 0xe00002c7 on selector 9 with 56 in
 Following iDroid f8799cc5 kernel/iosurface.cpp, implement selectors 9, 10 and 11 with a shared, bounded dictionary, independent attachment seed, byte size and checked inline or out-of-line reads. Keep private attachments local. Accept self-contained scalar, string and data leaves. Reject nested objects, references and oversized updates without replacing existing values. The stock client exposed an out-of-line dictionary read after the first write succeeded.
 
 The same standalone program now exits 0. Rebuilt the host and surface guest. From the Safari worktree, python -B iNT/tests/firmware.py ../phase5a/apps-24C69 Firmware.test_application_iosurface passed in 0.408 s without a System Mode boot. Both trust_ports runs passed, including --service-bootstrap with cross-task replacement, malformed update rollback and removal. No Safari relaunch or screenshot was used for this fix.
+
+## 2027-01-01 16:39:27 +08:00 — Answer WebContent task VM queries from guest memory accounting
+
+WebContent requested MIG 3405 flavor 22 with 93 words 15 times in sf11 and three in sf12. The isolated taskinfo guest reproduced kr=4 and exited 25 on the previous host. Added self-task VM accounting using mapped guest ranges, resident pages, private backing and remaining budget. Return revision-limited fields at iDroid's 24C69 offsets. Peak fields track observed maxima at query time. Restricted task-name rights are unchanged.
+
+Rebuilt the x64 host. Runtime.test_task_dyld_info now passes with the 38- and 93-word queries and Runtime.test_protected_thread_exceptions passes. No system boot. For the previously reported WebKit send timeouts, all timed-out dba0dba buffer/port/size tuples from sf10 WebContent and the sf11/sf12 Safari and WebKit workers had a later successful send. Preserved queue backpressure.

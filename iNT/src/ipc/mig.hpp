@@ -1274,11 +1274,16 @@ public:
         uint64_t address, length, offset;
         uint32_t protection, maximum, shared;
     };
-    template<class Create, class Destroy, class Entry, class Map, class Remap, class Region, class Copy,
+    struct TaskMemory {
+        uint64_t size = 0, resident = 0, internal = 0, low = 0, high = 0, remaining = 0;
+        uint32_t regions = 0;
+    };
+    uint64_t observedResidentPeak = 0, observedInternalPeak = 0;
+    template<class Create, class Destroy, class Entry, class Map, class Remap, class Region, class MemoryInfo, class Copy,
              class Attributes, class Context, class References, class Connection, class Replace>
     std::vector<uint8_t> reply(const idroid::ipc::MsgArgs& m, Bytes request, std::vector<uint8_t>& outOfLine,
                                Create createSemaphore, Destroy destroySemaphore, Entry makeEntry, Map map, Remap remap,
-                               Region region, Copy copyVM, Attributes attributes, Context context, References references,
+                               Region region, MemoryInfo memoryInfo, Copy copyVM, Attributes attributes, Context context, References references,
                                Connection connection, Replace replace, bool trace = false) {
         using namespace idroid::ipc;
         using namespace idroid::gen;
@@ -1641,6 +1646,32 @@ public:
             uint32_t info[] = {count, uint32_t(allImages.base), uint32_t(allImages.base >> 32),
                                uint32_t(allImages.size), uint32_t(allImages.size >> 32), 1};
             return response(m, 0, std::span(info).first(1 + count));
+        }
+        if (m.id == MIG_task_info_from_user && m.remote == kTaskName && (flavor == 22 || flavor == 23)) {
+            // TASK_VM_INFO and TASK_VM_INFO_PURGEABLE, 24C69 pack(4).
+            // Cap the reply at the caller's revision. Never expose host RSS.
+            if (!capacity) return response(m, invalidArgument);
+            TaskMemory vm;
+            if (!memoryInfo(vm)) return response(m, invalidArgument);
+            observedResidentPeak = std::max(observedResidentPeak, vm.resident);
+            observedInternalPeak = std::max(observedInternalPeak, vm.internal);
+            uint32_t info[94]{std::min(capacity, 93u)};
+            auto put = [&](size_t offset, uint64_t value) {
+                std::memcpy(info + 1 + offset / 4, &value, sizeof value);
+            };
+            put(0, vm.size);
+            info[3] = vm.regions;
+            info[4] = kPage;
+            put(16, vm.resident);
+            put(24, observedResidentPeak);
+            put(48, vm.internal);
+            put(56, observedInternalPeak);
+            put(144, vm.internal);
+            put(152, vm.low);
+            put(160, vm.high);
+            put(168, observedInternalPeak);
+            put(336, vm.remaining);
+            return response(m, 0, std::span(info).first(1 + info[0]));
         }
         if (m.id == MIG_host_info && m.remote == kHostName && flavor == 1) {
             // HOST_BASIC_INFO reflects the same virtual CPU and budget as commpage.

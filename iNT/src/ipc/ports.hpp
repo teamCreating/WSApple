@@ -2085,6 +2085,12 @@ class Ports {
             }, [&](uint64_t address, KernelMessages::RegionInfo& info) -> uint32_t {
                 if constexpr (requires { guest.vmRegion(address, info); }) return guest.vmRegion(address, info);
                 return unsupported;
+            }, [&](KernelMessages::TaskMemory& info) {
+                if constexpr (requires { guest.taskMemory(info); }) {
+                    guest.taskMemory(info);
+                    return true;
+                }
+                return false;
             }, [&](uint64_t source, uint64_t length, uint64_t destination) -> uint32_t {
                 if (!length) return 0;
                 if (length > (64u << 20)) return shortage;

@@ -3688,6 +3688,30 @@ class Process {
     enum : uint32_t { krSuccess = 0, krAddress = 1, krProtection = 2, krSpace = 3,
                       krArgument = 4, krUnsupported = 46 };
 
+    void taskMemory(KernelMessages::TaskMemory& info) const {
+        info.low = kGuestLo;
+        info.high = guest_hi();
+        // Count reserved ranges once, including sparse and cold mappings.
+        for (auto [start, end] : occupied) {
+            info.size += end - start;
+            ++info.regions;
+        }
+        if (cache) {
+            auto address = cache->base();
+            while (auto mapping = cache->regionAtOrAfter(address)) {
+                info.size += mapping->size;
+                ++info.regions;
+                address = mapping->address + mapping->size;
+            }
+        }
+        for (const auto& [address, page] : pages) {
+            if (!page.resident()) continue;
+            info.resident += kPage;
+            if (!page.media && !page.view && !page.fileBacked && !page.sharedAnonymous &&
+                !(cache && cache->overlaps(address, kPage))) info.internal += kPage;
+        }
+        info.remaining = privateAvailable();
+    }
     uint32_t vmRegion(uint64_t address, KernelMessages::RegionInfo& info) const {
         if (address >= guest_hi()) return krAddress;
         auto query = round_down(address);
