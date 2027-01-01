@@ -47,6 +47,8 @@ if ($Architecture -eq 'x64') {
     $compareRegister = "$PSScriptRoot/unicorn/compare-register.patch"
     $key += " $((Get-FileHash -LiteralPath $compareRegister).Hash)"
     $entryPoll = "$PSScriptRoot/unicorn/x64-entry-poll.patch"
+    $neonF32 = "$PSScriptRoot/unicorn/neon-f32.patch"
+    $key += " $((Get-FileHash -LiteralPath $neonF32).Hash)"
     $key += " $((Get-FileHash -LiteralPath $entryPoll).Hash)"
     $revokeExec = "$PSScriptRoot/unicorn/revoke-exec.patch"
     $key += " $((Get-FileHash -LiteralPath $revokeExec).Hash)"
@@ -172,6 +174,9 @@ try {
         (Get-Content -LiteralPath $entryPoll -Raw).Replace("`r`n", "`n") |
             git -C $repo apply --cached --whitespace=error -
         if ($LASTEXITCODE) { throw 'Cannot emit Unicorn x64 block entry polls' }
+        (Get-Content -LiteralPath $neonF32 -Raw).Replace("`r`n", "`n") |
+            git -C $repo apply --cached --whitespace=error -
+        if ($LASTEXITCODE) { throw 'Cannot lower ARM64 vector floating-point arithmetic' }
         (Get-Content -LiteralPath $revokeExec -Raw).Replace("`r`n", "`n") |
             git -C $repo apply --cached --whitespace=error -
         if ($LASTEXITCODE) { throw 'Cannot invalidate translated code on execute permission removal' }

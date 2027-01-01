@@ -6062,3 +6062,9 @@ The offline game reached age selection and presented via D3D12 at 390×844. Conf
 - Added a macOS page before iOS setup, with English and Simplified Chinese resources, trusted installation selection, instance listing, creation from ready firmware, import, and native show/edit commands. Refresh the library on return and restore the prior iOS page.
 - Use WSM's own store protocol and leave firmware preparation, guest sessions and data volumes with WSM. Keep its dependencies separate from the older CLI. Added an optional build and staging script and documented the Windows 11 x64 requirements.
 - Built WSUAP without warnings and built teamCreating/wsm b054a4d locally. Staged its full runtime in build/WSM and passed all 21 upstream store tests. Ran launcher/test.ps1 -ExpectUpdate -WsmDirectory ./build/WSM -Sysroot .local/phase5a/apps-24C69. Verified an empty library, a Unicode fixture, native instance selection, return to iOS, update deferral, storage, logos, capabilities, mode settings and app library. No guest boot or real firmware installation was performed.
+
+## 2027-01-01 23:07:46 +08:00 — x64 ARM64 NEON floating-point translation
+
+Gameplay samples included vector-heavy Unity code. Lower FP32 vector FADD, FSUB and FMUL to one vector helper per instruction. Use SSE for four bounded lanes when the guest already has sticky inexact, both rounding modes are nearest-even and host exceptions are masked. Other cases use the existing per-lane SoftFloat operations. Keep this change in the x64 Unicorn build and include the patch in its cache signature.
+
+Built the x64 runtime and passed 1,200 scalar equivalence cases including flags, aliasing, special values and upper-lane clearing. Eight existing Unicorn regression programs passed. A local loop of six million vector instructions took roughly 31 ms versus 65 ms previously. Stopped Subway Surf during loading at the user's request. Gameplay FPS and the 60 FPS target remain unverified.

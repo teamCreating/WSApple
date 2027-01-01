@@ -1,0 +1,79 @@
+--- a/qemu/target/arm/translate-a64.c
++++ b/qemu/target/arm/translate-a64.c
+@@ -11415,6 +11415,14 @@
+     case 0x7a: /* FABD */
+     case 0x7c: /* FCMGT */
+         if (!fp_access_check(s)) {
++            return;
++        }
++        /* Keep vector operands together instead of emitting one call per lane. */
++        if (!size && (fpopcode == 0x1a || fpopcode == 0x3a || fpopcode == 0x5b)) {
++            gen_gvec_op3_fpst(s, is_q, rd, rn, rm, false, 0,
++                              fpopcode == 0x1a ? gen_helper_gvec_fadd_s :
++                              fpopcode == 0x3a ? gen_helper_gvec_fsub_s :
++                                                 gen_helper_gvec_fmul_s);
+             return;
+         }
+         handle_3same_float(s, size, elements, fpopcode, rd, rn, rm);
+--- a/qemu/target/arm/vec_helper.c
++++ b/qemu/target/arm/vec_helper.c
+@@ -692,16 +692,56 @@
+     clear_tail(d, oprsz, simd_maxsz(desc));                                \
+ }
+
++#include <emmintrin.h>
++
++/* Accept zero or 2^-50 <= |x| < 2^50. Even cancellation cannot yield
++ * a subnormal (minimum spacing 2^-73), and products stay normal or zero.
++ * Only inexact can be raised, so require that sticky bit on entry. */
++static inline __m128i iuwp_ordinary_f32(__m128i x)
++{
++    __m128i mag = _mm_and_si128(x, _mm_set1_epi32(0x7fffffff));
++    __m128i zero = _mm_cmpeq_epi32(mag, _mm_setzero_si128());
++    __m128i lo = _mm_cmpgt_epi32(mag, _mm_set1_epi32((77 << 23) - 1));
++    __m128i hi = _mm_cmpgt_epi32(_mm_set1_epi32(177 << 23), mag);
++    return _mm_or_si128(zero, _mm_and_si128(lo, hi));
++}
++
++#define IUWP_F32_OP(NAME, FUNC, SIMD)                                      \
++void HELPER(NAME)(void *vd, void *vn, void *vm, void *stat, uint32_t desc) \
++{                                                                          \
++    float_status *fp = stat;                                               \
++    intptr_t size = simd_oprsz(desc);                                      \
++    if (size == 16 && (fp->float_exception_flags & float_flag_inexact) &&  \
++        fp->float_rounding_mode == float_round_nearest_even &&             \
++        (_mm_getcsr() & 0x7f80) == 0x1f80) {                               \
++        __m128i a = _mm_loadu_si128(vn), b = _mm_loadu_si128(vm);         \
++        __m128i ok = _mm_and_si128(iuwp_ordinary_f32(a),                  \
++                                   iuwp_ordinary_f32(b));                 \
++        if (_mm_movemask_epi8(ok) == 0xffff) {                             \
++            __m128 r = SIMD(_mm_castsi128_ps(a), _mm_castsi128_ps(b));     \
++            _mm_storeu_ps(vd, r);                                         \
++            clear_tail(vd, size, simd_maxsz(desc));                        \
++            return;                                                        \
++        }                                                                  \
++    }                                                                      \
++    float32 *d = vd, *n = vn, *m = vm;                                    \
++    for (intptr_t i = 0; i < size / sizeof(float32); ++i) {               \
++        d[i] = FUNC(n[i], m[i], fp);                                      \
++    }                                                                      \
++    clear_tail(vd, size, simd_maxsz(desc));                                \
++}
++
+ DO_3OP(gvec_fadd_h, float16_add, float16)
+-DO_3OP(gvec_fadd_s, float32_add, float32)
++IUWP_F32_OP(gvec_fadd_s, float32_add, _mm_add_ps)
+ DO_3OP(gvec_fadd_d, float64_add, float64)
+
+ DO_3OP(gvec_fsub_h, float16_sub, float16)
+-DO_3OP(gvec_fsub_s, float32_sub, float32)
++IUWP_F32_OP(gvec_fsub_s, float32_sub, _mm_sub_ps)
+ DO_3OP(gvec_fsub_d, float64_sub, float64)
+
+ DO_3OP(gvec_fmul_h, float16_mul, float16)
+-DO_3OP(gvec_fmul_s, float32_mul, float32)
++IUWP_F32_OP(gvec_fmul_s, float32_mul, _mm_mul_ps)
++#undef IUWP_F32_OP
+ DO_3OP(gvec_fmul_d, float64_mul, float64)
+
+ DO_3OP(gvec_ftsmul_h, float16_ftsmul, float16)
