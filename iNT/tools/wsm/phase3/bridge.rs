@@ -19,9 +19,11 @@ const ENTRY_SURFACE: u8 = 0x45;
 const ENTRY_DISPLACED_READER: u8 = 0x49;
 const ENTRY_READ_WRITE: u8 = 0x4b;
 const ENTRY_NECP_POLICY: u8 = 0x53;
+const ENTRY_SEMAPHORE: u8 = 0x57;
 // File readers use the separate read-only lease path in wsapple_ipc.
 const LIVE_ENTRIES: &[u8] = &[
     ENTRY_READER, ENTRY_NAMED, ENTRY_SURFACE, ENTRY_DISPLACED_READER, ENTRY_READ_WRITE, ENTRY_NECP_POLICY,
+    ENTRY_SEMAPHORE,
 ];
 // Older bridges would snapshot a policy, breaking its process lock.
 #[unsafe(no_mangle)]
@@ -223,6 +225,32 @@ pub unsafe extern "C" fn phase3_section(
     view
 }
 
+// Keep the incoming VM address until the last local right or waiter
+// releases it. Forwarding must use the same section, never a snapshot.
+#[unsafe(no_mangle)]
+pub extern "C" fn phase3_boot_semaphore_v1(task: &Task, addr: u64) -> *mut u8 {
+    task.1.shared_mapping(addr, GUEST_PAGE_SIZE as usize)
+        .map_or(std::ptr::null_mut(), |mapping| mapping.page_ptr(0))
+}
+
+/// Stage a received surface for another send without changing its lease.
+///
+/// # Safety
+/// The caller must retain the lease returned by phase3_section during this call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn phase3_stage_surface_v1(
+    task: &mut Task, lease: *const SharedMapping, len: u32,
+) -> u64 {
+    if lease.is_null() || len == 0 || len > 16 << 20 ||
+        !(len as u64).is_multiple_of(GUEST_PAGE_SIZE) {
+        return 0;
+    }
+    unsafe { Arc::increment_strong_count(lease) };
+    let mapping = unsafe { Arc::from_raw(lease) };
+    if mapping.len() != len as usize { return 0; }
+    task.1.import_shared(mapping).unwrap_or(0)
+}
+
 /// Duplicate a complete outgoing live section for a registered spawn port.
 /// The host owns the returned handle. The transport VM retains its mapping.
 #[unsafe(no_mangle)]
@@ -345,12 +373,14 @@ fn only_staged_live_entries_follow_writes_after_send() {
         (ENTRY_DISPLACED_READER, false, 17),
         (ENTRY_READ_WRITE, false, 17),
         (ENTRY_NECP_POLICY, false, 17),
+        (ENTRY_SEMAPHORE, false, 17),
         (ENTRY_READER, true, 42),
         (ENTRY_NAMED, true, 42),
         (ENTRY_SURFACE, true, 42),
         (ENTRY_DISPLACED_READER, true, 42),
         (ENTRY_READ_WRITE, true, 42),
         (ENTRY_NECP_POLICY, true, 42),
+        (ENTRY_SEMAPHORE, true, 42),
     ] {
         let mut bytes = [0u8; 128];
         let words = [0x80000013, 44, port, 0, 0, 1, 1, base as u32, (base >> 32) as u32,
@@ -372,7 +402,7 @@ fn only_staged_live_entries_follow_writes_after_send() {
         let alias = task.1.read_u64(BUF + 28).unwrap();
         assert!(task.1.guest_write_bytes(base, &[42]));
         assert_eq!(task.1.read_u32(alias), Some(expected));
-        if tag == ENTRY_READ_WRITE || tag == ENTRY_NECP_POLICY {
+        if tag == ENTRY_READ_WRITE || tag == ENTRY_NECP_POLICY || tag == ENTRY_SEMAPHORE {
             assert!(task.1.guest_write_bytes(alias, &[73]));
             assert_eq!(task.1.read_u32(base), Some(if staged { 73 } else { 42 }));
         }

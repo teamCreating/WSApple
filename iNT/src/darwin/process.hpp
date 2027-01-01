@@ -194,6 +194,10 @@ class Process {
         std::array<char, 64> name{}; // XNU MAXTHREADNAMESIZE, including the terminator
         uint32_t signalMask = 0;
         bool bsdSemaphore = false, signalWait = false;
+        // Advisory Mach policy belongs to this guest thread, not to the
+        // Windows thread which runs all guest contexts in turn.
+        bool timeshare = true;
+        int32_t importance = 0;
     };
     // Only blocked wait4 callers need an argument bank. Keep the former
     // ascending slot order when multiple threads can reap the same child.
@@ -524,14 +528,28 @@ class Process {
         for (; begin != end; ++begin) begin->second.reservedOnly = false;
     }
 
-    bool faultAnonymous(uint64_t base) {
-        if (!covers(coldAnonymous, base, base + kPage) || privateAvailable() < kPage) return false;
-        memory.map(base, kPage, 3, {});
-        Page page{3, 3, true};
-        page.setRegion(base, kPage);
-        pages.emplace(base, std::move(page));
-        removeSpan(coldAnonymous, base, base + kPage);
-        return true;
+    void reserveSparse(uint64_t base, uint64_t size) {
+        coldAnonymous.emplace(base, base + size);
+        occupy(base, base + size);
+    }
+    // Ordinary faults commit a single page. A protection change can cover
+    // a whole cold run, stopping at the next resident page or reservation end.
+    uint64_t faultAnonymous(uint64_t base, uint64_t limit = kPage) {
+        auto next = coldAnonymous.upper_bound(base);
+        if (next == coldAnonymous.begin()) return 0;
+        const auto end = std::prev(next)->second;
+        if (end <= base) return 0;
+        const auto size = std::min(limit, end - base);
+        if (privateAvailable() < size) return 0;
+        memory.map(base, size, 3, {});
+        auto hint = pages.lower_bound(base);
+        for (auto p = base; p < base + size; p += kPage) {
+            Page page{3, 3, true};
+            page.setRegion(p, kPage);
+            pages.emplace_hint(hint, p, std::move(page));
+        }
+        removeSpan(coldAnonymous, base, base + size);
+        return size;
     }
     void reserve(uint64_t base, uint64_t size, unsigned prot, Bytes data, bool releasable,
                  unsigned maximum = 0, std::shared_ptr<Files::Media> media = {},
@@ -3678,6 +3696,30 @@ class Process {
     enum : uint32_t { krSuccess = 0, krAddress = 1, krProtection = 2, krSpace = 3,
                       krArgument = 4, krUnsupported = 46 };
 
+    void taskMemory(KernelMessages::TaskMemory& info) const {
+        info.low = kGuestLo;
+        info.high = guest_hi();
+        // Count reserved ranges once, including sparse and cold mappings.
+        for (auto [start, end] : occupied) {
+            info.size += end - start;
+            ++info.regions;
+        }
+        if (cache) {
+            auto address = cache->base();
+            while (auto mapping = cache->regionAtOrAfter(address)) {
+                info.size += mapping->size;
+                ++info.regions;
+                address = mapping->address + mapping->size;
+            }
+        }
+        for (const auto& [address, page] : pages) {
+            if (!page.resident()) continue;
+            info.resident += kPage;
+            if (!page.media && !page.view && !page.fileBacked && !page.sharedAnonymous &&
+                !(cache && cache->overlaps(address, kPage))) info.internal += kPage;
+        }
+        info.remaining = privateAvailable();
+    }
     uint32_t vmRegion(uint64_t address, KernelMessages::RegionInfo& info) const {
         if (address >= guest_hi()) return krAddress;
         auto query = round_down(address);
@@ -3796,6 +3838,18 @@ class Process {
         auto size = round_up(length);
         constexpr uint32_t permanent = 0x80; // XNU vm_statistics.h
         if ((flags & permanent) && (flags & purgeable)) return krArgument;
+        // Like private anonymous mmap, large anywhere mappings reserve VA
+        // first and charge the existing private budget on each page fault.
+        if (size > maxMapped && initial.empty() && memory.canPageIn() && prot == 3 &&
+            maximum == 3 && (flags & 0x00ffffffu) == 1) {
+            if (mask >= guest_hi()) return krSpace;
+            auto alignment = std::max(kPage, std::bit_ceil(mask + 1));
+            auto base = freeRange(size, address, alignment, true, true);
+            if (!base) return krSpace;
+            reserveSparse(base, size);
+            address = base;
+            return krSuccess;
+        }
         if ((flags & permanent) && (flags & overwrite) && cache && range_in_guest(address, size) &&
             cache->overlaps(address, size)) {
             if (flags & ~(0xff000000u | permanent | overwrite)) return krArgument;
@@ -4165,8 +4219,11 @@ class Process {
             if (prot == 3 && covers(coldAnonymous, base, base + size)) return krSuccess;
             if (size > maxMapped) return krSpace;
             // Only commit the affected slice, never the surrounding arena.
-            for (auto p = base; p < base + size; p += kPage)
-                if (!pages.contains(p) && !faultAnonymous(p)) return krSpace;
+            for (auto p = base; p < base + size;) {
+                auto length = pages.contains(p) ? kPage : faultAnonymous(p, base + size - p);
+                if (!length) return krSpace;
+                p += length;
+            }
         }
         // Validate the entire range without faulting in or signing its pages.
         // Unicorn flushes the virtual TLB and jump cache on protection
@@ -4400,8 +4457,7 @@ class Process {
         auto base = fixed ? a[0] : freeRange(size, a[0], kPage, !file, sparse);
         if (!base) return {ENOMEM_, true};
         if (sparse) {
-            coldAnonymous.emplace(base, base + size);
-            occupy(base, base + size);
+            reserveSparse(base, size);
             return {base};
         }
         const bool lazy = resilient && !noCache && files.readOnlyMount(a[4]) && memory.canPageIn();
@@ -4721,7 +4777,7 @@ public:
     bool wakePending() const { return !locks.completed.empty() || ports.receiverReady() || ports.exceptionReady(); }
     bool badAccess(uint64_t code, uint64_t address, std::exception_ptr failure) {
         auto tid = threads[current].identifier ? threads[current].identifier : current + 1;
-        return ports.raiseException(current, tid, 1, code, address, std::move(failure));
+        return ports.raiseException(memory, current, tid, 1, code, address, std::move(failure));
     }
     template<class Resume>
     void resumeExceptions(Resume resume) { ports.resumeExceptions(resume); }
@@ -4950,6 +5006,42 @@ public:
         for (size_t i = 0; i < threads.size(); ++i)
             if (name == (i == current ? ports.currentThread() : threads[i].port)) return i;
         return {};
+    }
+    std::vector<uint8_t> threadPolicy(const idroid::ipc::MsgArgs& m, Bytes request) {
+        using namespace idroid::gen;
+        auto index = threadIndex(m.remote);
+        if (!index) return KernelMessages::response(m, -303);
+        auto& state = threads[*index];
+        auto reply = [&](int32_t kr) { return KernelMessages::response(m, kr); };
+        if (request.size() < 40 || (m.bits & 0x80000000u) ||
+            field<uint32_t>(request.data() + 24) || field<uint32_t>(request.data() + 28) != 1)
+            return reply(-304);
+        auto flavor = field<uint32_t>(request.data() + 32);
+        auto count = field<uint32_t>(request.data() + 36);
+        if (m.id == MIG_thread_policy_get) {
+            if (request.size() != 44) return reply(-304);
+            auto defaults = field<uint32_t>(request.data() + 40);
+            if (!count || (flavor != 1 && flavor != 3)) return reply(4);
+            uint32_t value = flavor == 1 ? uint32_t(defaults || state.timeshare) :
+                                          uint32_t(defaults ? 0 : state.importance);
+            return KernelMessages::response(m, 0, std::array<uint32_t, 3>{1, value, defaults});
+        }
+        const bool legacy = m.id == MIG_thread_policy;
+        if (count > 16 || request.size() != (legacy ? 44u : 40u) + 4 * count) return reply(-304);
+        auto value = count ? field<int32_t>(request.data() + 40) : 0;
+        if (legacy) {
+            // Timeshare, round-robin and FIFO. Darwin limits user priority to 63.
+            if (flavor != 1 && flavor != 2 && flavor != 4) return reply(28);
+            if (count != (flavor == 2 ? 2u : 1u) || value < 0 || value > 127) return reply(4);
+            state.timeshare = flavor == 1;
+            state.importance = std::min(value, 63) - 31;
+        } else if (flavor == 1 && count <= 1) {
+            state.timeshare = !count || value;
+            if (state.timeshare) state.importance = 0;
+        } else if (flavor == 3 && count == 1) {
+            state.importance = std::clamp(value, -127, 127);
+        } else return reply(4);
+        return reply(0);
     }
     int32_t getThreadState(uint32_t name, ArmThreadState64& state) {
         auto index = threadIndex(name);
@@ -5208,7 +5300,8 @@ public:
         if (paths.bootTrust && (paths.signing.flags & codesign::bootStatusPlatform)) {
             if (paths.systemMode() && paths.bootTrust->matchesSystemLaunchProfile())
                 hardware = Sysctls::Hardware::d27ap;
-            ports.enableIOKit(hardware == Sysctls::Hardware::d27ap);
+            ports.enableIOKit(hardware == Sysctls::Hardware::d27ap,
+                              children ? children->surfaceCounter() : nullptr);
             ports.kernel.trustedCodeHash = [trust = paths.bootTrust](Bytes bytes) {
                 codesign::CdHash hash{};
                 if (bytes.size() != hash.size()) return false;

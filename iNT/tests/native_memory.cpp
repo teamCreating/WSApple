@@ -73,6 +73,11 @@ static void checkMemoryLimits(const Image& image, Bytes bytes, bool pageIn, bool
         using WindowsMemory::WindowsMemory;
         bool tracking = false;
         std::vector<uint64_t> rearmed;
+        std::vector<uint64_t> mapSizes;
+        void map(uint64_t base, uint64_t length, unsigned prot, Bytes data) override {
+            if (tracking) mapSizes.push_back(length);
+            WindowsMemory::map(base, length, prot, data);
+        }
         void rearmWrite(uint64_t page) override { rearmed.push_back(page); }
         bool canPageIn() const override { return tracking; }
         bool supportsChildWait() const override { return true; }
@@ -119,6 +124,22 @@ static void checkMemoryLimits(const Image& image, Bytes bytes, bool pageIn, bool
         require(process.syscall(B_mprotect, {aligned + kPage, kPage, 5}).error);
         require(!process.syscall(B_mprotect, {aligned + kPage, kPage, 1}).error);
         require(process.pageProtection(aligned + kPage) == 1);
+        // A resident island must split the two new maps and retain its data.
+        auto slice = aligned + 2 * kPage;
+        auto island = slice + 64 * kPage;
+        memory.mapSizes.clear();
+        require(process.pageIn(island, 1));
+        require(memory.mapSizes == std::vector<uint64_t>{kPage});
+        uint32_t marker = 0x12345678;
+        memory.write(island, &marker, sizeof marker);
+        memory.mapSizes.clear();
+        require(!process.syscall(B_mprotect, {slice, 97 * kPage, 1}).error);
+        require((memory.mapSizes == std::vector<uint64_t>{64 * kPage, 32 * kPage}));
+        require(process.pageProtection(slice) == 1 && process.pageProtection(island) == 1 &&
+                process.pageProtection(slice + 96 * kPage) == 1 && !process.pageProtection(slice + 97 * kPage));
+        uint32_t actual = 0;
+        memory.read(island, &actual, sizeof actual);
+        require(actual == marker && !process.pageIn(island, 2));
         require(!process.syscall(B_munmap, {aligned, alignment}).error);
         require(!process.pageIn(aligned, 1) && !process.pageIn(end - kPage, 1));
     }

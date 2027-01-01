@@ -85,6 +85,31 @@ int main(void) {
     if (query(message, 0, task, port, 3405, 40, 0) || message[8] || message[9] != 5 ||
         (message[10] | ((word)message[11] << 32)) != address ||
         message[12] != sizeof relocated || message[13] || message[14] != 1) return 21;
+    // WebContent queries the full 24C69 TASK_VM_INFO with a 424-byte receive.
+    for (u32 cap = 38; cap <= 94; cap += 55) {
+        u32 vm[106] = {0x1513, 40, task, port, 0, 3405, 0, 1, 22, cap};
+        if (call(-31, (word)vm, 3, 40, sizeof vm, port, 0) || vm[8] || vm[9] != cap ||
+            vm[1] != 40 + cap * 4 || vm[13] != 16384 || !vm[12]) return 25;
+        word size = vm[10] | ((word)vm[11] << 32), rss = vm[14] | ((word)vm[15] << 32);
+        word footprint = vm[46] | ((word)vm[47] << 32);
+        if (!footprint || footprint > rss || rss > size || rss % 16384) return 26;
+        if (cap == 93 && (!vm[51] || !(vm[94] | vm[95]))) return 27;
+    }
+    // mach_vm_read returns an independent mapping, even for an unaligned source.
+    word source = (word)&relocated[1];
+    relocated[1] = 123;
+    message[8] = source;
+    message[9] = source >> 32;
+    message[10] = 4;
+    message[11] = 0;
+    if (query(message, 0, task, port, 4804, 48, 0) || message[1] != 56 ||
+        message[6] != 1 || message[10] != 4 || message[13] != 4) return 28;
+    word snapshot = message[7] | ((word)message[8] << 32);
+    relocated[1] = 456;
+    if (!snapshot || *(volatile u32*)snapshot != 123 || call(-12, task, snapshot, 4, 0, 0, 0)) return 29;
+    message[8] = message[9] = message[11] = 0;
+    message[10] = 4;
+    if (query(message, 0, task, port, 4804, 48, 0) || message[8] != 1) return 30;
     if (output(1, "end: reached\n", 13) != 13) return 18;
     return 0;
 }

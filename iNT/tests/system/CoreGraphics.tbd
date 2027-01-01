@@ -7,5 +7,5 @@ exports:
     symbols: [ _CGColorSpaceCreateDeviceRGB, _CGColorSpaceRelease, _CGBitmapContextCreate,
                _CGContextSetRGBFillColor, _CGContextFillRect, _CGContextFillEllipseInRect,
                _CGContextRelease, _CGContextSaveGState, _CGContextRestoreGState, _CGContextTranslateCTM,
-               _CGContextScaleCTM ]
+               _CGContextScaleCTM, _CGIOSurfaceContextCreate, _CGContextFlush ]
 ...

@@ -5421,6 +5421,36 @@ Verified WinUI first run and logo persistence for unpackaged builds, temporarily
 MSIX SHA-256 2353698c4f178969a6c47a5ec95c28f97f6e1c9048c6671e3f244041351d5695
 Public certificate SHA-256 0b058bf750a28989a81f538f4d96d3ffa706c9ab6fe27e215e01d822bb247499
 
+## 2026-12-31 19:57:11 +08:00 — Keep borrowed Mach message bodies valid for Safari retries
+
+Four previous MobileSafari launches recorded the same pair of errors for a 44-byte WebKit message with one descriptor. A full destination queue timed out, then the retry failed with invalid memory. WebKit releases the encoder buffer after a timeout and expects the kernel to return an owned virtual copy. The session transport retained the snapshot only until it returned the timeout.
+
+Use the existing receive-side mapping logic to return the borrowed virtual-copy payload to the sender on both immediate and parked send timeouts. Track the original descriptor location independently of expanded transport descriptors. Leave an already owned mapping intact until enqueue and check that the sender has not replaced the descriptor before writing back. Keep the transport and right validation rules unchanged. See [WebKit MachMessage::send](https://github.com/WebKit/WebKit/blob/main/Source/WebKit/Platform/IPC/cocoa/MachMessage.cpp) and [XNU pseudo-copyout](https://github.com/apple-oss-distributions/xnu/blob/main/osfmk/ipc/ipc_kmsg.c).
+
+The new full-queue test failed against 94d840c at the unchanged descriptor. With the fix it passed two timeouts, erasure of the source, successful retry with the original bytes and release of the mapping. Also tested parked expiry and replacement of the descriptor by another thread. The native trust_ports suite and --service-bootstrap, 19 selected boot tests on the rebuilt x64 host and 91 Phase 5A tests passed. Closed the separate 192-process diagnostic boot before the desktop appeared due to low host commit headroom. Interactive Safari verification is separate.
+
+## 2026-12-31 20:38:29 +08:00 — Support masked WebCore stream buffer handles
+
+In the 192-process sf3 boot, a cold Safari launch hit the scene-create watchdog. Relaunch reached the start page, tab switching, address editing and submission of data:,ok. WebKit's 44-byte send timed out without the former invalid-memory retry. The GPU service logged a voluntary low-memory exit while idle. WebContent then trapped in WebKit+0x9cefc when StreamClientConnectionBuffer could not get a SharedMemory handle. The matching 24C69 caller requests a data-address share with the protection mask bit, which makeEntry did not recognize.
+
+Decode the layout independently of VM_PROT_IS_MASK and retain the mask in capturePages. Keep the existing source protection checks and writable alignment rule. The ARM64 guest test exercises masked read and write shares between processes, write denial on a reader and rejection of a displaced writable base. The revised test failed on the prior host. Four bootstrap and registered-right tests, 19 selected boot tests and 91 Phase 5A tests passed on the rebuilt x64 host.
+
+Using the same sf2 test volume, offline policy and clock divisor of three, sf4 reached first panel submission at 406.543 s. Two early launches ended in SIGKILL. One launch rejected a different 56-byte kernel object transfer and trapped. Another opened the start page and accepted data:,ok from the onscreen keyboard. The page had not painted its text yet. Sampled the active WebContent thread in protectPages, faultAnonymous and uc_mem_map during this wait.
+
+## 2026-12-31 20:56:33 +08:00 — Batch cold anonymous mappings during WebContent startup
+
+In sf4 the WebContent worker had used 477 seconds of CPU with a blank page. Repeated samples showed protectPages walking the sparse arena one page at a time through faultAnonymous and uc_mem_map. Each map rebuilt the emulator address space. Map each contiguous cold span once, stopping at resident pages and the requested end. Retain per-page region metadata and the normal memory budget. Ordinary faults still commit a single page.
+
+The native mapping and jetsam tests passed, including a marker between 64 and 32 cold pages, the read-only protection and the untouched next page. The ARM64 probe reserved 32 GiB, wrote a marker, protected 32 MiB, checked the marker and a zero, restored write access and unmapped. Elapsed host process times in order were 5685.6 ms before, 52.0 and 52.7 ms after, and 5292.0 ms before. These include fixture boot and are not Safari navigation timings. Four rights tests, 19 boot tests and 91 Phase 5A tests passed.
+
+With networking off on the same test volume the sf5 host submitted its first panel in 136.169 s. Two launches displayed the Safari start UI. All three launches, including one without touching the address field, hit the separate 56-byte MOVE_SEND failure seen in sf4 and exited at JavaScriptCore+0xaec67c. The former invalid-memory retry did not recur. Page rendering remains unverified.
+
+## 2026-12-31 21:07:28 +08:00 — Identify the Safari launch failure as a Mach semaphore transfer
+
+Classify unsupported kernel rights in the existing bounded diagnostics using local object membership. No raw names, addresses or message contents are logged. Transfer acceptance and lifetime rules are unchanged. The rebuilt x64 host passed 19 boot tests, 91 Phase 5A tests and four cross-process bootstrap and registered-right cases.
+
+The sf6 boot on the isolated volume reached first panel submission at 195.116 s. The first Safari launch ended with SIGKILL at about 21 guest seconds. On relaunch the WebKit network process started and MobileSafari logged reason=semaphore for the first descriptor of a 56-byte message with MOVE_SEND. It exited at JavaScriptCore+0xaec67c without user interaction. Normal window close returned zero. The local semaphore counter and waiter list cannot represent a transfer between processes. The WSM bridge needs a live object, with shared permits and waiters and correct right lifetimes. An independent copy would lose wakeups.
+
 ## 2026-12-31 19:58:51 UTC+08:00 · Optional NPU inference for standalone iOS applications
 
 Added a Windows x64 OpenVINO plug-in built with -Npu. A host-selected --npu-model grants one standalone process access to a compiled model through the private org.iuwp.npu Mach service. The guest can query byte counts and submit float32 buffers. The host checks lengths and memory access, copies input before writing output and reuses the inference request. This keeps file selection on Windows and avoids loading OpenVINO during ordinary launches. The plug-in explicitly targets the NPU and reports its execution device. Current scope is one static input and one static output, up to 64 MiB each. Existing Core ML and ANE calls are unchanged.
@@ -5892,3 +5922,123 @@ Integrated the published Perf 2 merge (c8e3a01) with the local main history. Pre
 - Replaced the split v0.1.4 downloads after comparing GitHub digests against local artifacts. Preserved Changes. Checked both archives, the embedded Python CLI, CMS signature and original publisher fingerprint. Did not install the MSIX or change Windows trust.
 - Configured a separate same-subject Actions signing certificate because the original key is non-exportable. Only push signing receives the two repository secrets. Publish the public CER and checksums. Future installs need to trust the new signer.
 - Selected the VS 2026 Windows runner for .NET 10 MSBuild. Parsed the workflow and scripts and checked release notes and launcher support locally. Earlier hosted IPC timeouts and the new hosted signing path still need CI verification.
+
+## 2027-01-01 14:29:39 +08:00 — Update the Safari branch to the current Lite runtime
+
+Merge main into the isolated Safari branch for the latest Lite host, IPC bridge and Phase 5A runner. Retain the new deferred-page path for small allocations alongside the existing contiguous sparse arena fault path. Checked the conflict resolution against main and retained both histories. Runtime tests follow with the paired bridge and host.
+
+## 2027-01-01 14:56:05 +08:00 — Transfer live Mach semaphores through the system bridge
+
+Promote the local semaphore on first export to a private shared page. Migrate parked waits and serialize permit grants with a per-object Windows mutex. Keep the transport address for forwarding, consume moved rights only on successful enqueue, and retain a reference for each wait and queued descriptor. The bridge capability check prevents old bridges from silently copying semaphore state. A shared page supports 672 waiting threads, with a 2 ms polling deadline while a remote grant is possible.
+
+All 55 Rust bridge tests passed. Both trust_ports and --service-bootstrap passed with the paired x64 bridge. The new test covers a rejected double move, an already parked waiter, bidirectional permits, signal-all, last-right transfer and destruction while a waiter holds the object.
+
+The sf7 trace boot reused a private clone of the Lite stock volume with networking off, divisor 4 and 192 slots. Verified serviceProfile=idroid, windowPaint and exit 0. MobileSafari processes 287, 328 and 360 started WebContent but received SIGKILL before the address field appeared. Retesting with divisor 10 on the same volume.
+
+## 2027-01-01 15:13:44 +08:00 — Forward received IOSurface leases through the WebKit content process
+
+The sf8 offline boot (divisor 10, serviceProfile=idroid, exit 0) reached the tab overview, Safari start page and address keyboard. MobileSafari 190 and GPU 246 passed semaphores to WebContent 244, which successfully signalled them. After accepting two 9,469,952-byte GPU surfaces it hit reason=surface on a 1,676-byte MOVE_SEND to Safari and trapped in JavaScriptCore+0xaec67c.
+
+Stage an additional reference to the original received section for the lifetime of a pending surface send. The guest mapping retains its own independent lease. Validate the source, length and bridge before staging. The third-task test now receives the relayed surface at the supervisor port and observes writes from both endpoints for both tested pixel formats. Both native port suites and all 55 bridge tests passed.
+
+## 2027-01-01 15:27:08 +08:00 — Account for live IOSurface batches separately from Mach snapshots
+
+In sf9 (serviceProfile=idroid, divisor 8, exit 0), MobileSafari 232 launched and the software keyboard submitted data:,ok. WebContent 273 accepted semaphores from Safari and GPU 274 and two shared surfaces. Its 1,684-byte message with two descriptors returned MACH_SEND_TOO_LARGE and JavaScriptCore trapped at +0xaec688. The address bar changed to data: but the page was blank.
+
+Charge existing live surface references separately from copied payloads. Limit the surface batch and all parked sends together to 32 MiB, while retaining the 16 MiB single-section and ordinary payload limits and the receiver's existing memory-entry quota. Both native port suites passed. For both pixel formats, a four-descriptor overdraw preserves the right and two 1536 by 1536 buffers fit in one message.
+
+## 2027-01-01 15:41:29 +08:00 — Record Lite Safari navigation and the WebContent exception-port failure
+
+Booted 438d844 with the paired bridge on 24C69 at 390x844@3, 192 slots, divisor 8, networking off and a reused private volume. Checked iNT/build/sf10/phase5a.json for serviceProfile=idroid, verified window paint and normal host exit. Manually opened MobileSafari 189, entered data:,ok through the iOS keyboard and pressed Go. Local evidence in iNT/build/sf10 includes start.jpg, data-url.jpg and after-navigation.jpg. The last capture 113 seconds after the input screenshot still shows a blank page with the loading bar. The expected text never appeared. No external site was tested.
+
+WebContent 226 imported semaphores from Safari and GPU 227 and made 51 successful signal calls. Its two-descriptor 1,676-byte send succeeded at workers/226.stderr.log line 7464. Safari accepted both 9,469,952-byte sections in one message and seven surfaces in total. The five Safari and WebKit worker logs contained no rejected rights. Some WebKit sends still timed out. At line 12204 thread_set_exception_ports (3613) returned 46, immediately before the JavaScriptCore+0xaec654 trap recorded at line 12245. Inspect the requested exception mask, behavior, flavor and port state next. The current trace does not distinguish which validation returned unsupported.
+
+## 2027-01-01 15:50:12 +08:00 — Support Mach exception state registration and faulting thread replies
+
+Safari WebContent reached WTF::setExceptionPorts and failed thread_set_exception_ports (3613) with KERN_NOT_SUPPORTED. The new guest reproduced kr=46 on the old host. Following the iDroid exception path, validate state registrations even for an empty mask and leave existing actions untouched for that mask. Track behavior and flavor per exception, deliver mach_exception_raise_state with a send-once reply right, and apply validated replies to the suspended faulting CPU. Preserve protected identity handling.
+
+The x64 build passed both trust_ports runs (including --service-bootstrap) and runtime.Runtime.test_protected_thread_exceptions. Guest coverage includes mixed actions, zero mask, malformed replies and resuming a real memory fault with edited registers.
+
+## 2027-01-01 16:03:02 +08:00 — Record Lite Safari registration success and remaining blank page
+
+Booted 115749e against 24C69 with a reused private volume, 390x844@3, 192 slots and networking off. Checked iNT/build/sf11/phase5a.json for serviceProfile=idroid, bootClockDivisor=8, gpuMode=full (graphics only), verified window paint and clean window-close exit 0. Opened MobileSafari 196, confirmed data:,ok in the address field, pressed Go and later reloaded. Local screenshots data-url.jpg, result.jpg and reload.jpg show the input and both blank results. The page still did not display ok. No online site was tested.
+
+WebContent 227 accepted Safari and GPU semaphores at workers/227.stderr.log lines 5607 and 7934. The mask=0 behavior=80000002 flavor=1 registration now returned kr=0 at line 12065. No Safari or WebKit signal exit was reported. After registration and again on reload, WebContent accepted a 9,977,856-byte surface from GPU 229 (12652, 107225) and MobileSafari accepted it from WebContent (workers/196.stderr.log lines 101045, 117597). Check the pixel contents at the producer and compositor next to distinguish a blank backing store from a presentation failure.
+
+## 2027-01-01 16:13:51 +08:00 — Isolate IOSurface use counts and test page-sized pixel forwarding
+
+Compared the shared state word at +0x18 with iDroid f8799cc5 kernel/iosurface.cpp. The old host failed the new category-1 assertion (build/red.log). Track two 32-bit use counts per task, update the shared pair atomically, ignore unowned decrements and return outstanding uses on final release. A retained mapping tests cleanup across both tasks.
+
+Replayed the sf11 WebKit page dimensions (1170 x 2097, stride 4736) through the Mach surface path for BGRA and w30r. Checked both edges and padding of every row in the forwarded view after producer and receiver release. trust_ports and --service-bootstrap passed, with a repeat taking 6.03 seconds. In sf11, compositor worker 30 accepted the 9977856-byte descriptors at lines 197192 and 219130. The relevant use traps only show category 0, so category isolation alone does not explain the blank page.
+
+## 2027-01-01 16:16:57 +08:00 — Trace shared surface pixel variation on receipt and use
+
+For traced Lite workers, set IUWP_TRACE_SURFACE_PIXELS=1 on the host to compare CPU-visible pixels on Mach receipt and use-count acquisition. Correlate surface-owner and layout across workers. pixel-diff counts active pixels unlike the first pixel, excluding row padding. Zero means uniform, not necessarily white. Locked or GPU-dirty mappings report unavailable. Sampling never requests readback or takes the writer lock, so concurrent writes can affect the result.
+
+Rebuilt the x64 host and ran trust_ports plus --service-bootstrap. Both formats reported the expected 2452321 differences on both descriptors. Tests also cover uniform rows with padding, the last pixel alone, and a locked backing. Repeating --service-bootstrap without the flag took 6.05 seconds and emitted no pixel counts. No new System Mode boot was performed. Synthetic content verifies the measurement and transport only.
+
+## 2027-01-01 16:35:23 +08:00 — Support shared IOSurface attachments and reproduce WebKit GPU request shape offline
+
+Existing Lite logs show WebKit GPU returning 0xe00002c7 on selector 9 with 56 input bytes six times in sf11 and five in sf12. An isolated arm64 program using the stock 24C69 IOSurface client, a 1170 x 2097 w30r backing and a synthetic numeric color-space attachment reproduced this failure and exited 32. The logs do not expose WebKit's key or payload. This isolates an API failure without proving the cause of the blank page.
+
+Following iDroid f8799cc5 kernel/iosurface.cpp, implement selectors 9, 10 and 11 with a shared, bounded dictionary, independent attachment seed, byte size and checked inline or out-of-line reads. Keep private attachments local. Accept self-contained scalar, string and data leaves. Reject nested objects, references and oversized updates without replacing existing values. The stock client exposed an out-of-line dictionary read after the first write succeeded.
+
+The same standalone program now exits 0. Rebuilt the host and surface guest. From the Safari worktree, python -B iNT/tests/firmware.py ../phase5a/apps-24C69 Firmware.test_application_iosurface passed in 0.408 s without a System Mode boot. Both trust_ports runs passed, including --service-bootstrap with cross-task replacement, malformed update rollback and removal. No Safari relaunch or screenshot was used for this fix.
+
+## 2027-01-01 16:39:27 +08:00 — Answer WebContent task VM queries from guest memory accounting
+
+WebContent requested MIG 3405 flavor 22 with 93 words 15 times in sf11 and three in sf12. The isolated taskinfo guest reproduced kr=4 and exited 25 on the previous host. Added self-task VM accounting using mapped guest ranges, resident pages, private backing and remaining budget. Return revision-limited fields at iDroid's 24C69 offsets. Peak fields track observed maxima at query time. Restricted task-name rights are unchanged.
+
+Rebuilt the x64 host. Runtime.test_task_dyld_info now passes with the 38- and 93-word queries and Runtime.test_protected_thread_exceptions passes. No system boot. For the previously reported WebKit send timeouts, all timed-out dba0dba buffer/port/size tuples from sf10 WebContent and the sf11/sf12 Safari and WebKit workers had a later successful send. Preserved queue backpressure.
+
+## 2027-01-01 16:43:38 +08:00 — Implement IOSurface color metadata, detach state and transaction queries
+
+The old standalone ARM64 surface test failed at detach-mode readback (exit 35). Matched the 24C69 client call layouts to selectors 5, 27, 43, 54 and 58. Store the YCbCr matrix and masked bulk fields in the shared status page, update masked detach bits and timestamp in its second block, register CoreVideo's bridged keys and clear them on recycling. Validate the local reference before reporting an empty transaction list, as the runtime has no transaction producer. Use iDroid f8799cc5's bulk field layout and dictionary publication behavior.
+
+Firmware.test_application_iosurface passed in 0.828 seconds against the stock 24C69 frameworks without System Mode. The test checks successful replies for all eight tested attachment and transaction methods. Both trust_ports runs passed, including cross-task metadata, invalid length rollback, masked clearing and stale transaction IDs.
+
+## 2027-01-01 16:46:32 +08:00 — Reserve aligned Mach arenas lazily and implement bounded self-task VM reads
+
+Reproduced WebContent's aligned 2 GiB Mach allocation (flags 0x3f000001) returning kr=3 in an isolated guest. Use the existing sparse anonymous reservation index for large anywhere read/write mappings with demand paging and no backing object. Keep normal alignment, per-page budget checks and fixed mapping rejection. Updated the stale mmap expectation to exercise both valid sparse and invalid fixed requests.
+
+The compositor's self mach_vm_read (4804) returned MIG_BAD_ID. Snapshot readable guest bytes on send, using existing bounded out-of-line receive mapping and queue accounting. Reads are restricted to the guest's own task right and must fit the 4 MiB queue including the reply. Old guest probes exited 9 and 28 respectively. Firmware.test_system_arenas, Firmware.test_application_iosurface, Runtime.test_task_dyld_info and Runtime.test_protected_thread_exceptions all passed offline, including first/last page access, release, independent snapshots and invalid addresses.
+
+## 2027-01-01 16:50:18 +08:00 — Handle guest thread policy, public host and task debug port requests
+
+Reproduced MIG_BAD_ID for thread_policy (guest exit 10) and invalid_argument for HOST_PORT (guest exit 40). Implement guest-local advisory timeshare, round-robin and FIFO policy, extended/precedence setters and readback. Preserve host scheduling. Route arm-io property requests to registry handling with the existing node name and a missing-property result for unknown keys. Support the public local host right and per-task debug control port with normal send-right retention and death cleanup. The host privileged port remains restricted.
+
+Rebuilt the host and guest probes. 13 Runtime tests passed in 1.555 s, including VM, remap, snapshots, ports, thread exception and service cases. Two Firmware tests passed in 0.958 s. Both trust_ports runs passed. No system boot. The sf11 compositor's failed selector 34 lookup preceded the first Safari IPC. Two sf12 lookup failures came after the last Safari surface delivery without enough descriptor identity to associate them. Deliberately preserved missing-object, private-handle and inaccessible-address errors. The previous clock-divisor-4 termination and end-to-end navigation remain unverified.
+
+## 2027-01-01 17:20:05 +08:00 — Preserve IOSurface cache mode and avoid waiting for an absent accelerator
+
+Reproduced a white page on 6ceb554 in sf13. Submitted data:text/html,<h1>hello manually using the guest keyboard. The report confirms idroid, divisor 8, network off, GPU mode full, clean window close, and no WebKit or MobileSafari signal exits. WebContent 248 installed exception ports successfully. GPU 250 opened TimesNewRomanBold.ttf and the 9977856-byte sections reached Safari 226 and backboardd 30. The apparent mach_vm_read kr=5 was the upper address word of a successful OOL reply. Log that reply correctly.
+
+Match iDroid's IOSurface cache mode at offset 0x64 and retain it in the shared layout. For a fixed display without an accelerator, use the existing unsupported enumeration result even without a scanout callback. This removes a 30 guest second QuartzCore retry in the isolated ARM64 CGIOSurfaceContext probe. The 1170 x 2097 w30r context still failed the red fill check with six bitmap variants, while the two BGRA controls passed. Both native trust_ports runs, 13 Runtime tests and 2 Firmware tests passed. This does not establish an end-to-end fix.
+
+## 2027-01-01 17:42:21 +08:00 — Report the SDR panel gamut and exercise CoreGraphics page drawing offline
+
+sf14 verified serviceProfile idroid and clean window close at divisor 8. Worker 21 terminated the first launch (185) with reason 0x8badf00d. Retried via the dock, reloaded and submitted data:text/html,<h1>hello in 228. WebContent 247 reached MIG 3613, GPU 249 opened TimesNewRomanBold.ttf and the compositor received both page surfaces. The page stayed white. The Metal trace had no page attachment attempt in 249. The successful 43- and 50-byte VM reads now log kr=0.
+
+MobileGestalt reads artwork-display-gamut and recognizes P3 and Rec2020 for extended color. Report the virtual SDR output's sRGB gamut instead of advertising the original hardware's P3 support. Keep explicit wide surface allocations available. Add an offline 24C69 CGIOSurfaceContext test to the existing surface guest. An opaque BGRA page must accept a red fill through the real renderer and read back correctly across all padded rows. Both trust_ports runs, 13 Runtime checks and two Firmware tests including the new drawing case passed. Safari format selection still needs a new system run.
+
+## 2027-01-01 18:14:22 +08:00 — Keep IOSurface identifiers stable across boot workers
+
+sf15 at 3fc7403 confirmed idroid, divisor 8, network off and clean shutdown without a Safari or WebKit signal exit. GPU 233 selected BGRA at 1170 x 2097, now attaching and drawing successfully. MobileSafari 201 submitted both 9977856-byte sections to backboardd. The local hello heading was invisible. Adding a red body produced the correct background, and tapping the invisible 20-row textarea focused it and opened the form keyboard. The page was laid out, but its content layer was missing.
+
+Compared with the shared next_id in iDroid f8799cc5. Preserve IOSurface identity across tasks using the host-only boot mapping and a saturating atomic counter. Derive the registry and trace IDs from the session ID. Keep imports gated on the received section and local references. Standalone stores retain their private numbering. Added a receiver allocation before import to verify distinct local creations, rejected guessed IDs and identical imported IDs for BGRA and w30r. Both native suites and all 15 offline checks passed. The effect on Safari requires a fresh boot.
+
+## 2027-01-01 18:48:52 +08:00 — Synchronize IOSurface backing at Mach port publication
+
+Both sf16 (GPU compositor) and sf17 (apps GPU policy, CPU compositor) used serviceProfile idroid, divisor 8 and network off. Both closed cleanly. Same red HTML background without a visible heading or form. sf17 backboardd accepted the page and retained a surface without taking an explicit read lock on it.
+
+Reproduced stale backing data offline in system_gpu_panel. After a resident write, the shared CPU mapping still held the previous half-alpha sRGB color (0,137,187,128) at publication. The test failed at line 734. Separate port export from ordinary sharing. Synchronize dirty GPU data to the section under its lock before handing out the port. Publish CPU writes to the GPU if a local writer keeps its lock, as in iDroid's selector 35. Preserve the live GPU resource and lock lifetime. Rebuilt system_gpu_panel now passes on D3D12 including the previously failing read and the retained writer case. Both trust_ports runs, 13 Runtime tests and 2 Firmware tests passed. Retest the page separately.
+
+## 2027-01-01 19:03:27 +08:00 — Record Lite Safari content layer verification after surface publication
+
+Retested 3158c8e in sf18 with --service-profile idroid --boot-mode reuse-data --boot-clock-divisor 8 --network off --display 390x844@3. The report confirms serviceProfile idroid, GPU mode full, clean window close, exit 0 and no MobileSafari or WebKit signal exits. Opened MobileSafari 196, reloaded, expanded the address and pressed Go. Local evidence in iNT/build/sf18/go.jpg and result.jpg shows the red page without its hello heading or textarea. Earlier sf15/form-url.jpg and sf15/keyboard.jpg show the same test and focus response. No screenshots or guest data were added to Git.
+
+Worker 225 completed MIG 3613 and GPU 228 opened the bold font. Worker 196 received the page at line 124160. Worker 30 accepted two 9977856-byte descriptors at line 251170, returned success for selector 34 and incremented use for ID 0x434 at line 251176. There were 126 further resident draws and no new texture attachments or explicit read locks on 0x434. These calls cannot rule out cached views or direct reads. No selector 35 errors were logged. The home dock had repeated outlines during startup. Its relation to synchronization is unconfirmed. End-to-end rendering remains unresolved. The next missing evidence is the compositor layer visibility and sampled texture identity for this transaction.
+
+## 2027-01-01 19:41:06 +08:00 — Merge Safari IPC and surface changes for WSUAP v0.1.5
+
+Merge fix/phase5a-safari-navigation at a9441f1 into main, retaining the Windows packaging work and both branches' test records. Only this log required conflict resolution. Use the tested main snapshot as the gate for tagging the same commit for Windows x64. Safari remains experimental in iDroid Lite. The local HTML background appeared in sf18 while the heading and text area stayed invisible. Include that limitation in the release notes.

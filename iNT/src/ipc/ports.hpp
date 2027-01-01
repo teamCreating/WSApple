@@ -10,6 +10,7 @@
 #include "../services/secitem.hpp"
 #include "../runtime/deadline.hpp"
 #include "session_ipc.hpp"
+#include "../runtime/entropy.hpp"
 #include "../network/policy_session.hpp"
 #include "../vfs/directory_port.hpp"
 #include <array>
@@ -312,14 +313,71 @@ class Ports {
     }
     std::vector<std::weak_ptr<PurgeState>> namedObjects;
     uint32_t inheritedBootstrap = 0, inheritedMemory = 0;
-    struct Semaphore { uint32_t count; bool lifo; };
+    // Only exported semaphores pay for a shared page. Slot indices stay
+    // private to waiting threads. A grant reserves the permit until wakeup.
+    struct SemaphorePage {
+        struct Slot {
+            uint64_t ticket = 0;
+            int64_t deadline = 0;
+            uint32_t pid = 0;
+            bool granted = false;
+        };
+        uint64_t key[2]{}, sequence = 0;
+        uint32_t count = 0;
+        bool lifo = false, destroyed = false;
+        Slot slots[672]{};
+    };
+    static_assert(sizeof(SemaphorePage) <= kPage);
+    struct Semaphore {
+        uint32_t count;
+        bool lifo, destroyed = false;
+        uint32_t inFlight = 0;
+        uint64_t address = 0;
+        std::shared_ptr<SemaphorePage> page;
+        IpcHandle mutex;
+        Semaphore(uint32_t permits, bool reverse) : count(permits), lifo(reverse) {}
+        bool attach(const std::shared_ptr<void>& mapping, uint64_t base) {
+            auto state = static_cast<SemaphorePage*>(mapping.get());
+            auto name = "Local\\WSApple.Semaphore." + std::to_string(state->key[0]) +
+                        "." + std::to_string(state->key[1]);
+            mutex.reset(CreateMutexA(nullptr, FALSE, name.c_str()));
+            if (!mutex) return false;
+            page = {mapping, state};
+            address = base;
+            return true;
+        }
+        struct Guard {
+            HANDLE handle;
+            explicit Guard(Semaphore& sem) : handle(sem.mutex.get()) {
+                if (!handle) return;
+                auto result = WaitForSingleObject(handle, INFINITE);
+                if (result == WAIT_ABANDONED) sem.page->destroyed = true;
+                else if (result != WAIT_OBJECT_0) throw std::runtime_error("Mach semaphore lock failed");
+            }
+            ~Guard() { if (handle) ReleaseMutex(handle); }
+        };
+        SemaphorePage::Slot* reserve(Clock::time_point deadline) {
+            for (auto& slot : page->slots) {
+                if (slot.ticket) continue;
+                slot = {++page->sequence, deadline.time_since_epoch().count(), GetCurrentProcessId()};
+                return &slot;
+            }
+            return nullptr;
+        }
+    };
     struct SemaphoreWait {
         size_t thread;
-        uint32_t name;
+        std::shared_ptr<Semaphore> object;
         Clock::time_point deadline;
         bool signalled = false;
+        SemaphorePage::Slot* slot = nullptr;
     };
-    std::map<uint32_t, Semaphore> semaphores;
+    std::map<uint32_t, std::shared_ptr<Semaphore>> semaphores;
+    void collectSemaphore(uint32_t name) {
+        auto it = semaphores.find(name);
+        if (it != semaphores.end() && !it->second->inFlight && !kernelSends.contains(name))
+            semaphores.erase(it);
+    }
     std::map<uint32_t, KernelMessages::IOObject> ioObjects;
     IODigitizerClient digitizer, powerButton;
     IOSurfaceStore surfaces;
@@ -484,8 +542,12 @@ class Ports {
         // QuartzCore also shares read-only data inside the first page.
         // IconServices masks read access with the source protection. All
         // share the containing pages live, including the final page's tail.
-        const bool dataShare = permission == (vmShare | useDataAddress | 1u) ||
-                               permission == (vmShare | useDataAddress | 3u) ||
+        // WebCore stream buffers combine MAP_MEM_USE_DATA_ADDR with
+        // VM_PROT_IS_MASK. The mask constrains access in capturePages,
+        // independently of the requested data-address layout.
+        const auto layout = permission & ~isMask;
+        const bool dataShare = layout == (vmShare | useDataAddress | 1u) ||
+                               layout == (vmShare | useDataAddress | 3u) ||
                                permission == (vmShare | isMask | 1u);
         auto mode = dataShare ? vmShare : permission & ~(isMask | 3u);
         if (mode != vmCopy && mode != vmShare && mode != namedPurgable) return unsupported;
@@ -499,7 +561,7 @@ class Ports {
         } else if (mode == vmShare) {
             // MAP_MEM_USE_DATA_ADDR retains the byte displacement, while
             // protection and accounting apply to all containing pages.
-            if (permission == (vmShare | useDataAddress | 1u)) {
+            if (layout == (vmShare | useDataAddress | 1u)) {
                 entry.dataOffset = uint32_t(source % kPage);
                 source -= entry.dataOffset;
             }
@@ -582,6 +644,12 @@ class Ports {
     // restricted task name. The queue owns a reference independently of
     // visible urefs. It never conveys a task control right to another task.
     bool releaseLocalDescriptor(uint32_t name, bool deliver) {
+        if (auto it = semaphores.find(name); it != semaphores.end()) {
+            if (deliver) copySendRight(name);
+            --it->second->inFlight;
+            collectSemaphore(name);
+            return true;
+        }
         if (!name || name != restrictedName) return releaseEntry(name, deliver);
         if (deliver) copySendRight(name);
         if (!--queuedTaskNames && !kernelSends.contains(name)) restrictedName = 0;
@@ -1074,7 +1142,7 @@ class Ports {
                 continue;
             }
             auto& delta = changes[name];
-            if (name == restrictedName || memoryEntries.contains(name)) {
+            if (name == restrictedName || semaphores.contains(name) || memoryEntries.contains(name)) {
                 auto send = kernelSends.find(name);
                 if (send == kernelSends.end() || send->second <= delta.sends ||
                     (desc[10] != copySend && desc[10] != moveSend)) return MACH_SEND_INVALID_RIGHT;
@@ -1117,8 +1185,9 @@ class Ports {
             nameGone(name, false);
         }
         for (auto& [name, delta] : changes) {
-            if (auto entry = memoryEntries.find(name); name == restrictedName || entry != memoryEntries.end()) {
+            if (auto entry = memoryEntries.find(name); name == restrictedName || semaphores.contains(name) || entry != memoryEntries.end()) {
                 if (name == restrictedName) queuedTaskNames += delta.held;
+                else if (semaphores.contains(name)) semaphores.at(name)->inFlight += delta.held;
                 else entry->second.inFlight += delta.held;
                 auto& refs = kernelSends.at(name);
                 refs -= delta.sends;
@@ -1214,6 +1283,7 @@ class Ports {
             if (digitizer.wake == dying) digitizer.unsubscribe([](uint32_t) {});
             if (powerButton.wake == dying) powerButton.unsubscribe([](uint32_t) {});
             if (kernel.bootstrapPort == dying) kernel.bootstrapPort = 0;
+            if (kernel.debugControlPort == dying) kernel.debugControlPort = 0;
             std::replace(kernel.hostPorts.begin(), kernel.hostPorts.end(), dying, 0u);
             std::replace(kernel.registered.begin(), kernel.registered.end(), dying, 0u);
             if (!services.empty()) std::erase_if(services, [&](const auto& e) { return e.second == dying; });
@@ -1969,7 +2039,35 @@ class Ports {
                 }
                 return KernelMessages::response(m, -303);
             };
+            auto readSelf = [&]() {
+                if (request.size() != 48 || (m.bits & complexMessage) ||
+                    field<uint32_t>(request.data() + 24) || field<uint32_t>(request.data() + 28) != 1)
+                    return KernelMessages::response(m, -304);
+                auto address = field<uint64_t>(request.data() + 32);
+                auto length = field<uint64_t>(request.data() + 40);
+                if (!length) return KernelMessages::response(m, invalidArgument);
+                // A reply that cannot fit even an empty queue must not be
+                // parked indefinitely. Charge the snapshot until copyout.
+                if (length > maxQueuedBytes - 56) return KernelMessages::response(m, shortage);
+                std::vector<uint8_t> snapshot(length);
+                if (!guest.copyIn(address, snapshot.data(), snapshot.size()))
+                    return KernelMessages::response(m, invalidAddress);
+                uint32_t words[]{0x80001200, 56, 0, m.local, 0, m.id + 100, 1,
+                                 uint32_t(address), uint32_t(address >> 32), 0x01000101,
+                                 uint32_t(length), 0, 1, uint32_t(length)};
+                std::vector<uint8_t> replyBytes(sizeof words);
+                std::memcpy(replyBytes.data(), words, sizeof words);
+                outOfLine = std::move(snapshot);
+                return replyBytes;
+            };
+            auto policyReply = [&] {
+                if constexpr (requires { guest.threadPolicy(m, request); }) return guest.threadPolicy(m, request);
+                return KernelMessages::response(m, -303);
+            };
             auto bytes = identityToken && m.remote == identityToken ? identityReply(m, request) :
+                (m.id == idroid::gen::MIG_thread_policy || m.id == idroid::gen::MIG_thread_policy_set ||
+                 m.id == idroid::gen::MIG_thread_policy_get) ? policyReply() :
+                (m.remote == idroid::ipc::kTaskName && m.id == idroid::gen::MIG_mach_vm_read) ? readSelf() :
                 (m.id == idroid::gen::MIG_thread_get_exception_ports_from_user ||
                  m.id == idroid::gen::MIG_thread_set_exception_ports) ? threadExceptions() :
                 m.id == idroid::gen::MIG_thread_get_state_to_user ? getThreadState() :
@@ -1994,11 +2092,16 @@ class Ports {
                 [this](bool live) { return pasteboardListener(live); }) :
                 kernel.reply(m, request, outOfLine, [&](uint32_t count, uint32_t policy) {
                 auto name = semaphores.size() < 4096 ? newName() : 0;
-                if (name) semaphores.emplace(name, Semaphore{count, (policy & 2u) != 0});
+                if (name) semaphores.emplace(name, std::make_shared<Semaphore>(count, (policy & 2u) != 0));
                 return name;
             }, [&](uint32_t name) {
-                if (!kernelSends.contains(name) || !semaphores.erase(name)) return invalidArgument;
+                if (!kernelSends.contains(name) || !semaphores.contains(name)) return invalidArgument;
+                auto sem = semaphores.at(name);
+                Semaphore::Guard lock(*sem);
+                if (sem->page) sem->page->destroyed = true;
+                else sem->destroyed = true;
                 kernelSends.erase(name);
+                collectSemaphore(name);
                 return success;
             }, [&](uint64_t& length, uint64_t source, uint32_t permission, uint32_t& name) {
                 auto kr = makeEntry(guest, length, source, permission, name);
@@ -2011,6 +2114,12 @@ class Ports {
             }, [&](uint64_t address, KernelMessages::RegionInfo& info) -> uint32_t {
                 if constexpr (requires { guest.vmRegion(address, info); }) return guest.vmRegion(address, info);
                 return unsupported;
+            }, [&](KernelMessages::TaskMemory& info) {
+                if constexpr (requires { guest.taskMemory(info); }) {
+                    guest.taskMemory(info);
+                    return true;
+                }
+                return false;
             }, [&](uint64_t source, uint64_t length, uint64_t destination) -> uint32_t {
                 if (!length) return 0;
                 if (length > (64u << 20)) return shortage;
@@ -2065,6 +2174,9 @@ class Ports {
                 std::fprintf(stderr, " mig=%u kr=%d", m.id, field<int32_t>(bytes.data() + 32));
                 if (bytes.size() == 40)
                     std::fprintf(stderr, " driver-kr=%x", field<uint32_t>(bytes.data() + 36));
+            } else if (trace && m.id == idroid::gen::MIG_mach_vm_read && !outOfLine.empty()) {
+                // Offset 32 is the high address word in a successful OOL reply.
+                std::fprintf(stderr, " mig=%u read-size=%zu kr=0", m.id, outOfLine.size());
             } else if (trace && request.size() >= 40 && m.remote != KernelMessages::bootstrap) {
                 std::fprintf(stderr, " mig=%u ndr=%u arg0=%u arg1=%u kr=%d", m.id,
                     unsigned(request[28]), field<uint32_t>(request.data() + 32),
@@ -2134,11 +2246,14 @@ class Ports {
         if (destination == moveOnce && !remote) {
             // Only consume the kernel's send-once right for a MIG reply.
             // Rejection or abandonment propagates the original guest fault.
-            uint32_t words[3]{};
-            if (m.bits != moveOnce || m.send_size != 36 || m.id != exceptionMessage + 100)
-                return MACH_SEND_INVALID_HEADER;
-            if (!guest.copyIn(m.buf + sizeof(Header), words, sizeof words)) return MACH_SEND_INVALID_DATA;
-            exceptionWaits.at(m.remote).accepted = !words[0] && words[1] == 1 && !words[2];
+            auto& wait = exceptionWaits.at(m.remote);
+            uint32_t words[7 + stateWords]{};
+            if (m.bits != moveOnce || m.id != wait.message + 100 || m.send_size < 36 ||
+                m.send_size % 4 || m.send_size > sizeof(Header) + sizeof words ||
+                (wait.message == exceptionMessage && m.send_size != 36)) return MACH_SEND_INVALID_HEADER;
+            auto length = m.send_size - sizeof(Header);
+            if (!guest.copyIn(m.buf + sizeof(Header), words, length)) return MACH_SEND_INVALID_DATA;
+            wait.accepted = decodeExceptionReply(wait, {words, length / 4});
             sendOnce.erase(once);
             return success;
         }
@@ -2326,7 +2441,8 @@ class Ports {
             if (envelope.exceptionReply && !bodyError) {
                 // Zero identifies a kernel reply target with no user-space
                 // receive right. It cannot be exported as a local port.
-                copySendRight(identityToken);
+                if (exceptionWaits.at(envelope.exceptionReply).message == exceptionMessage)
+                    copySendRight(identityToken);
                 sendOnce.emplace(std::exchange(envelope.exceptionReply, 0u), 0u);
             }
             for (const auto& [name, grant] : brokerNames) {
@@ -2574,7 +2690,11 @@ public:
             earliest = sendPoll;
         }
         for (auto& w : semaphoreWaiters) {
-            if (w.signalled || !semaphores.contains(w.name)) return true;
+            if (w.signalled || w.object->destroyed) return true;
+            if (w.slot) {
+                Semaphore::Guard lock(*w.object);
+                if (w.slot->granted || w.object->page->destroyed) return true;
+            }
             earliest = std::min(earliest, w.deadline);
         }
         for (auto& w : receivers) {
@@ -2591,8 +2711,20 @@ public:
         auto next = sendPoll;
         for (auto it = semaphoreWaiters.begin(); it != semaphoreWaiters.end();) {
             uint32_t result;
-            if (it->signalled) result = success;
-            else if (!semaphores.contains(it->name)) result = terminated;
+            if (it->slot) {
+                Semaphore::Guard lock(*it->object);
+                if (it->slot->granted) result = success;
+                else if (it->object->page->destroyed) result = terminated;
+                else if (it->deadline <= Clock::now()) result = timedOut;
+                else {
+                    // A remote grant does not enqueue a Mach message.
+                    next = std::min({next, it->deadline, Clock::now() + std::chrono::milliseconds(2)});
+                    ++it;
+                    continue;
+                }
+                *it->slot = {};
+            } else if (it->signalled) result = success;
+            else if (it->object->destroyed) result = terminated;
             else if (it->deadline != Clock::time_point::max() && it->deadline <= Clock::now()) result = timedOut;
             else {
                 next = std::min(next, it->deadline);
@@ -2841,7 +2973,8 @@ public:
         if (it == memoryEntries.end() || !kernelSends.contains(name)) return {};
         return it->second.policy;
     }
-    void enableIOKit(bool d27ap = false) {
+    void enableIOKit(bool d27ap = false, std::shared_ptr<uint32_t> surfaceCounter = {}) {
+        if (surfaceCounter) surfaces.setSessionCounter(std::move(surfaceCounter));
         kernel.ioMain = newName();
         kernel.amfiService = newName();
         kernel.amfiClient = newName();
@@ -3292,7 +3425,11 @@ public:
             auto it = ioObjects.find(uint32_t(a[0]));
             if (it == ioObjects.end() || !kernelSends.contains(it->first) || !isSurfaceClient(it->second))
                 return IOSurfaceStore::unsupported;
-            return surfaces.trap(memory, uint32_t(a[1]), uint32_t(a[2]), a[3], a[4]);
+            auto kr = surfaces.trap(memory, uint32_t(a[1]), uint32_t(a[2]), a[3], a[4]);
+            if (trace && !kr && !a[1]) {
+                if (auto surface = surfaces.share(uint32_t(a[2]))) IOSurfaceStore::tracePixels(*surface);
+            }
+            return kr;
         }
         case M_task_self_trap: return copySendRight(kTaskName);
         case M_mk_timer_create_trap: {
@@ -3389,15 +3526,42 @@ public:
         case M_semaphore_wait_trap: case M_semaphore_timedwait_trap: {
             auto name = uint32_t(a[0]);
             if (!kernelSends.contains(name) || !semaphores.contains(name)) return invalidArgument;
-            auto& sem = semaphores.at(name);
+            auto object = semaphores.at(name);
+            auto& sem = *object;
+            Semaphore::Guard lock(sem);
+            if (sem.destroyed || (sem.page && sem.page->destroyed)) return terminated;
+            auto& count = sem.page ? sem.page->count : sem.count;
             // Only a single signal without a waiter creates a future permit.
             // Reserve each grant immediately so another wait cannot steal it.
             if (number == M_semaphore_signal_trap || number == M_semaphore_signal_all_trap) {
                 bool all = number == M_semaphore_signal_all_trap;
                 auto now = Clock::now();
+                if (sem.page) {
+                    SemaphorePage::Slot* selected = nullptr;
+                    for (auto& slot : sem.page->slots) {
+                        if (!slot.ticket || slot.granted || slot.deadline <= now.time_since_epoch().count()) continue;
+                        if (slot.pid != GetCurrentProcessId()) {
+                            IpcHandle process(OpenProcess(SYNCHRONIZE, FALSE, slot.pid));
+                            if ((!process && GetLastError() == ERROR_INVALID_PARAMETER) ||
+                                (process && WaitForSingleObject(process.get(), 0) == WAIT_OBJECT_0)) {
+                                slot = {};
+                                continue;
+                            }
+                        }
+                        if (all) slot.granted = true;
+                        else if (!selected || (sem.page->lifo ? slot.ticket > selected->ticket :
+                                                               slot.ticket < selected->ticket)) selected = &slot;
+                    }
+                    if (selected) selected->granted = true;
+                    else if (!all) {
+                        if (count == INT32_MAX) return shortage;
+                        ++count;
+                    }
+                    return success;
+                }
                 SemaphoreWait* chosen = nullptr;
                 for (auto& waiter : semaphoreWaiters) {
-                    if (waiter.name != name || waiter.signalled || waiter.deadline <= now) continue;
+                    if (waiter.object != object || waiter.signalled || waiter.deadline <= now) continue;
                     if (all) waiter.signalled = true;
                     else {
                         chosen = &waiter;
@@ -3414,7 +3578,7 @@ public:
             bool timed = number == M_semaphore_timedwait_trap;
             auto sec = uint32_t(a[1]), nsec = uint32_t(a[2]);
             if (timed && nsec >= 1000000000) return invalidValue;
-            if (sem.count) { --sem.count; return success; }
+            if (count) { --count; return success; }
             if (timed && !sec && !nsec) return timedOut;
             if (!guest.memory.hasThreadPointer()) return unsupported;
             auto deadline = Clock::time_point::max();
@@ -3422,7 +3586,9 @@ public:
                 auto now = Clock::now();
                 deadline = now + guestDelay(now, uint64_t(sec) * 1'000'000'000 + nsec);
             }
-            semaphoreWaiters.push_back({guest.current, name, deadline});
+            auto slot = sem.page ? sem.reserve(deadline) : nullptr;
+            if (sem.page && !slot) return shortage;
+            semaphoreWaiters.push_back({guest.current, object, deadline, false, slot});
             blocking = true;
             return success;
         }
@@ -3620,7 +3786,7 @@ public:
             send->second = uint32_t(refs);
             if (!refs) {
                 nameGone(send->first, false);
-                semaphores.erase(send->first);
+                auto releasedName = send->first;
                 digitizer.unmapOwner(send->first, memory);
                 powerButton.unmapOwner(send->first, memory);
                 releaseIOObject(send->first);
@@ -3630,6 +3796,7 @@ public:
                 childTaskNames.erase(send->first);
                 bankViews.erase(send->first);
                 kernelSends.erase(send);
+                collectSemaphore(releasedName);
                 collectEntry(uint32_t(a[1]));
             }
             return success;

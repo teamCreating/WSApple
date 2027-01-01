@@ -436,9 +436,21 @@ class Engine final : public Memory {
                 ready.push_back(thread);
             });
             // Polling may discard an undeliverable exception. Check afterwards
-            // so the original fault takes precedence. A successful reply
-            // retries the stopped instruction with its own register bank.
-            process.resumeExceptions([&](size_t thread) { ready.push_back(thread); });
+            // so the original fault takes precedence. The handler runs on
+            // another thread, so only edit the faulting thread's saved CPU.
+            process.resumeExceptions([&](size_t thread, const std::optional<ArmThreadState64>& state) {
+                if (state) {
+                    auto cpu = contexts.at(thread).cpu.get();
+                    auto write = [&](int id, uint64_t value) { check(uc_context_reg_write(cpu, id, &value)); };
+                    for (int i = 0; i < 29; ++i) write(UC_ARM64_REG_X0 + i, state->x[i]);
+                    write(UC_ARM64_REG_FP, state->fp);
+                    write(UC_ARM64_REG_LR, state->lr);
+                    write(UC_ARM64_REG_SP, state->sp);
+                    write(UC_ARM64_REG_PC, state->pc);
+                    write(UC_ARM64_REG_NZCV, state->cpsr & 0xf0000000u);
+                }
+                ready.push_back(thread);
+            });
             return due;
         };
         bool service = process.awaitingService();

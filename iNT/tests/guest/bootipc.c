@@ -624,9 +624,10 @@ int main(int argc, char **args, char **env) {
             long icon = call(197, 0, 16384, 3, 0x41001, 0x49000000, 0);
             if (data <= 0 || icon <= 0) return 127;
             // Only read-only data-address entries accept a displacement.
-            // Plain and masked writable shares require whole pages.
+            // Writable data-address shares still require an aligned base.
             static const struct { unsigned offset, permission; } invalid[] = {
-                {0, 0x400001}, {1, 0x400001}, {1, 0x400041}, {0, 0x400043}, {1, 0x500003}
+                {0, 0x400001}, {1, 0x400001}, {1, 0x400041}, {0, 0x400043}, {1, 0x500003},
+                {1, 0x500043}
             };
             for (unsigned i = 0; i < sizeof invalid / sizeof invalid[0]; ++i) {
                 word start = data + invalid[i].offset;
@@ -640,7 +641,7 @@ int main(int argc, char **args, char **env) {
             for (unsigned pass = 0; pass < reader_passes; ++pass) {
                 word start = pass < 2 ? base : (word)data;
                 unsigned length = pass < 2 ? reader_bytes : 7;
-                unsigned permission = pass < 2 ? 0x400001 : 0x500001;
+                unsigned permission = pass < 2 ? 0x400001 : (pid == 2 ? 0x500001 : 0x500041);
                 if (pass == icon_pass) {
                     start = (word)icon;
                     length = icon_bytes;
@@ -682,7 +683,7 @@ int main(int argc, char **args, char **env) {
             if (call(-14, task, pixels + 16384, 16384, 0, 1, 0)) return 148;
             for (unsigned pass = 0; pass < 3; ++pass) {
                 unsigned make[32] = {0x80001513,68,task,reply,0,4817,1,0,0,19u<<16,0,1,
-                                     16388,0,(unsigned)pixels,(unsigned)(pixels >> 32),0x500003};
+                                     16388,0,(unsigned)pixels,(unsigned)(pixels >> 32),pass == 2 ? 0x500043 : 0x500003};
                 if (call(-31, (word)make, 3, 68, sizeof make, reply, 0)) return 149;
                 if (!pass) {
                     if (make[1] != 36 || make[8] != 2 ||

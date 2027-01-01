@@ -580,10 +580,13 @@ bool runTest() {
     CHECK(!firstStore.scanoutTicket(firstId, lockedTicket) && lockedTicket == 0x55aa);
     CHECK(secondStore.gpuCommand(IuwpReadAspect, secondObject, 0, {}, width, height, gpuPixels) == 0);
 
-    // CPU edits are visible after Unlock uploads them, then the other task reads
-    // the same backing through its independently bound local object name.
+    // Publish CPU edits without dropping the writer lock. Readers may bind
+    // the backing once the producer releases the lock.
     const auto cpu = cpuPattern();
     std::memcpy(firstPixels, cpu.data(), cpu.size());
+    std::shared_ptr<iuwp::IOSurfaceStore::Shared> published;
+    CHECK(!firstStore.publish(firstId, published) && published == firstBacking);
+    CHECK(!firstStore.view(firstId)->displayable);
     CHECK(firstStore.trap(firstGuest, 3, firstId, 0, seedOutB) == 0);
     CHECK(firstGuest.seed(seedOutB) == 2);
     CHECK(firstStore.view(firstId)->displayable);
@@ -728,6 +731,11 @@ bool runTest() {
     uint64_t noTicket = 0;
     CHECK(!cpuStore.gpuCommand(IuwpSurfaceAttachment, cpuId, 0, {}, width, height, {}));
     CHECK(cpuStore.scanoutTicket(cpuId, noTicket) && !noTicket && !sync->id);
+    CHECK(clearResident(secondStore, secondObject, redColor));
+    // A Mach recipient can read the shared mapping before its first CPU lock.
+    CHECK(!secondStore.publish(secondId, published) && published == secondBacking);
+    CHECK(backingMatches(firstPixels, redColor));
+    CHECK(!sync->id);
     CHECK(clearResident(secondStore, secondObject, redColor));
     std::vector<uint8_t> readback;
     CHECK(cpuStore.snapshot(cpuId, width, height, readback) == 0);

@@ -9,7 +9,7 @@ exports:
                _CFFileDescriptorGetNativeDescriptor,
                _CFRunLoopGetMain, _CFRunLoopTimerCreate, _CFRunLoopAddTimer, _CFRunLoopRemoveTimer, _CFRunLoopRunInMode,
                _CFRunLoopStop, _CFRunLoopTimerIsValid, _CFRunLoopTimerInvalidate, _CFRunLoopTimerSetNextFireDate, _CFRelease,
-               ___CFConstantStringClassReference, _CFNumberCreate, _CFDictionaryCreate,
+               ___CFConstantStringClassReference, _CFNumberCreate, _CFDictionaryCreate, _CFEqual,
                _kCFTypeDictionaryKeyCallBacks, _kCFTypeDictionaryValueCallBacks,
                _CFArrayCreate, _kCFTypeArrayCallBacks, _kCFBooleanTrue ]
 ...

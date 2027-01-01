@@ -1869,6 +1869,7 @@ class Table {
         file_extensions::Key fileExtensionKey;
         PosterTransfers posters;
         KeyboardTransfers keyboards;
+        uint32_t lastSurface;
     };
     Handle job;
     Handle pidMapping;
@@ -2007,6 +2008,7 @@ public:
 
     uint32_t allocateAuditVersion() { return allocateIdentity(&IdentityCounters::auditVersion); }
     uint32_t limit() const { return processLimit; }
+    std::shared_ptr<uint32_t> surfaceCounter() const { return {boot, &boot->lastSurface}; }
     void enableIdleExit(std::function<bool()> minimized, bool trace, bool idroidJetsam = false) {
         if (!job || manager) return;
         manager = std::make_unique<IdleManager>();
@@ -2796,6 +2798,13 @@ public:
             environment.push_back(0);
         }
 
+        if (trace) {
+            wchar_t value[2]{};
+            if (GetEnvironmentVariableW(L"IUWP_TRACE_SURFACE_PIXELS", value, 2) == 1 && value[0] == L'1') {
+                environment += L"IUWP_TRACE_SURFACE_PIXELS=1";
+                environment.push_back(0);
+            }
+        }
         // Keep guest PC sampling out of the low-rate mode.
         if ((trace || bootMetrics()) && !application) {
             if (bootMetrics()) {

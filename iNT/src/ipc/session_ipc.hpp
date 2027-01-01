@@ -453,6 +453,15 @@ public:
         static auto open = std::bit_cast<Open>(GetProcAddress(bootBridge(), "phase3_boot_open_temp_v1"));
         return IpcHandle(open ? open(task, name) : nullptr);
     }
+    using SemaphoreView = void*(*)(void*, uint64_t);
+    static SemaphoreView semaphoreView() {
+        static auto view = std::bit_cast<SemaphoreView>(GetProcAddress(bootBridge(), "phase3_boot_semaphore_v1"));
+        return view;
+    }
+    std::shared_ptr<void> importSemaphore(uint64_t address, uint32_t length) {
+        auto view = semaphoreView()(task, address);
+        return {view, SectionRelease{releaseSection, module, task, view, address, length, nullptr, 0}};
+    }
     bool supportsPolicyTransfer(uint8_t marker) const {
         using Version = uint32_t(*)();
         static auto version = std::bit_cast<Version>(GetProcAddress(bootBridge(), "phase3_boot_necp_policy_v1"));
@@ -572,6 +581,17 @@ public:
         void* view = section(task, &addr, length, &lease);
         if (!view) return {};
         return {view, SectionRelease{releaseSection, module, lease ? nullptr : task, view, addr, length, lease, dataOffset}};
+    }
+    // Guest views can outlive a session. Keep their lease independent
+    // and stage an additional VM reference only for the pending send.
+    std::shared_ptr<void> stageSurface(const std::shared_ptr<void>& view, uint32_t length, uint64_t& addr) {
+        auto origin = std::get_deleter<SectionRelease>(view);
+        if (!task || !origin || !origin->lease || origin->start != view.get() ||
+            origin->length != length || origin->release != releaseSection) return {};
+        using Stage = uint64_t(*)(void*, const void*, uint32_t);
+        static auto stage = std::bit_cast<Stage>(GetProcAddress(bootBridge(), "phase3_stage_surface_v1"));
+        if (!stage || !(addr = stage(task, origin->lease, length))) return {};
+        return {view.get(), SectionRelease{releaseSection, module, task, view.get(), addr, length, nullptr, 0}};
     }
     bool canCloneSection() const { return task && cloneSection; }
     IpcHandle duplicateSection(uint64_t address, uint32_t length) const {

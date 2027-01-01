@@ -30,6 +30,56 @@ static Ref properties(Ref *keys, int *values, int count, Ref planes) {
     return dict;
 }
 
+extern Ref kIOSurfaceColorSpace;
+extern void IOSurfaceSetValue(Ref, Ref, Ref), IOSurfaceRemoveValue(Ref, Ref);
+extern Ref IOSurfaceCopyValue(Ref, Ref);
+extern unsigned char CFEqual(Ref, Ref);
+extern void IOSurfaceInitDetachModeCode(Ref), IOSurfaceSetDetachModeCode(Ref, size_t, size_t);
+extern size_t IOSurfaceGetDetachModeCode(Ref);
+extern int IOSurfaceSetYCbCrMatrix(Ref, unsigned), IOSurfaceGetYCbCrMatrix(Ref, unsigned *);
+extern int IOSurfaceSetBulkAttachments2(Ref, const void *, size_t, size_t);
+extern int IOSurfaceGetBulkAttachments(Ref, void *, size_t *);
+extern Ref IOSurfaceQueryTransactionList(Ref, size_t, size_t, unsigned);
+
+// Exercise 24C69's real IOSurface client without launching Safari or booting
+// services. The numeric payload is synthetic, matching the 56-byte SetValue
+// request shape observed for WebKit GPU's wide-gamut page backing.
+static int checkPageAttachments(void) {
+    Ref keys[] = {kIOSurfaceWidth, kIOSurfaceHeight, kIOSurfacePixelFormat, kIOSurfaceBytesPerElement};
+    int values[] = {1170, 2097, 'w30r', 4};
+    Ref dict = properties(keys, values, 4, 0);
+    Ref surface = IOSurfaceCreate(dict);
+    CFRelease(dict);
+    if (!surface) return 31;
+    for (int i = 1; i <= 2; ++i) {
+        Ref value = CFNumberCreate(0, 3, &i);
+        IOSurfaceSetValue(surface, kIOSurfaceColorSpace, value);
+        Ref copy = IOSurfaceCopyValue(surface, kIOSurfaceColorSpace);
+        if (!copy || !CFEqual(copy, value)) return 31 + i;
+        CFRelease(copy);
+        CFRelease(value);
+    }
+    IOSurfaceRemoveValue(surface, kIOSurfaceColorSpace);
+    if (IOSurfaceCopyValue(surface, kIOSurfaceColorSpace)) return 34;
+    IOSurfaceInitDetachModeCode(surface);
+    size_t original = IOSurfaceGetDetachModeCode(surface);
+    IOSurfaceSetDetachModeCode(surface, 0xff, 0x1234);
+    if (IOSurfaceGetDetachModeCode(surface) != ((original & ~255ul) | 0x34)) return 35;
+    unsigned matrix = 0;
+    if (IOSurfaceSetYCbCrMatrix(surface, 2) || IOSurfaceGetYCbCrMatrix(surface, &matrix) || matrix != 2) return 36;
+    unsigned char fields[132] = {0}, copy[132] = {0};
+    size_t length = sizeof copy;
+    fields[58] = 3;
+    fields[59] = 4;
+    if (IOSurfaceSetBulkAttachments2(surface, fields, sizeof fields, 1ul << 6) ||
+        IOSurfaceGetBulkAttachments(surface, copy, &length) || copy[58] != 2 || copy[59] != 4) return 37;
+    Ref list = IOSurfaceQueryTransactionList(surface, 1, 0, 0);
+    if (!list) return 38;
+    CFRelease(list);
+    CFRelease(surface);
+    return 0;
+}
+
 static int checkPlanes(int bytes) {
     int pitch = 128 * bytes, luma = pitch * 96;
     Ref fields[] = {kIOSurfacePlaneWidth, kIOSurfacePlaneHeight, kIOSurfacePlaneOffset,
@@ -116,6 +166,46 @@ static int checkVideo(unsigned bytes) {
     return 0;
 }
 
+typedef struct { double x, y, width, height; } Rect;
+extern Ref CGColorSpaceCreateDeviceRGB(void);
+extern void CGColorSpaceRelease(Ref);
+extern Ref CGIOSurfaceContextCreate(Ref, size_t, size_t, size_t, size_t, Ref, unsigned);
+extern void CGContextSetRGBFillColor(Ref, double, double, double, double);
+extern void CGContextFillRect(Ref, Rect), CGContextFlush(Ref), CGContextRelease(Ref);
+
+// A successful allocation and lock do not guarantee a usable drawing context.
+// Have the stock guest renderer draw into a padded SDR page, then verify the
+// two ends of its actual rows through a separate read lock.
+static int checkPageDrawing(void) {
+    enum { width = 1170, height = 2097, littleEndian32 = 2 << 12, skipFirst = 6 };
+    Ref keys[] = {kIOSurfaceWidth, kIOSurfaceHeight, kIOSurfacePixelFormat, kIOSurfaceBytesPerElement};
+    int values[] = {width, height, 'BGRA', 4};
+    Ref dict = properties(keys, values, 4, 0);
+    Ref surface = IOSurfaceCreate(dict);
+    CFRelease(dict);
+    if (!surface) return 41;
+    Ref space = CGColorSpaceCreateDeviceRGB();
+    if (!space) return 42;
+    Ref context = CGIOSurfaceContextCreate(surface, width, height, 8, 32, space, littleEndian32 | skipFirst);
+    CGColorSpaceRelease(space);
+    if (!context) return 43;
+    CGContextSetRGBFillColor(context, 1, 0, 0, 1);
+    CGContextFillRect(context, (Rect){0, 0, width, height});
+    CGContextFlush(context);
+    CGContextRelease(context);
+    if (IOSurfaceLock(surface, 1, 0)) return 44;
+    const unsigned char *base = IOSurfaceGetBaseAddress(surface);
+    size_t stride = IOSurfaceGetBytesPerRow(surface);
+    if (!base || stride < width * 4) return 45;
+    for (unsigned y = 0; y < height; ++y) {
+        const unsigned *row = (const unsigned *)(base + y * stride);
+        if ((row[0] & 0xffffff) != 0xff0000 || (row[width - 1] & 0xffffff) != 0xff0000) return 46;
+    }
+    if (IOSurfaceUnlock(surface, 1, 0)) return 47;
+    CFRelease(surface);
+    return 0;
+}
+
 int main(void) {
     Ref keys[] = {kIOSurfaceWidth, kIOSurfaceHeight, kIOSurfacePixelFormat, kIOSurfaceBytesPerElement};
     int values[] = {17, 3, 0x42475241, 4};
@@ -133,6 +223,10 @@ int main(void) {
     if (IOSurfaceGetBaseAddress(surface)[2 * stride + 67] != 0xa5) return 6;
     if (IOSurfaceUnlock(surface, 1, 0)) return 7;
     CFRelease(surface);
+    int attachments = checkPageAttachments();
+    if (attachments) return attachments;
+    int drawing = checkPageDrawing();
+    if (drawing) return drawing;
     for (unsigned bytes = 1; bytes <= 2; ++bytes) {
         int status = checkPlanes(bytes);
         if (!status) status = checkVideo(bytes);

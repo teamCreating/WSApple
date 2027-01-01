@@ -5,6 +5,10 @@ install-name: '/System/Library/Frameworks/IOSurface.framework/IOSurface'
 exports:
   - targets: [ arm64-ios ]
     symbols: [ _IOSurfaceCreate, _IOSurfaceGetWidth, _IOSurfaceGetHeight, _IOSurfaceGetBytesPerRow,
+               _IOSurfaceSetValue, _IOSurfaceCopyValue, _IOSurfaceRemoveValue, _kIOSurfaceColorSpace,
+               _IOSurfaceInitDetachModeCode, _IOSurfaceGetDetachModeCode, _IOSurfaceSetDetachModeCode,
+               _IOSurfaceSetYCbCrMatrix, _IOSurfaceGetYCbCrMatrix, _IOSurfaceQueryTransactionList,
+               _IOSurfaceSetBulkAttachments2, _IOSurfaceGetBulkAttachments,
                _IOSurfaceGetBaseAddress, _IOSurfaceLock, _IOSurfaceUnlock,
                _IOSurfaceGetPlaneCount, _IOSurfaceGetBaseAddressOfPlane, _IOSurfaceGetBytesPerRowOfPlane,
                _IOSurfaceGetWidthOfPlane, _IOSurfaceGetHeightOfPlane, _IOSurfaceGetBytesPerElementOfPlane,

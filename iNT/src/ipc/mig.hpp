@@ -239,6 +239,59 @@ public:
                 q.inlineCapacity != 40 || q.outputLength) return response(m, int32_t(IOSurfaceStore::bad));
             return response(m, 0, surfaceLimits);
         }
+        if (q.selector == 54) {
+            if (q.scalarCount || q.scalarCapacity || q.inputLength || q.outputLength || q.inlineCapacity)
+                return response(m, int32_t(IOSurfaceStore::bad));
+            if (auto kr = surfaces.registerBridgedKeys(q.input)) return response(m, int32_t(kr));
+            return response(m, 0, ioScalarOutput(std::array<uint64_t, 0>{}));
+        }
+        if (q.selector == 5 || q.selector == 27 || q.selector == 43 || q.selector == 58) {
+            const auto& s = q.scalars;
+            const unsigned inputs = q.selector == 5 ? 2 : q.selector == 27 ? 0 : q.selector == 43 ? 4 : 5;
+            if (q.scalarCount != inputs || q.inputLength || q.outputLength || q.inlineCapacity ||
+                q.scalarCapacity != (q.selector == 58 ? 3u : 0u) || s[0] > UINT32_MAX ||
+                q.input.size() != (q.selector == 27 ? 0xa0u : 0u))
+                return response(m, int32_t(IOSurfaceStore::bad));
+            const auto id = uint32_t(s[0]);
+            uint32_t kr;
+            if (q.selector == 58) {
+                // No transaction producer is registered. Leave the caller's
+                // record array untouched and return an empty transaction list.
+                if (!surfaces.view(id)) return response(m, int32_t(IOSurfaceStore::missing));
+                return response(m, 0, ioScalarOutput(std::array<uint64_t, 3>{}));
+            } else if (q.selector == 43) {
+                kr = surfaces.setDetachMode(id, s[1], s[2], s[3]);
+            } else if (q.selector == 5) {
+                if (s[1] > UINT8_MAX) return response(m, int32_t(IOSurfaceStore::bad));
+                std::array<uint8_t, 59> matrix{};
+                matrix[58] = uint8_t(s[1]);
+                kr = surfaces.bulkAttachments(id, matrix.data(), matrix.size(), 1u << 5);
+            } else {
+                const auto data = q.input.data();
+                kr = surfaces.bulkAttachments(field<uint32_t>(data + 0x98), data,
+                                             field<uint64_t>(data + 0x88), field<uint64_t>(data + 0x90));
+            }
+            if (kr) return response(m, int32_t(kr));
+            return response(m, 0, ioScalarOutput(std::array<uint64_t, 0>{}));
+        }
+        if (q.selector >= 9 && q.selector <= 11) {
+            if (q.scalarCount || q.scalarCapacity || q.inputLength || (q.outputLength && q.selector != 10))
+                return response(m, int32_t(IOSurfaceStore::bad));
+            std::vector<uint32_t> out;
+            auto capacity = q.outputLength ? uint32_t(q.outputLength) : q.inlineCapacity;
+            if (auto kr = surfaces.valueMethod(q.selector, q.input, capacity, out))
+                return response(m, int32_t(kr));
+            if (q.outputLength) {
+                auto bytes = uint32_t(out.size() * 4);
+                if (bytes && !guest.copyOut(q.outputAddress, out.data(), bytes))
+                    return response(m, int32_t(IOSurfaceStore::bad));
+                return response(m, 0, std::array<uint32_t, 4>{0, 0, bytes, 0});
+            }
+            std::vector<uint32_t> words(4 + out.size());
+            words[0] = uint32_t(out.size() * 4);
+            std::copy(out.begin(), out.end(), words.begin() + 1);
+            return response(m, 0, words);
+        }
         if (q.selector == 20 || q.selector == 35) {
             if (q.scalarCount != 2 || q.scalarCapacity != 1 || !q.input.empty() || q.inputLength ||
                 q.outputLength || q.inlineCapacity || q.scalars[0] > UINT32_MAX)
@@ -252,8 +305,9 @@ public:
             }
             // IOSurfaceClientCreateMachPortWithOptions
             if (q.scalars[1]) return response(m, int32_t(IOSurfaceStore::unsupported));
-            auto surface = surfaces.share(uint32_t(q.scalars[0]));
-            if (!surface) return response(m, int32_t(IOSurfaceStore::missing));
+            std::shared_ptr<IOSurfaceStore::Shared> surface;
+            if (auto code = surfaces.publish(uint32_t(q.scalars[0]), surface))
+                return response(m, int32_t(code));
             auto name = guest.createSurfacePort(surface);
             if (!name) return response(m, int32_t(IOSurfaceStore::noMemory));
             return response(m, 0, ioScalarOutput(std::array<uint64_t, 1>{name}));
@@ -548,7 +602,8 @@ public:
         }
         if ((m.remote == armIO || m.remote == displayNode) &&
             (m.id == MIG_io_registry_entry_get_name || m.id == MIG_io_object_get_class)) return true;
-        if (m.remote == armIO) return m.id == MIG_io_registry_entry_get_child_iterator;
+        if (m.remote == armIO) return m.id == MIG_io_registry_entry_get_child_iterator ||
+            m.id == MIG_io_registry_entry_get_property_bin || m.id == MIG_io_registry_entry_get_property_bin_buf;
         if ((m.remote == framebuffer || m.remote == surfaceRoot) && m.id == MIG_io_service_open_extended)
             return true;
         return (m.remote == displayNode || m.remote == framebuffer) &&
@@ -718,6 +773,10 @@ public:
                 property = light ? ioBacklightProperty(q->key) :
                                    ioDigitizerProperty(q->key, IODataQueue::capacity, button);
                 data = property;
+            } else if (m.remote == armIO) {
+                if (!q->plane.empty() && q->plane != "IODeviceTree") return response(m, notFound);
+                static constexpr auto name = ioNodeData("arm-io");
+                if (q->key == "name") data = name;
             } else data = ioDisplayProperty(m.remote == framebuffer, q->key);
             if (data.empty()) return response(m, notFound);
             uint32_t written = 0;
@@ -812,9 +871,10 @@ public:
             // makes MobileGestalt wait five guest seconds for an impossible match.
             unsupported = chosen && m.id == ioNotify64 && event == "IOServiceMatched" &&
                           match->provider == "AppleDiagnosticDataAccessReadOnly";
-            // The scanout-only panel cannot hot-plug a GPU. A successful empty
-            // enumeration makes QuartzCore wait for one for 30 guest seconds.
-            if (!gpuService && scanout && display.available() && match->provider == "IOAcceleratorES" &&
+            // A display without a GPU service cannot hot-plug one. Returning
+            // an empty iterator makes QuartzCore retry for 30 guest seconds
+            // even for an offline IOSurface context with no scanout sink.
+            if (!gpuService && display.available() && match->provider == "IOAcceleratorES" &&
                 m.id == idroid::gen::MIG_io_service_get_matching_services_bin)
                 return response(m, int32_t(0xe00002c7)); // kIOReturnUnsupported
             if (match->provider == "AppleMobileFileIntegrity") service = amfiService;
@@ -1193,6 +1253,7 @@ public:
     // inferred from these virtual credentials.
     uint32_t uid = 501, gid = 501, pid = 0, parentPid = 1, auditVersion = 0;
     uint32_t bootstrapPort = bootstrap;
+    uint32_t debugControlPort = 0;
     // XNU host_special_ports.h reserves 0..7 for the kernel.
     static constexpr uint32_t lastKernelPort = 7;
     std::array<uint32_t, 36> hostPorts{};
@@ -1256,11 +1317,16 @@ public:
         uint64_t address, length, offset;
         uint32_t protection, maximum, shared;
     };
-    template<class Create, class Destroy, class Entry, class Map, class Remap, class Region, class Copy,
+    struct TaskMemory {
+        uint64_t size = 0, resident = 0, internal = 0, low = 0, high = 0, remaining = 0;
+        uint32_t regions = 0;
+    };
+    uint64_t observedResidentPeak = 0, observedInternalPeak = 0;
+    template<class Create, class Destroy, class Entry, class Map, class Remap, class Region, class MemoryInfo, class Copy,
              class Attributes, class Context, class References, class Connection, class Replace>
     std::vector<uint8_t> reply(const idroid::ipc::MsgArgs& m, Bytes request, std::vector<uint8_t>& outOfLine,
                                Create createSemaphore, Destroy destroySemaphore, Entry makeEntry, Map map, Remap remap,
-                               Region region, Copy copyVM, Attributes attributes, Context context, References references,
+                               Region region, MemoryInfo memoryInfo, Copy copyVM, Attributes attributes, Context context, References references,
                                Connection connection, Replace replace, bool trace = false) {
         using namespace idroid::ipc;
         using namespace idroid::gen;
@@ -1562,6 +1628,7 @@ public:
             auto which = field<uint32_t>(request.data() + 48);
             auto name = field<uint32_t>(request.data() + 28);
             if (m.remote == kTaskName) {
+                if (which == 10) return response(m, replace(debugControlPort, name));
                 if (which != 4) return response(m, invalidArgument);
                 return response(m, replace(bootstrapPort, name));
             }
@@ -1572,6 +1639,8 @@ public:
             if (request.size() != 40 || request[28] != 1) return response(m, badArguments);
             auto node = field<int32_t>(request.data() + 32);
             auto which = field<uint32_t>(request.data() + 36);
+            // HOST_PORT is the ordinary host_self right, not HOST_PRIV_PORT.
+            if (node == -1 && which == 1) return portReply(m, kHostName);
             if (uid || node != -1 || which <= lastKernelPort || which >= hostPorts.size())
                 return response(m, invalidArgument);
             return portReply(m, hostPorts[which]);
@@ -1582,7 +1651,7 @@ public:
             case 1: return portReply(m, kTaskName);
             case 2: return portReply(m, kHostName);
             case 4: return portReply(m, bootstrapPort);
-            case 10: return portReply(m, 0); // No TASK_DEBUG_CONTROL_PORT installed
+            case 10: return portReply(m, debugControlPort);
             default: return response(m, invalidArgument);
             }
         }
@@ -1623,6 +1692,32 @@ public:
             uint32_t info[] = {count, uint32_t(allImages.base), uint32_t(allImages.base >> 32),
                                uint32_t(allImages.size), uint32_t(allImages.size >> 32), 1};
             return response(m, 0, std::span(info).first(1 + count));
+        }
+        if (m.id == MIG_task_info_from_user && m.remote == kTaskName && (flavor == 22 || flavor == 23)) {
+            // TASK_VM_INFO and TASK_VM_INFO_PURGEABLE, 24C69 pack(4).
+            // Cap the reply at the caller's revision. Never expose host RSS.
+            if (!capacity) return response(m, invalidArgument);
+            TaskMemory vm;
+            if (!memoryInfo(vm)) return response(m, invalidArgument);
+            observedResidentPeak = std::max(observedResidentPeak, vm.resident);
+            observedInternalPeak = std::max(observedInternalPeak, vm.internal);
+            uint32_t info[94]{std::min(capacity, 93u)};
+            auto put = [&](size_t offset, uint64_t value) {
+                std::memcpy(info + 1 + offset / 4, &value, sizeof value);
+            };
+            put(0, vm.size);
+            info[3] = vm.regions;
+            info[4] = kPage;
+            put(16, vm.resident);
+            put(24, observedResidentPeak);
+            put(48, vm.internal);
+            put(56, observedInternalPeak);
+            put(144, vm.internal);
+            put(152, vm.low);
+            put(160, vm.high);
+            put(168, observedInternalPeak);
+            put(336, vm.remaining);
+            return response(m, 0, std::span(info).first(1 + info[0]));
         }
         if (m.id == MIG_host_info && m.remote == kHostName && flavor == 1) {
             // HOST_BASIC_INFO reflects the same virtual CPU and budget as commpage.
