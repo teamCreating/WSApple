@@ -3,11 +3,17 @@
 #include "darwin/process.hpp"
 #include "execution/unicorn_auth.hpp"
 #include "execution/pauth.hpp"
+#ifdef IUWP_WSM_PHASES
+#include "execution/phase_profile.hpp"
+#endif
 #include <algorithm>
 #include <chrono>
 #include <thread>
 
 extern "C" {
+#ifdef IUWP_WSM_PHASES
+void probe_compile_clock(uint64_t*, uint64_t*);
+#endif
 struct Stop {
     uint64_t pc, sp, x[31], address, ticks;
     uint32_t instruction, detail;
@@ -195,6 +201,15 @@ extern "C" uint8_t jitAuth(void* context, uint64_t value, uint64_t modifier,
 
 int run(const Image& image, Bytes file, std::span<const std::string> args, const Mounts& paths,
         std::vector<uint8_t>*) {
+#ifdef IUWP_WSM_PHASES
+    PhaseProfile phases;
+    const bool timed = PhaseProfile::requested();
+    const auto epoch = PhaseProfile::now();
+    uint64_t engineNs = 0, faults = 0, nextSample = 0, baseNs = 0, baseBlocks = 0;
+    probe_compile_clock(&baseNs, &baseBlocks);
+    std::map<uint64_t, std::string_view> images;
+    if (timed && image.cache) images = image.cache->imageStarts();
+#endif
     auto auth = image.auth;
 #ifdef IUWP_WSM_AUTH
     if (!auth) auth = makeAuth(image.arm64e);
@@ -296,7 +311,42 @@ int run(const Image& image, Bytes file, std::span<const std::string> args, const
             if (engine.closing()) return 0;
             if (!remaining || Clock::now() >= engine.deadline)
                 throw std::runtime_error("guest exceeded execution budget");
+#ifdef IUWP_WSM_PHASES
+            const auto before = timed ? PhaseProfile::now() : 0;
+#endif
             auto event = probe_resume(cpu, std::min(remaining, slice), &s);
+#ifdef IUWP_WSM_PHASES
+            if (timed) {
+                auto now = PhaseProfile::now();
+                engineNs += now - before;
+                if (event == 2) ++faults;
+                // Only sample halt returns (including cache invalidation).
+                // Syscalls and faults would bias PCs toward the kernel shim.
+                if (event == 4 && now >= nextSample) {
+                    std::string_view name = "outside-cache";
+                    if (image.cache && s.pc >= image.cache->base() && s.pc < image.cache->end()) {
+                        auto it = images.upper_bound(s.pc);
+                        name = it == images.begin() ? "cache" : std::prev(it)->second;
+                    }
+                    phases.sample(name);
+                    nextSample = now + 2'000'000;
+                }
+                if (event == 1 && (int32_t(s.x[16]) == idroid::gen::B_write ||
+                                   int32_t(s.x[16]) == idroid::gen::B_write_nocancel) &&
+                    s.x[0] == 2 && s.x[2] && s.x[2] < 96) {
+                    char line[96];
+                    if (range_in_guest(s.x[1], s.x[2]) && probe_read(cpu, s.x[1], line, s.x[2])) {
+                        auto tag = PhaseProfile::marker({line, size_t(s.x[2])});
+                        if (!tag.empty()) {
+                            uint64_t jit, blocks;
+                            probe_compile_clock(&jit, &blocks);
+                            phases.report(tag, now - epoch, engineNs, jit - baseNs,
+                                          blocks - baseBlocks, faults);
+                        }
+                    }
+                }
+            }
+#endif
             auto used = std::max<uint64_t>(s.ticks, 1);
             if (used > remaining) throw std::runtime_error("guest exceeded execution budget");
             remaining -= used;

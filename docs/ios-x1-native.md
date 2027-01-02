@@ -1,5 +1,7 @@
 # X1 on Windows x64 · P1–P4 results
 
+The [P0 follow-up](ios-x1-phases.md) breaks down startup, first use and repeated input on the same guest runtime, including SwiftUI samples and a UIKit control.
+
 **Keep the region host experimental and disk caching opt-in.** X1 reduced the median time for Calculator with disk reuse off. WSM led all four FileManager rounds. A separate cache test found that loading a protected record cost more than emitting this small body locally.
 
 Each entry is the median elapsed time in seconds across four fresh launches. N and R share one binary. Negative percentages mean less elapsed time. Each percentage compares the displayed configurations using unrounded medians.

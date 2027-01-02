@@ -6,12 +6,15 @@ param(
     [string]$RustBin,
     [string]$CargoHome,
     [switch]$WsmFork,
-    [switch]$JitAuth
+    [switch]$JitAuth,
+    [switch]$PhaseTiming
 )
 $ErrorActionPreference = 'Stop'
 $root = Split-Path (Split-Path $PSScriptRoot -Parent) -Parent
+if ($PhaseTiming) { $JitAuth = $true }
 if ($JitAuth) { $WsmFork = $true }
 $cacheName = if ($JitAuth) { 'wsm-jit-auth' } elseif ($WsmFork) { 'wsm-fork' } else { 'wsm-probe' }
+if ($PhaseTiming) { $cacheName = 'wsm-phases' }
 $cache = Join-Path $root ".cache/$cacheName"
 $zig = Join-Path $root '.venv/Lib/site-packages/ziglang/zig.exe'
 if (!(Test-Path $zig) -or !(Test-Path "$root/build/hello") -or !(Test-Path "$root/build/x64/unicorn.a")) {
@@ -56,6 +59,31 @@ try {
     }
     foreach ($file in 'Cargo.lock','Cargo.toml','build.rs','bridge.rs') {
         Copy-Item (Join-Path $PSScriptRoot $file) -Destination $cache
+    }
+    if ($PhaseTiming) {
+        # Keep changes to the pinned fork and the wide page table private.
+        $backend = 'local/vendor/dynarmic/src/dynarmic/backend/x64'
+        Copy-Item "$PSScriptRoot/phase_clock.hpp" $backend -Force
+        $interface = "$backend/a64_interface.cpp"
+        $source = Get-Content $interface -Raw
+        if (!$source.Contains('IuwpCompileInterval iuwpInterval;')) {
+            $anchor = 'const auto get_code = [this](u64 vaddr) { return conf.callbacks->MemoryReadCode(vaddr); };'
+            if (($source.Split($anchor, [StringSplitOptions]::None)).Length -ne 2) {
+                throw 'Unexpected Dynarmic cache miss path.'
+            }
+            $source = '#include "phase_clock.hpp"' + "`n" +
+                $source.Replace($anchor, "IuwpCompileInterval iuwpInterval;`n            $anchor")
+            Set-Content -LiteralPath $interface -Value $source -Encoding utf8NoBOM -NoNewline
+        }
+        New-Item -ItemType Directory -Force 'ipc' | Out-Null
+        Copy-Item "$root/../core/ipc/src" 'ipc' -Recurse -Force
+        Copy-Item "$root/../core/ipc/Cargo.toml" 'ipc' -Force
+        Update-Dependency 'Cargo.toml' '../../../core/ipc' 'ipc'
+        Update-Dependency 'ipc/Cargo.toml' '../abi' '../../../../core/abi'
+        Update-Dependency 'ipc/Cargo.toml' '../../graphics/' '../../../../graphics/'
+        Update-Dependency 'ipc/src/vm.rs' 'PAGE_TABLE_ADDR_BITS: usize = 35; // 32 GiB fast path' 'PAGE_TABLE_ADDR_BITS: usize = 37;'
+        $features = @('--features', 'phase-timing')
+        $defines += '-DIUWP_WSM_PHASES'
     }
 
     Initialize-WsmBuildTools

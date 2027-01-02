@@ -31,6 +31,11 @@ comparison](../../../../docs/ios-x1-native.md) includes exact commands,
 timings and diagnostic counts. [The first X1 study](../../../../docs/ios-x1-ipa.md)
 documents the preceding TCG version.
 
+The [P0 study](../../../../docs/ios-x1-phases.md) uses [profile_runs.py](profile_runs.py)
+and [phase_report.py](phase_report.py) to separate translation, composition
+and engine time across a first action and a repeat. SwiftUI, SwiftUICore
+and AttributeGraph are tracked separately from Swift runtime samples.
+
 ## Earlier standalone X1 / X2 experiments
 
 在 Windows x64 仓库根目录运行。需先用项目构建脚本准备 Zig 0.14.1 和

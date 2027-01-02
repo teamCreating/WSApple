@@ -6398,3 +6398,11 @@ Extended X1 through empty slots and eligible Objective-C dispatch arms. The nati
 The [P1–P4 study](docs/ios-x1-native.md) compares 32 clean-home launches on the same dce4468 engine and runtime snapshot. X1 with memory reuse led Calculator at 10.015 s. WSM led FileManager at 14.151 s. All final pixels matched, with the existing state and font warnings. Protected disk reads avoided recompiling all three shapes but took more time than local generation in the single-region test.
 
 Verified 224 differential cases, flag edges, authenticated traps and recovery, two types of code changes, stops, 18 Unicorn fixtures, 32 four-process publication rounds and repair after a persistent lock. The final build also passed both real IPA actions with and without diagnostic counters. The normal iNT host remains unchanged.
+
+## 2027-01-02 17:50:58 UTC+08:00 — Separate X1 translation, execution and composition with SwiftUI coverage
+
+Added opt-in host counters and guest image sampling to the two Unicorn-based hosts and a private WSM fork build. Match guest and host frame markers, separate the four wall-time components without double-counting compilation and collect a guest-clock control in reverse host order. The [P0 report](docs/ios-x1-phases.md) includes launch, first input and same-process repeats, plus separate SwiftUI, SwiftUICore, AttributeGraph, Swift runtime and Objective-C counts.
+
+The two release IPAs and the UIKit control matched their final RGB references across 27 profiled and 27 control runs. All 108 profiled intervals balanced. Both release apps still logged state-saving permission failures and FileManager reported its existing font fallback. The WSM build passed 11 Rust tests and the comparison fixtures. Six parser tests passed, and all three hosts passed the TapLamp smoke test without phase output.
+
+WSM spent 3.95 s more translating through the first Settings action but saved 7.12 s executing outside composition on average. X1 needed under 2 ms of translation at the median on both repeated IPA actions. Most sampled SwiftUI activity occurred between touch down and composition. Prioritize repeat-input execution and memory work before extending the region compiler. This study keeps disk reuse off and leaves the default engine unchanged.

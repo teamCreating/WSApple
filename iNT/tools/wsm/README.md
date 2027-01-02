@@ -23,6 +23,12 @@ pwsh -NoProfile -File ./tools/wsm/build.ps1 -JitAuth
 
 `-WsmFork` 使用原来的宿主异常处理路径。`-JitAuth` 同时选用该 fork，允许翻译后的代码直接回调同一进程的 iOS 签名器。两者均使用当前 VM 的页表宽度。研究中的 37 位版本只在隔离副本里构建。
 
+For the [P0 SwiftUI and UIKit study](../../../docs/ios-x1-phases.md), use
+`-PhaseTiming`. It builds the fork with JIT authentication, a private
+37-bit VM and a translation timer under `.cache/wsm-phases`. The runner
+enables host counters and guest frame markers together. Use a separate
+37-bit `-JitAuth` build without the timer for the guest-clock control.
+
 首次运行会下载 [sources.lock](../../../tools/wsm/sources.lock) 指定的 Dynarmic 及其第三方依赖，按 SHA-256 校验。选择 fork 时，Dynarmic 版本和校验值来自 [fork.ps1](fork.ps1)。脚本从工作区读取 WSM 的 Rust 和 C++ 源码，为探针单独编译原生库。Rust 依赖由 Cargo.lock 固定。可以用 `-RustBin` 指定工具链目录，用 `-CargoHome` 指定 Cargo 缓存。保留同目录下的 `probe.exe` 和 `iuwp_wsm.dll`。只运行可信程序，实验宿主不提供用于隔离不可信代码的安全边界。
 
 构建脚本会跑 Rust 测试和不需要固件的双后端对照。可按需复测。运行后半组命令前，按[主说明](../../README.md)准备系统目录与 UIKit 资源。

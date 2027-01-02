@@ -215,6 +215,14 @@ struct Stop {
 unsafe extern "C" {
     fn iuwp_set_ticks(budget: u64);
     fn iuwp_used_ticks() -> u64;
+    #[cfg(feature = "phase-timing")]
+    fn iuwp_compile_clock(nanoseconds: *mut u64, entries: *mut u64);
+}
+
+#[cfg(feature = "phase-timing")]
+#[unsafe(no_mangle)]
+extern "C" fn probe_compile_clock(nanoseconds: &mut u64, entries: &mut u64) {
+    unsafe { iuwp_compile_clock(nanoseconds, entries) };
 }
 
 #[unsafe(no_mangle)]

@@ -11,6 +11,7 @@ path = "bridge.rs"
 
 [features]
 jit-auth = []
+phase-timing = ["jit-auth"]
 
 [dependencies]
 wsapple-ipc = { path = "../../../core/ipc", features = ["host-view"] }

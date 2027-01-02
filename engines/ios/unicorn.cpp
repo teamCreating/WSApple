@@ -1,5 +1,6 @@
 #include "runtime/backend.hpp"
 #include "execution/dispatch.hpp"
+#include "execution/phase_profile.hpp"
 #include "darwin/process.hpp"
 #include "execution/unicorn_auth.hpp"
 #include "launchd_xpc.hpp"
@@ -140,6 +141,7 @@ class Engine final : public Memory {
         uint64_t dispatch[15]{};
         bool profileDispatch = false;
     } cpuTiming;
+    std::unique_ptr<PhaseProfile> phases;
 
     static uint64_t ns() {
         using namespace std::chrono;
@@ -317,6 +319,18 @@ class Engine final : public Memory {
             if (!(process.pageProtection(page).value_or(0) & UC_PROT_READ)) return;
         if (uc_mem_read(uc, address, line, length) != UC_ERR_OK) return;
         std::string_view marker(line, args[2]);
+        if (phases) {
+            const auto tag = PhaseProfile::marker(marker);
+            if (!tag.empty()) {
+                const auto stamp = ns();
+                const auto& t = cpuTiming;
+                auto emu = t.emu + (t.emuStart ? stamp - t.emuStart : 0);
+                auto intr = t.interrupts + (t.interruptStart ? stamp - t.interruptStart : 0);
+                phases->report(tag, stamp - t.start, emu - intr, t.translation[0],
+                               t.translation[1], t.tlbFills);
+            }
+            return;
+        }
         constexpr std::string_view prefix = "iUWPFrame ";
         if (!marker.starts_with(prefix) || marker.back() != '\n') return;
         marker.remove_prefix(prefix.size());
@@ -836,6 +850,10 @@ class Engine final : public Memory {
             auto next = imageStarts.upper_bound(pc);
             name = next == imageStarts.begin() ? "cache" : std::prev(next)->second;
         }
+        if (phases) {
+            phases->sample(name);
+            return;
+        }
         if (frames) {
             // Coarsen to a Darwin page. Keep the original PC trace unchanged.
             name.remove_prefix(name.rfind('/') + 1);
@@ -1313,7 +1331,8 @@ public:
         profileAllFrames = frameSetting && std::string_view(frameSetting) == "all";
         const bool frameTiming = paths.present && frameSetting &&
                                  (profileAllFrames || std::string_view(frameSetting) == "1");
-        const bool timed = frameTiming || cpuTiming.profileDispatch || (timeSetting && std::string_view(timeSetting) == "1");
+        if (PhaseProfile::requested()) phases = std::make_unique<PhaseProfile>();
+        const bool timed = phases || frameTiming || cpuTiming.profileDispatch || (timeSetting && std::string_view(timeSetting) == "1");
         if (timed) cpuTiming.start = ns();
         const bool metrics = (paths.init || paths.systemPid) && system_process::bootMetrics();
         firstBootClock = metrics;
@@ -1385,7 +1404,7 @@ public:
         if (timed) iuwp_translation_stats(uc, cpuTiming.translation);
         if (cpuTiming.profileDispatch) iuwp_dispatch_stats(uc, cpuTiming.dispatch);
         auto setting = std::getenv("IUWP_PROFILE_GUEST");
-        bool profile = frameTiming || (setting && std::string_view(setting) == "1");
+        bool profile = phases || frameTiming || (setting && std::string_view(setting) == "1");
         if (startup && startup->training()) recorder = startup.get();
         auto callback = profile ? countBlock<true> : countBlock<false>;
         if (recorder) callback = profile ? countBlock<true, true> : countBlock<false, true>;
