@@ -201,23 +201,29 @@ static void widening(bool fallback) {
     OK(uc_close(uc));
 }
 
-static void extraction(void) {
-    // EXT V0,V1,V2,#8, rotate V0 in place, then alias the second input.
-    const uint32_t code[] = {0x6e024020, 0x6e004000, 0x6e014001};
-    uc_engine *uc = open_engine(4096, code, sizeof(code));
-    const uint64_t a[] = {1, 2}, b[] = {3, 4};
-    uint64_t result[2];
-    OK(uc_reg_write(uc, UC_ARM64_REG_Q1, a));
-    OK(uc_reg_write(uc, UC_ARM64_REG_Q2, b));
-    execute(uc, 0);
-    OK(uc_reg_read(uc, UC_ARM64_REG_Q0, result));
-    REQUIRE(result[0] == 2 && result[1] == 3);
-    execute(uc, 1);
-    OK(uc_reg_read(uc, UC_ARM64_REG_Q0, result));
-    REQUIRE(result[0] == 3 && result[1] == 2);
-    execute(uc, 2);
-    OK(uc_reg_read(uc, UC_ARM64_REG_Q1, result));
-    REQUIRE(result[0] == 2 && result[1] == 1);
+static void extraction(bool fallback) {
+    // Separate registers, either output alias, equal inputs and in-place rotation.
+    const unsigned regs[][3] = {{0, 1, 2}, {1, 1, 2}, {2, 1, 2}, {0, 1, 1}, {1, 1, 1}};
+    uint32_t code[sizeof regs / sizeof *regs][16];
+    for (unsigned i = 0; i < sizeof regs / sizeof *regs; ++i)
+        for (unsigned n = 0; n < 16; ++n)
+            code[i][n] = 0x6e000000 | regs[i][2] << 16 | n << 11 | regs[i][1] << 5 | regs[i][0];
+    uc_engine *uc = open_engine(4096, &code[0][0], sizeof code);
+    bool ssse3 = iuwp_have_ssse3;
+    if (fallback) iuwp_have_ssse3 = false;
+    for (unsigned i = 0; i < sizeof regs / sizeof *regs; ++i) {
+        uint8_t input[32], result[16];
+        for (unsigned b = 0; b < 32; ++b)
+            input[b] = 13 * (regs[i][1] == regs[i][2] ? b % 16 : b);
+        for (unsigned n = 0; n < 16; ++n) {
+            OK(uc_reg_write(uc, UC_ARM64_REG_Q1, input));
+            OK(uc_reg_write(uc, UC_ARM64_REG_Q2, input + 16));
+            execute(uc, 16 * i + n);
+            OK(uc_reg_read(uc, UC_ARM64_REG_Q0 + regs[i][0], result));
+            REQUIRE(!memcmp(result, input + n, 16));
+        }
+    }
+    iuwp_have_ssse3 = ssse3;
     OK(uc_close(uc));
 }
 
@@ -279,7 +285,8 @@ static void contiguous(unsigned page) {
 int main(void) {
     contiguous(4096);
     contiguous(16384);
-    extraction();
+    extraction(false);
+    extraction(true);
     widening(false);
     widening(true);
     arithmetic(false);

@@ -1,22 +1,24 @@
 --- a/qemu/tcg/i386/tcg-target.opc.h
 +++ b/qemu/tcg/i386/tcg-target.opc.h
-@@ -25,4 +25,6 @@
+@@ -25,4 +25,7 @@
   */
 
++DEF(x86_palignr_vec, 1, 2, 1, IMPLVEC)
 +DEF(x86_pmulhw_vec, 1, 2, 0, IMPLVEC)
 +DEF(x86_pmulhuw_vec, 1, 2, 0, IMPLVEC)
  DEF(x86_shufps_vec, 1, 2, 1, IMPLVEC)
  DEF(x86_vpblendvb_vec, 1, 3, 0, IMPLVEC)
 --- a/qemu/tcg/i386/tcg-target.inc.c
 +++ b/qemu/tcg/i386/tcg-target.inc.c
-@@ -421,4 +421,6 @@
+@@ -421,4 +421,7 @@
  #define OPC_PMOVZXWD    (0x33 | P_EXT38 | P_DATA16)
  #define OPC_PMOVZXDQ    (0x35 | P_EXT38 | P_DATA16)
++#define OPC_PALIGNR     (0x0f | P_EXT3A | P_DATA16)
 +#define OPC_PMULHW      (0xe5 | P_EXT | P_DATA16)
 +#define OPC_PMULHUW     (0xe4 | P_EXT | P_DATA16)
  #define OPC_PMULLW      (0xd5 | P_EXT | P_DATA16)
  #define OPC_PMULLD      (0x40 | P_EXT38 | P_DATA16)
-@@ -2861,4 +2863,10 @@
+@@ -2861,4 +2864,10 @@
          insn = ussub_insn[vece];
          goto gen_simd;
 +    case INDEX_op_x86_pmulhw_vec:
@@ -27,30 +29,49 @@
 +        goto gen_simd;
      case INDEX_op_mul_vec:
          insn = mul_insn[vece];
-@@ -3305,4 +3313,6 @@
+@@ -2924,4 +2933,8 @@
+         break;
+
++    case INDEX_op_x86_palignr_vec:
++        insn = OPC_PALIGNR;
++        sub = args[3];
++        goto gen_simd_imm8;
+     case INDEX_op_x86_shufps_vec:
+         insn = OPC_SHUFPS;
+@@ -3305,4 +3318,7 @@
      case INDEX_op_sars_vec:
      case INDEX_op_cmp_vec:
 +    case INDEX_op_x86_pmulhw_vec:
 +    case INDEX_op_x86_pmulhuw_vec:
++    case INDEX_op_x86_palignr_vec:
      case INDEX_op_x86_shufps_vec:
      case INDEX_op_x86_blend_vec:
 --- a/qemu/target/arm/translate-a64.c
 +++ b/qemu/target/arm/translate-a64.c
-@@ -7314,4 +7314,21 @@
+@@ -7314,4 +7314,30 @@
      }
 
-+    if (is_q && imm4 == 8 && TCG_TARGET_HAS_v128) {
-+        /* SHUFPS is a bit shuffle. Select lanes 2,3 of Rn and 0,1 of Rm,
-+         * including the common rotation where all three registers alias. */
++    extern bool iuwp_have_ssse3;
++    if (is_q && TCG_TARGET_HAS_v128 && (imm4 == 8 || iuwp_have_ssse3)) {
 +        TCGv_vec n = tcg_temp_new_vec(tcg_ctx, TCG_TYPE_V128);
-+        TCGv_vec m = tcg_temp_new_vec(tcg_ctx, TCG_TYPE_V128);
++        TCGv_vec m = rn == rm ? n : tcg_temp_new_vec(tcg_ctx, TCG_TYPE_V128);
 +        tcg_gen_ld_vec(tcg_ctx, n, tcg_ctx->cpu_env, vec_full_reg_offset(s, rn));
-+        tcg_gen_ld_vec(tcg_ctx, m, tcg_ctx->cpu_env, vec_full_reg_offset(s, rm));
-+        vec_gen_4(tcg_ctx, INDEX_op_x86_shufps_vec, TCG_TYPE_V128, MO_32,
-+                  tcgv_vec_arg(tcg_ctx, n), tcgv_vec_arg(tcg_ctx, n),
-+                  tcgv_vec_arg(tcg_ctx, m), 0x4e);
++        if (rn != rm) {
++            tcg_gen_ld_vec(tcg_ctx, m, tcg_ctx->cpu_env, vec_full_reg_offset(s, rm));
++        }
++        if (imm4 == 8) {
++            /* Select lanes 2,3 of Rn and 0,1 of Rm. */
++            vec_gen_4(tcg_ctx, INDEX_op_x86_shufps_vec, TCG_TYPE_V128, MO_32,
++                      tcgv_vec_arg(tcg_ctx, n), tcgv_vec_arg(tcg_ctx, n),
++                      tcgv_vec_arg(tcg_ctx, m), 0x4e);
++        } else {
++            /* VPALIGNR concatenates the operands in the opposite order. */
++            vec_gen_4(tcg_ctx, INDEX_op_x86_palignr_vec, TCG_TYPE_V128, MO_8,
++                      tcgv_vec_arg(tcg_ctx, n), tcgv_vec_arg(tcg_ctx, m),
++                      tcgv_vec_arg(tcg_ctx, n), imm4);
++        }
 +        tcg_gen_st_vec(tcg_ctx, n, tcg_ctx->cpu_env, vec_full_reg_offset(s, rd));
-+        tcg_temp_free_vec(tcg_ctx, m);
++        if (rn != rm) tcg_temp_free_vec(tcg_ctx, m);
 +        tcg_temp_free_vec(tcg_ctx, n);
 +        clear_vec_high(s, true, rd);
 +        return;
@@ -58,7 +79,7 @@
 +
      tcg_resh = tcg_temp_new_i64(tcg_ctx);
      tcg_resl = tcg_temp_new_i64(tcg_ctx);
-@@ -10697,4 +10714,18 @@
+@@ -10697,4 +10723,18 @@
 
      if (is_u && !size && !shift) {
 +        if (TCG_TARGET_HAS_v128) {
@@ -77,7 +98,7 @@
 +        }
          gen_gvec_op3_ool(s, true, rd, rn, rn, is_q, gen_helper_iuwp_uxtl_b);
          return;
-@@ -11279,4 +11310,36 @@
+@@ -11279,4 +11319,36 @@
 
          if (size == 1 && (opcode == 8 || opcode == 10 || opcode == 12)) {
 +            if (TCG_TARGET_HAS_v128) {
