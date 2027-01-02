@@ -537,7 +537,14 @@ class Engine final : public Memory {
     A64Ahead ahead;
     A64Parallel parallel;
     bool allowParallel = false;
-    unsigned parallelBackoff = 0;
+    unsigned parallelBackoff = 0, parallelRetry = 0;
+    void rejectParallel() {
+        // A short UI callback often leaves the resident working set before
+        // any lane can commit. Amortize repeated mapping and teardown across
+        // eligible rotations. A successful batch restores full concurrency.
+        parallelRetry = parallelRetry ? std::min(4096u, 2 * parallelRetry) : 8;
+        parallelBackoff = parallelRetry;
+    }
     Context active;
     bool allowAhead = false;
     uint64_t previews = 0, accepted = 0, previewInstructions = 0;
@@ -553,7 +560,6 @@ class Engine final : public Memory {
             parallel.trim(0);
             return false;
         }
-        A64Parallel::Batch batch;
         std::vector<A64Parallel::Task> tasks;
         const auto limit = std::min<uint64_t>({parallel.limit, blocksUntilClockCheck,
                                                remainingInstructions, quantumLeft - 1});
@@ -578,6 +584,7 @@ class Engine final : public Memory {
             parallel.trim(0);
             return false;
         }
+        A64Parallel::Batch batch;
         active.save(uc);
         tasks.front().context = active.cpu.get();
         batch.blockLimit = std::min<unsigned>(64, blocksUntilClockCheck / tasks.size());
@@ -610,7 +617,10 @@ class Engine final : public Memory {
         // Stage only resident pages. A pointer chase outside this bounded
         // working set faults on a disposable CPU and invalidates the batch.
         for (auto t : tasks) {
-            if (!stage(t.pc)) return false;
+            if (!stage(t.pc)) {
+                rejectParallel();
+                return false;
+            }
             for (unsigned r = 0; r < 32; ++r) {
                 uint64_t address = 0;
                 int reg = r == 31 ? int(UC_ARM64_REG_SP) : A64Ahead::reg(r);
@@ -620,9 +630,10 @@ class Engine final : public Memory {
         }
         auto generation = process.synchronization();
         if (!parallel.run(batch, tasks)) {
-            parallelBackoff = 8;
+            rejectParallel();
             return false;
         }
+        parallelRetry = 0;
         if (closing() || process.isSuspended() || generation != process.synchronization() ||
             std::chrono::steady_clock::now() >= deadline) return false;
         // All workers have released their mappings. The owner is the only

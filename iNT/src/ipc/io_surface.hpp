@@ -14,6 +14,8 @@ inline constexpr uint32_t surfaceBGRA = 0x42475241;
 inline constexpr uint32_t surfaceW30R = 0x77333072;
 // IconServices renders into linear RGBA half-floats before compositing.
 inline constexpr uint32_t surfaceRGhA = 0x52476841;
+// QuartzCore text and mask buffers use packed luminance and alpha.
+inline constexpr uint32_t surfaceLA08 = 0x4c413038;
 // Full-range bi-planar 4:2:0. Only private, contiguous buffers.
 inline constexpr uint32_t surface420f = 0x34323066, surfaceXf20 = 0x78663230;
 inline constexpr bool biPlanar(uint32_t format) {
@@ -21,6 +23,7 @@ inline constexpr bool biPlanar(uint32_t format) {
 }
 
 inline constexpr uint32_t surfaceElementSize(uint32_t format) {
+    if (format == surfaceLA08) return 2;
     if (format == surfaceRGhA) return 8;
     return format == surfaceBGRA || format == surfaceW30R ? 4 : 0;
 }

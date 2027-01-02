@@ -54,8 +54,9 @@ typedef void (^Completion)(id);
 typedef struct { UInt location, length; } ByteRange;
 enum { texture1D = 0, texture2D = 2, textureArray = 3, textureMS = 4, textureCube = 5, texture3D = 7 };
 enum { a8 = 1, r8 = 10, r16 = 20, r16Uint = 23, r16Float = 25, rg8 = 30,
-       r32Float = 55, rgba8 = 70, bgra8 = 80, bgra8SRGB = IUWP_GPU_SURFACE_SRGB, rg32Float = 105, rgba16Float = 115,
-       depth16 = 250, depth32 = 252, depth32Stencil8 = 260 };
+       r32Float = 55, rg16Float = 65, rgba8 = 70, bgra8 = 80, bgra8SRGB = IUWP_GPU_SURFACE_SRGB,
+       rg32Float = 105, rgba16Float = 115,
+       depth16 = 250, depth32 = 252, stencil8 = 253, depth32Stencil8 = 260 };
 enum { memoryless = 3, resolveSamples = 2 };
 enum { shaderRead = 1, shaderWrite = 2, renderTarget = 4, loadClear = 2, store = 1, privateStorage = 2 };
 enum { pending = 0, committed = 2, scheduledState = 3, completed = 4, failed = 5 };
@@ -351,7 +352,7 @@ static _Bool makeLayout(TextureLayout *l, MTLTextureDescriptor *desc) {
         l->samples != 1 || (l->storage && l->storage != privateStorage) ||
         (l->usage & ~(UInt)(shaderRead | shaderWrite | renderTarget | 0x10 | 0x10000))) return 0;
     if ((l->usage & shaderWrite) && (l->type != texture2D || l->count != 1 ||
-        l->format == depth32 || l->format == depth32Stencil8)) return 0;
+        l->format == depth32 || l->format == stencil8 || l->format == depth32Stencil8)) return 0;
     if (l->type != texture3D && d != 1) return 0;
     if (l->type != textureArray && layers != 1) return 0;
     switch (l->type) {
@@ -371,15 +372,20 @@ static _Bool makeLayout(TextureLayout *l, MTLTextureDescriptor *desc) {
             if (l->type != texture1D || (l->usage & renderTarget)) return 0;
             l->texel = l->format == rg32Float ? 8 : l->format == r32Float ? 4 : 2;
             break;
-        case rgba16Float:
+        case rg16Float: case rgba16Float:
             if (l->type != texture2D || l->count != 1) return 0;
-            l->texel = 8;
+            l->texel = l->format == rg16Float ? 4 : 8;
             break;
         case bgra8SRGB:
             if (l->type != texture2D || l->count != 1 || (l->usage & shaderWrite)) return 0;
             l->texel = 4;
             break;
         case rgba8: case bgra8: l->texel = 4; break;
+        case stencil8:
+            if (l->storage != privateStorage || l->type != texture2D || l->count != 1 ||
+                l->usage != renderTarget) return 0;
+            l->texel = 1;
+            break;
         case depth32: case depth32Stencil8:
             if (l->storage != privateStorage) return 0;
             l->texel = l->format == depth32 ? 4 : 8;
@@ -665,7 +671,8 @@ static void invalidateSample(IUWPGPUTexture *t) {
 
 enum { blitDepth = 1, blitStencil = 2, colorAspect = 4 };
 static _Bool renderColor(UInt format) {
-    return format == bgra8 || format == bgra8SRGB || format == rgba8 || format == rgba16Float;
+    return format == bgra8 || format == bgra8SRGB || format == rgba8 ||
+           format == rg16Float || format == rgba16Float;
 }
 static _Bool isResidentColor(IUWPGPUTexture *t) {
     return t && !t->parent && t->layout.type == texture2D && t->layout.count == 1 &&
@@ -886,7 +893,8 @@ TRACE_MISSING_SELECTOR
     TextureSpan local, external = {data, row, image};
     // Accept replaceRegion uploads into the internal color staging image. The
     // backend consumes this copy at submission. Private reads still require a blit.
-    if (layout.storage && (!upload || layout.format == depth32 || layout.format == depth32Stencil8)) return;
+    if (layout.storage && (!upload || layout.format == depth32 || layout.format == stencil8 ||
+                           layout.format == depth32Stencil8)) return;
     if (!data || !textureSpan(self, slice, level, region.origin, region.size, &local)) return;
     region.size = storageSize(&layout, region.size);
     UInt bytes = region.size.width * layout.texel;
@@ -1031,6 +1039,23 @@ static _Bool syncAspects(IUWPGPUTexture *t, unsigned mask, _Bool upload) {
     mask &= upload ? ~t->resident : t->dirty;
     if (!mask) return 1;
     UInt count = t.width * t.height;
+    if (t.pixelFormat == stencil8) {
+        // The bridge transports whole words even for byte-wide stencil rows.
+        // Never let it read or write beyond the compact shadow allocation.
+        if (mask != blitStencil) return 0;
+        uint8_t *plane = calloc(count, 4);
+        if (!plane) return 0;
+        if (upload) memcpy(plane, t->pixels, count);
+        _Bool ok = !!iuwp_gpu_command((IuwpGpuRequest){.op=upload ? IuwpWriteAspect : IuwpReadAspect,
+            .a=t->attachment, .width=t.width, .height=t.height, .pixels=(uintptr_t)plane});
+        if (ok) {
+            if (!upload) memcpy(t->pixels, plane, count);
+            t->resident |= mask;
+            t->dirty &= ~mask;
+        }
+        free(plane);
+        return ok;
+    }
     _Bool combined = t.pixelFormat == depth32Stencil8;
     uint8_t *plane = combined ? calloc(count, 4) : t->pixels;
     if (!plane) return 0;
@@ -1064,7 +1089,9 @@ static void clearAspects(IUWPGPUTexture *t, _Bool depth, float z, _Bool stencil,
     unsigned changed = depth | (stencil << 1);
     t->resident &= ~changed;
     t->dirty &= ~changed;
-    if (depth && (stencil || stride == 4)) {
+    if (t.pixelFormat == stencil8) {
+        memset(t->pixels, ref, count);
+    } else if (depth && (stencil || stride == 4)) {
         uint8_t value[8] = {0};
         memcpy(value, &z, sizeof z);
         if (stencil) value[4] = ref;
@@ -1091,7 +1118,8 @@ static _Bool validAspect(Attachment *a, IUWPGPUTexture *color, _Bool stencil) {
     return [t isKindOfClass:[IUWPGPUTexture class]] && t.device == color.device &&
            t.width == color.width && t.height == color.height && (!t.usage || (t.usage & renderTarget)) &&
            t.sampleCount == color.sampleCount &&
-           (t.pixelFormat == depth32Stencil8 || (!stencil && (t.pixelFormat == depth32 || t.pixelFormat == depth16))) &&
+           (t.pixelFormat == depth32Stencil8 ||
+            (stencil ? t.pixelFormat == stencil8 : (t.pixelFormat == depth32 || t.pixelFormat == depth16))) &&
            (t.sampleCount == 1 || (a.loadAction != 1 && !a.storeAction)) &&
            !a.level && !a.slice && !a.depthPlane && !a.resolveTexture &&
            a.loadAction <= loadClear && a.storeAction <= store;
@@ -1314,12 +1342,13 @@ static _Bool pipelineState(PipelineDescriptor *desc, PipelineState *state) {
     if (!renderColor(c.pixelFormat) || c.writeMask > 15 ||
         (samples != 1 && samples != 2 && samples != 4) ||
         (samples == 1 && desc.depthAttachmentPixelFormat == depth16) ||
-        (samples > 1 && (c.pixelFormat == rgba16Float || desc.stencilAttachmentPixelFormat ||
+        (samples > 1 && (c.pixelFormat == rgba16Float || c.pixelFormat == rg16Float || desc.stencilAttachmentPixelFormat ||
                          desc.depthAttachmentPixelFormat == depth32Stencil8)) ||
         (desc.depthAttachmentPixelFormat && desc.depthAttachmentPixelFormat != depth16 &&
          desc.depthAttachmentPixelFormat != depth32 &&
          desc.depthAttachmentPixelFormat != depth32Stencil8) ||
-        (desc.stencilAttachmentPixelFormat && desc.stencilAttachmentPixelFormat != depth32Stencil8) ||
+        (desc.stencilAttachmentPixelFormat && desc.stencilAttachmentPixelFormat != depth32Stencil8 &&
+         desc.stencilAttachmentPixelFormat != stencil8) ||
         [desc isAlphaToCoverageEnabled] || [desc isAlphaToOneEnabled] ||
         ![desc isRasterizationEnabled]) return 0;
     *state = (PipelineState){c.writeMask, [c isBlendingEnabled], c.sourceRGBBlendFactor,
@@ -1629,8 +1658,7 @@ static UInt bindingSize(StageBinding slot) {
         if (!t) continue;
         if (t == target || t->layout.type != texture2D ||
             (!t->layout.blockWidth && t->layout.format != a8 && t->layout.format != r8 && t->layout.format != r16 && t->layout.format != rg8 &&
-             t->layout.format != rgba8 && t->layout.format != bgra8 &&
-             t->layout.format != bgra8SRGB && t->layout.format != rgba16Float) ||
+             !renderColor(t->layout.format)) ||
             overhead + vs + fs + (samples + 1) * sizeof(SampleBinding) > IUWP_GPU_LIBRARY_LIMIT) {
             GPU_TRACE(24, "rejected sample slot=%u prior=%d format=%lu levels=%lu type=%lu sampler=%d stageBytes=%u/%u size=%lux%lu\n",
                 i, samples, t.pixelFormat, t->layout.count, t->layout.type, !!samplers[i], vs, fs, t.width, t.height);
@@ -2198,7 +2226,8 @@ static void readAspect(const Transfer *t) {
 }
 - (void)generateMipmapsForTexture:(IUWPGPUTexture *)texture {
     if (![texture isKindOfClass:[IUWPGPUTexture class]] || texture.device != device ||
-        texture->layout.blockWidth || texture.pixelFormat == depth32 || texture.pixelFormat == depth32Stencil8) {
+        texture->layout.blockWidth || texture.pixelFormat == depth32 || texture.pixelFormat == stencil8 ||
+        texture.pixelFormat == depth32Stencil8) {
         invalid = 1;
         return;
     }
@@ -2757,7 +2786,8 @@ TRACE_MISSING_SELECTOR
     const char *value = getenv("IUWP_GPU_TRACE");
 #else
     pipelineDrawables = mode && mode[0] == '1' && !mode[1];
-    const char *value = getenv("IUWP_TRACE");
+    const char *value = getenv("IUWP_GPU_TRACE");
+    if (!value) value = getenv("IUWP_TRACE");
 #endif
     const char *batch = getenv("IUWP_BATCH_PASSES");
     _Bool batchPasses = batch && batch[0] == '1' && !batch[1];
@@ -2827,7 +2857,7 @@ TRACE_MISSING_SELECTOR
 - (UInt)minimumLinearTextureAlignmentForPixelFormat:(UInt)format {
     // All supported linear formats fit the same 16-byte buffer allocation unit.
     switch (format) {
-        case a8: case r8: case r16: case rg8: case rgba16Float: case rgba8: case bgra8: return 16;
+        case a8: case r8: case r16: case rg8: case rg16Float: case rgba16Float: case rgba8: case bgra8: return 16;
         default: return 0;
     }
 }
@@ -3085,7 +3115,7 @@ TRACE_MISSING_SELECTOR
     TextureLayout l = {0};
     if (!desc || !bytes || !makeLayout(&l, desc) || l.type != texture2D || l.count != 1 ||
         l.sliceBytes > length || (l.usage & (shaderWrite | renderTarget)) ||
-        l.format == depth32 || l.format == depth32Stencil8) return 0;
+        l.format == depth32 || l.format == stencil8 || l.format == depth32Stencil8) return 0;
     IUWPGPUTexture *texture = [IUWPGPUTexture new];
     if (!texture) return 0;
     texture->imported = [self newBufferWithBytesNoCopy:bytes length:length options:0 deallocator:dispose];

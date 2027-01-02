@@ -1350,6 +1350,17 @@ static int mobileFramebuffer() {
     CHECK(reject(depthsAt + 2, 10) && reject(depthsAt + 4, 0x0c000010) &&
           reject(rangesAt + 1, 0x0c000004) && reject(subAt, 0x0c000007));
     CHECK(reject(allocAt, 1216 * 633 - 1) && reject(formatAt, iuwp::surfaceW30R));
+    panel = {0xd3, 0x81000006};
+    intField("IOSurfaceBytesPerElement", 2);
+    auto elementAt = panel.size() - 2;
+    intField("IOSurfaceWidth", 288); intField("IOSurfaceHeight", 288);
+    intField("IOSurfaceBytesPerRow", 576);
+    auto pitchAt = panel.size() - 2;
+    intField("IOSurfacePixelFormat", iuwp::surfaceLA08);
+    keyField("IOSurfaceName");
+    textField(0x89000000, "mask");
+    const iuwp::IOSurfaceLayout maskLayout{288, 288, 576, 0, iuwp::surfaceLA08, 165888, 2};
+    CHECK(layout() == maskLayout && reject(elementAt, 4) && reject(pitchAt, 574));
     // IconServices requests ordinary, unprotected BGRA icon storage.
     panel = {0xd3, 0x81000009};
     intField("IOSurfaceCacheMode", 0); intField("IOSurfaceWidth", 192);

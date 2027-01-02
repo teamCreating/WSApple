@@ -281,6 +281,13 @@ static void check_parallel(Wave test) {
     }
     if (!success) {
         VERIFY(e.reg(UC_ARM64_REG_X0) == 0 && !e.contexts[0].parallelDebt);
+        if (test == Wave::fault) {
+            VERIFY(e.parallelBackoff == 8);
+            for (unsigned i = 0; i < 12; ++i) e.rejectParallel();
+            VERIFY(e.parallelBackoff == 4096);
+            uint64_t retry = pc;
+            VERIFY(!e.runParallel(retry) && retry == pc && e.parallelBackoff == 4095);
+        }
         return;
     }
     VERIFY(e.parallel.size() == count && e.parallel.writes == count);

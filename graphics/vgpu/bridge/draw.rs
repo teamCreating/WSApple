@@ -211,7 +211,7 @@ impl Sample {
         match format {
             1 | 10 => Some(1),       // A8, R8
             20 | 30 => Some(2),      // R16, RG8
-            70 | 80 | 81 => Some(4), // RGBA8, BGRA8, BGRA8 sRGB
+            65 | 70 | 80 | 81 => Some(4), // RG16Float, RGBA8, BGRA8, BGRA8 sRGB
             115 => Some(8),          // RGBA16Float
             _ => None,
         }
@@ -657,7 +657,7 @@ fn pipeline_state(desc: &mut FullRenderPipelineDesc<'_, RtPlatform>, data: &[u8]
             || op > 4
             || alpha > 4
             || !matches!(depth, 0 | 250 | 252 | 260)
-            || !matches!(stencil, 0 | 260)
+            || !matches!(stencil, 0 | 253 | 260)
             || count > 31
         {
             return None;
@@ -668,7 +668,7 @@ fn pipeline_state(desc: &mut FullRenderPipelineDesc<'_, RtPlatform>, data: &[u8]
         } else {
             let (format, attrs) = inputs.split_at_checked(4)?;
             color.pixel_format = word(format);
-            if !matches!(color.pixel_format, 70 | 80 | 81 | 115) {
+            if !matches!(color.pixel_format, 65 | 70 | 80 | 81 | 115) {
                 return None;
             }
             // A multisample descriptor adds one word after the format. Keep
@@ -1169,7 +1169,8 @@ impl Client {
                         || tex.sample_count() != *samples_per_pixel
                         || tex.height() != u64::from(h)
                         || tex.pixel_format() != u64::from(raster.format)
-                        || (raster.aspects & 2 != 0 && raster.format != 260)
+                        || (raster.aspects & 2 != 0 && !matches!(raster.format, 253 | 260))
+                        || (raster.aspects & 1 != 0 && raster.format == 253)
                     {
                         return None;
                     }
@@ -1266,7 +1267,7 @@ impl Client {
                     })
                 }
             }
-            6 if matches!(a, 70 | 80 | 81 | 115) && data.len() == 8 => {
+            6 if matches!(a, 65 | 70 | 80 | 81 | 115) && data.len() == 8 => {
                 let w = u32::from_le_bytes(data[..4].try_into().ok()?);
                 let h = u32::from_le_bytes(data[4..].try_into().ok()?);
                 let len = layout(w, h, w.checked_mul(Sample::texel_size(a)? as u32)?)?;
@@ -1286,7 +1287,10 @@ impl Client {
                 });
                 Object::ColorTarget(Arc::new(device.new_texture(on, &desc).ok()??))
             }
-            6 if matches!(a, 250 | 252 | 260) && matches!(data.len(), 8 | 12) => {
+            6 if matches!(a, 250 | 252 | 253 | 260) && matches!(data.len(), 8 | 12) => {
+                if a == 253 && data.len() != 8 {
+                    return None;
+                }
                 let w = u32::from_le_bytes(data[..4].try_into().ok()?);
                 let h = u32::from_le_bytes(data[4..8].try_into().ok()?);
                 let samples = if data.len() == 12 {
@@ -1316,14 +1320,14 @@ impl Client {
                 let (tex, is_color) = match self.objects.get(&a)? {
                     Object::Attachment(tex) => {
                         if tex.sample_count() != 1
-                            || !matches!((tex.pixel_format(), b), (252, 0) | (260, 1 | 2))
+                            || !matches!((tex.pixel_format(), b), (252 | 253, 0) | (260, 1 | 2))
                         {
                             return None;
                         }
                         (tex, false)
                     }
                     Object::ColorTarget(tex) => {
-                        if !matches!((tex.pixel_format(), b), (70 | 80 | 81, 0) | (115, 115)) {
+                        if !matches!((tex.pixel_format(), b), (65 | 70 | 80 | 81, 0) | (115, 115)) {
                             return None;
                         }
                         (tex.as_ref(), true)
@@ -1344,7 +1348,11 @@ impl Client {
                     return None;
                 }
                 let (w, h) = (tw, th);
-                let row = w as usize * match b { 2 => 1, 115 => 8, _ => 4 };
+                let row = w as usize * match (tex.pixel_format(), b) {
+                    (253, _) | (_, 2) => 1,
+                    (_, 115) => 8,
+                    _ => 4,
+                };
                 let pitch = row.next_multiple_of(256);
                 let len = pitch * h as usize;
                 if op == 7 && self.staged_color.take() == Some(a) {

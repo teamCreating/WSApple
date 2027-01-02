@@ -1132,6 +1132,11 @@ struct Desktop {
         // virtual panel in pixels independently of the initial window. Keep
         // its aspect ratio and cap the backing size at the phone's 3x mode.
         auto parent = host.open(boot != nullptr, int(std::lround(display.width)), int(std::lround(display.height)));
+        // The WinUI frame owns the desktop composition tree. A bitmap
+        // painted straight into the child DC can end up behind the XAML
+        // content. Give the child a composition target, including UIKit
+        // frames emitted before the first Metal drawable.
+        if (parent) composition.enabled = true;
         if (pixelPanel) {
             const double backing = std::clamp(fit, 1., 3.);
             display = {float(std::round(display.width * backing)),

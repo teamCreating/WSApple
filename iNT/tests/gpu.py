@@ -191,6 +191,38 @@ class GPU(unittest.TestCase):
                 # sRGB encoding of linear values 0, 0.25 and 0.5.
                 self.assertAlmostEqual(r, (0, 0, 137, 188, 188, 188, 188, 188)[i % 8], delta=2)
 
+    def test_stencil8_target(self):
+        client, command = self.client()
+        w, h = 63, 17
+        handle = command(client, 6, 253, 0, struct.pack("<II", w, h), 8, 0, 0, None)
+        self.assertTrue(handle)
+        arena = ctypes.create_string_buffer(4*w*h)
+        expected = bytes(i % 251 for i in range(w*h))
+        arena[:w*h] = expected
+        self.assertTrue(command(client, 8, handle, 0, None, 0, w, h, arena))
+        ctypes.memset(arena, 0, len(arena))
+        self.assertTrue(command(client, 7, handle, 0, None, 0, w, h, arena))
+        self.assertEqual(arena.raw[:w*h], expected)
+        self.assertTrue(command(client, 5, handle, 0, None, 0, 0, 0, None))
+
+    def test_rg16_float_target(self):
+        client, command = self.client()
+        w, h = 64, 64
+        handle = command(client, 6, 65, 0, struct.pack("<II", w, h), 8, 0, 0, None)
+        self.assertTrue(handle)
+        arena = ctypes.create_string_buffer(4*w*h)
+        arena.raw = struct.pack("<2e", -0.5, 2.0) * (w*h)
+        expected = arena.raw
+        self.assertTrue(command(client, 8, handle, 0, None, 0, w, h, arena))
+        ctypes.memset(arena, 0, len(arena))
+        self.assertTrue(command(client, 7, handle, 0, None, 0, w, h, arena))
+        self.assertEqual(arena.raw, expected)
+        clear = struct.pack("<4d", 1.5, -0.25, 0.125, 0.5)
+        self.assertTrue(command(client, 12, handle, 2, clear, len(clear), 0, 0, None))
+        self.assertTrue(command(client, 7, handle, 0, None, 0, w, h, arena))
+        self.assertEqual(arena.raw, struct.pack("<2e", 1.5, -0.25) * (w*h))
+        self.assertTrue(command(client, 5, handle, 0, None, 0, 0, 0, None))
+
     def test_half_float_targets(self):
         client, command = self.client()
 
