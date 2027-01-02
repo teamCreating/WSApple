@@ -8,6 +8,10 @@ fire_and_forget session(W id = {}, Button runButton = nullptr) {
     bool system = id.empty();
     if (busy || (system && (!canBoot || booting)))
         co_return;
+    if (!jitAvailable(jit)) {
+        notice(tr(L"JitMissing", {tr(L"Jit_" + jit)}), Severity::Error);
+        co_return;
+    }
     if (system) {
         booting = true;
         refreshState();
@@ -18,12 +22,14 @@ fire_and_forget session(W id = {}, Button runButton = nullptr) {
     try {
         auto rootPath = paths.system;
         auto settings = dev;
+        record(L"JIT: " + jit);
         bool compat = checked(find<CheckBox>(L"CompatibilityClock"));
         Plan plan;
         if (system) {
             auto dir = paths.state / L"SystemData";
             fs::create_directories(dir);
             plan = systemPlan(settings, rootPath, dir / wide(hash(rootPath)), compat);
+            plan.vars[L"WSUAP_JIT_BACKEND"] = jit;
             plan.vars[L"WSUAP_WINDOW_HOST"] = (paths.bin / L"WSUAP.Launcher.exe").wstring();
             record(L"Starting system: " +
                    wide(settings["Enabled"] ? settings["ServiceProfile"] : J("idroid")));
@@ -35,6 +41,7 @@ fire_and_forget session(W id = {}, Button runButton = nullptr) {
                 notice(plan.capture.empty() ? tr(L"BootEnded") : tr(L"BootCapture", {plan.capture}));
         } else {
             plan = appPlan(settings, rootPath, id);
+            plan.vars[L"WSUAP_JIT_BACKEND"] = jit;
             plan.vars[L"WSUAP_WINDOW_HOST"] = (paths.bin / L"WSUAP.Launcher.exe").wstring();
             apartment_context ui;
             auto task = background([&] { ipa({}, plan); });

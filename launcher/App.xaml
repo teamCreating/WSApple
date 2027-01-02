@@ -163,6 +163,10 @@
                         <Button x:Uid="Rescan" x:Name="Rescan" />
                       </StackPanel>
                     </Expander>
+                    <StackPanel Spacing="6">
+                      <ComboBox x:Name="JitBackend" x:Uid="JitBackend" AutomationProperties.AutomationId="JitBackend" HorizontalAlignment="Stretch" />
+                      <TextBlock x:Name="JitDescription" Style="{StaticResource Detail}" />
+                    </StackPanel>
                     <Button x:Uid="StorageButton" x:Name="StorageSettings" Style="{StaticResource SourceAction}" />
                     <Button x:Uid="DeveloperButton" x:Name="DeveloperSettings" Style="{StaticResource SourceAction}" />
                     <Button x:Uid="UpdateButton" x:Name="CheckSettings" Style="{StaticResource SourceAction}" />

@@ -53,6 +53,18 @@
 - 窗口按 iPhone 的支持方向和首选方向打开，并随连续提交的画面转向。命令行使用 `ipa.py run --window --auto-uikit --auto-group --display auto --sysroot <目录> -- <标识符>` 可复用此行为。显式指定分辨率时保持固定窗口方向。
 - 默认复用 iNT Manager 的 `library.json` 中的应用库，未配置时使用 `%LOCALAPPDATA%\iUWP\Apps`。系统选择保存在 `Launcher\system.txt`，下载位置在 `Launcher\storage.txt`，每个系统路径对应单独的 `Launcher\SystemData` 子目录。可用绝对路径环境变量 `INT_MANAGER_PROFILE` 隔离上述配置与应用库。
 
+## iOS JIT 后端
+
+在「设置 → iOS JIT 后端」选择 CPU 翻译器，无需开启开发者模式。选择保存在当前配置的 `Launcher/jit.txt`，与 GPU 策略、系统服务配置相互独立。请先退出正在运行的应用和系统，再切换并重新启动。缺少组件的后端会被禁用。
+
+| 后端 | 说明 |
+| --- | --- |
+| Unicorn | 默认，使用 iNT 的 Unicorn 版本 |
+| Dynarmic（WSM 自研分支） | x64 实验后端，使用 WSM 锁定的 Dynarmic 分支和 JIT 指针认证回调 |
+| X1（自研） | x64 实验后端，编译支持的 ARM64 代码区域，其他路径由 Unicorn 执行 |
+
+从源码构建时，在 `./build.ps1 -Target All -Test` 后运行 `./iNT/tools/build-jit.ps1`。命令行也可通过进程环境变量 `WSUAP_JIT_BACKEND` 指定 `unicorn`、`dynarmic` 或 `x1`，适用于 `wsapple.ps1 ios` 和 `ipa.py run`。显式指定的 IPA `--host` 优先。新增的两种后端在系统模式下仍需进一步验证。
+
 ## iOS 窗口
 
 从启动器打开应用或窗口化系统时，WinUI 3 标题栏的下拉菜单列出可用操作。让窗口获得焦点后也可直接按键。快捷键参考 [Apple 的 iPhone 镜像](https://support.apple.com/en-us/120421)，在 Windows 上用 Ctrl 对应 Command。

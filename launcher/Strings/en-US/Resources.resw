@@ -229,4 +229,13 @@
   <data name="GuestReset" xml:space="preserve"><value>Default size</value></data>
   <data name="GuestStandard" xml:space="preserve"><value>Standard size</value></data>
   <data name="GuestHud" xml:space="preserve"><value>Performance overlay</value></data>
+  <data name="JitBackend.Header" xml:space="preserve"><value>iOS JIT backend</value></data>
+  <data name="Jit_unicorn" xml:space="preserve"><value>Unicorn (default)</value></data>
+  <data name="Jit_dynarmic" xml:space="preserve"><value>Dynarmic (WSM)</value></data>
+  <data name="Jit_x1" xml:space="preserve"><value>X1 (WSUAP)</value></data>
+  <data name="JitHint_unicorn" xml:space="preserve"><value>Default CPU translator for new apps and system sessions.</value></data>
+  <data name="JitHint_dynarmic" xml:space="preserve"><value>Experimental WSM fork for x64. Close running apps and the system before switching.</value></data>
+  <data name="JitHint_x1" xml:space="preserve"><value>Experimental x64 region compiler. Other code runs through Unicorn. Reopen apps or the system to apply.</value></data>
+  <data name="JitMissing" xml:space="preserve"><value>{0} is unavailable. Check the installed x64 runtime or choose another backend.</value></data>
+  <data name="JitInvalid" xml:space="preserve"><value>The saved backend is unknown. Unicorn is selected.</value></data>
 </root>

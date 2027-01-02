@@ -1,6 +1,6 @@
 #requires -Version 7.4
 # Exercise the real WinUI window with an isolated profile. No downloads or boot.
-param([string]$Sysroot, [string]$Ipa, [string]$Identifier, [switch]$ExpectUpdate, [switch]$TestGuestWindow, [string]$LauncherDirectory)
+param([string]$Sysroot, [string]$Ipa, [string]$Identifier, [switch]$ExpectUpdate, [switch]$TestGuestWindow, [switch]$TestJitBackends, [string]$LauncherDirectory)
 $ErrorActionPreference = 'Stop'
 $repo = (Resolve-Path "$PSScriptRoot/..").Path
 if (!$LauncherDirectory) { $LauncherDirectory = "$repo/build/Launcher" }
@@ -43,7 +43,18 @@ function Invoke-HomeAction([string]$id) {
     (Wait-LauncherElement $id -ById).GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
 }
 
-function Test-ApplicationWindow {
+function Select-JitBackend([string]$Backend) {
+    $combo = Wait-LauncherElement 'JitBackend' -ById
+    $combo.GetCurrentPattern([Windows.Automation.ExpandCollapsePattern]::Pattern).Expand()
+    $item = Wait-LauncherElement "Jit_$Backend" -ById
+    $item.GetCurrentPattern([Windows.Automation.SelectionItemPattern]::Pattern).Select()
+    Start-Sleep -Milliseconds 300
+    if ((Get-Content "$settings/jit.txt" -Raw) -cne $Backend) { throw "JIT selection did not persist" }
+}
+
+function Test-ApplicationWindow([string]$Backend = 'unicorn') {
+    # App rows can appear before the navigation command has finished.
+    [void](Wait-LauncherElement 'HomeItem' -ById)
     $started = Get-Date
     Invoke-LauncherButton '启动'
     $deadline = $started.AddSeconds(30)
@@ -57,12 +68,28 @@ function Test-ApplicationWindow {
     if (!$guest) { throw 'No WinUI app window' }
     $app = Get-Process -Id $guest.ProcessId
     try {
+        $expected = if ($Backend -eq 'unicorn') { 'iuwp' } else { "iuwp-$Backend" }
+        $renderer = Get-Process -Id $guest.ParentProcessId
+        if ($renderer.ProcessName -ne $expected) { throw "Expected $expected, got $($renderer.ProcessName)" }
         $menu = Wait-LauncherElement 'GuestActions' -ById
         $frame = [Windows.Automation.AutomationElement]::FromHandle($app.MainWindowHandle)
         $class = [Windows.Automation.AutomationElement]::ClassNameProperty
         $condition = [Windows.Automation.PropertyCondition]::new($class, 'iUWP.Desktop')
         $scope = [Windows.Automation.TreeScope]::Descendants
         if (!$frame.FindFirst($scope, $condition)) { throw 'Missing guest renderer' }
+        if ($Backend -ne 'unicorn') {
+            # The shared WinUI flyout is exercised once. Check that each optional
+            # runtime stays attached through initialization and a normal close.
+            do {
+                Start-Sleep -Milliseconds 250
+                $app.Refresh()
+            } until ($app.HasExited -or $app.MainWindowTitle -ne 'iOS' -or (Get-Date) -gt $deadline)
+            if ($app.HasExited -or $renderer.HasExited -or $app.MainWindowTitle -eq 'iOS') {
+                throw "Failed to initialize $Backend guest"
+            }
+            Write-Output "JIT runtime OK ($expected, $($app.MainWindowTitle))"
+            return
+        }
         $width = $frame.Current.BoundingRectangle.Width
         $menu.GetCurrentPattern([Windows.Automation.ExpandCollapsePattern]::Pattern).Expand()
         [void](Wait-LauncherElement 'GuestHud' -ById)
@@ -73,7 +100,7 @@ function Test-ApplicationWindow {
         Invoke-HomeAction 'GuestSmaller'
         Start-Sleep -Milliseconds 800
         if ($frame.Current.BoundingRectangle.Width -ge $width) { throw 'Zoom out did not resize the window' }
-        Write-Output 'WinUI guest window and flyout OK'
+        Write-Output "WinUI guest window and flyout OK ($Backend)"
     } finally {
         if (!$app.HasExited) {
             [void]$app.CloseMainWindow()
@@ -257,7 +284,17 @@ try {
             [void](Wait-LauncherElement '没有匹配的应用。')
             $search.SetValue($Identifier)
             [void](Wait-LauncherElement '启动')
-            if ($TestGuestWindow) { Test-ApplicationWindow }
+            if ($TestGuestWindow -or $TestJitBackends) { Test-ApplicationWindow }
+            if ($TestJitBackends) {
+                foreach ($backend in 'dynarmic','x1','unicorn') {
+                    Select-LauncherPage 'SettingsItem'
+                    Select-JitBackend $backend
+                    Select-LauncherPage 'AppsItem'
+                    [void](Wait-LauncherElement '启动')
+                    if ($backend -ne 'unicorn') { Test-ApplicationWindow $backend }
+                }
+            }
+            [void](Wait-LauncherElement 'HomeItem' -ById)
             Invoke-LauncherButton '卸载'
             [void](Wait-LauncherElement '取消')
             Invoke-LauncherButton '卸载'

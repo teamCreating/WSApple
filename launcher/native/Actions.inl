@@ -227,6 +227,7 @@ IAsyncAction location() {
     paths.storage = dir;
     text(L"Target", dir);
 }
+#include "Jit.inl"
 #include "Library.inl"
 #include "Support.inl"
 #include "Space.inl"
@@ -234,6 +235,7 @@ IAsyncAction perform(W key, W id, W name) {
     if (key == L"Ready") {
         configure();
         paths.load();
+        setupJit();
         try {
             if (fs::exists(paths.state / L"developer.json")) {
                 dev = loadSettings(J::parse(read(paths.state / L"developer.json")));

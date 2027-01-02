@@ -229,4 +229,13 @@
   <data name="GuestReset" xml:space="preserve"><value>默认大小</value></data>
   <data name="GuestStandard" xml:space="preserve"><value>标准大小</value></data>
   <data name="GuestHud" xml:space="preserve"><value>性能面板</value></data>
+  <data name="JitBackend.Header" xml:space="preserve"><value>iOS JIT 后端</value></data>
+  <data name="Jit_unicorn" xml:space="preserve"><value>Unicorn（默认）</value></data>
+  <data name="Jit_dynarmic" xml:space="preserve"><value>Dynarmic（WSM 自研分支）</value></data>
+  <data name="Jit_x1" xml:space="preserve"><value>X1（自研）</value></data>
+  <data name="JitHint_unicorn" xml:space="preserve"><value>默认 CPU 翻译器，适用于新启动的应用和系统会话。</value></data>
+  <data name="JitHint_dynarmic" xml:space="preserve"><value>实验性 WSM 分支，适用于 x64。切换前请关闭已运行的应用和系统。</value></data>
+  <data name="JitHint_x1" xml:space="preserve"><value>实验性 x64 区域编译器，未覆盖的代码由 Unicorn 执行。重新启动应用或系统后生效。</value></data>
+  <data name="JitMissing" xml:space="preserve"><value>{0} 不可用。请检查 x64 运行时是否完整，或选择其他后端。</value></data>
+  <data name="JitInvalid" xml:space="preserve"><value>保存的后端无法识别，已选择 Unicorn。</value></data>
 </root>

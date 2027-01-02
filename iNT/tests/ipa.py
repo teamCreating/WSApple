@@ -55,6 +55,20 @@ class Launcher(unittest.TestCase):
                     self.assertEqual(env["KEEP_ME"], "1")
                     self.assertTrue(inherited.items() <= os.environ.items())
 
+    def test_bundled_jit(self):
+        with mock.patch.object(launcher, "native_machine", return_value=0x8664), mock.patch.object(
+                Path, "is_file", return_value=True):
+            for backend in ("dynarmic", "x1"):
+                with self.subTest(backend=backend), mock.patch.dict(os.environ, WSUAP_JIT_BACKEND=backend):
+                    self.assertEqual(launcher.default_host(), BUILD / f"iuwp-{backend}.exe")
+            with mock.patch.dict(os.environ, WSUAP_JIT_BACKEND="../other"), self.assertRaises(ValueError):
+                launcher.default_host()
+            with mock.patch.dict(os.environ, WSUAP_JIT_BACKEND="dynarmic"):
+                with mock.patch.object(Path, "is_file", side_effect=[True, False]), self.assertRaises(ValueError):
+                    launcher.default_host()
+                with mock.patch.object(launcher, "native_machine", return_value=0xAA64), self.assertRaises(ValueError):
+                    launcher.default_host()
+
     def test_native_window(self):
         for machine, executable in ((0x8664, "iuwp.exe"), (0xAA64, "iuwp-arm64.exe")):
             with self.subTest(machine=machine), mock.patch.object(launcher, "native_machine", return_value=machine):

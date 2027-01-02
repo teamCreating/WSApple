@@ -43,6 +43,9 @@ jobs:
           TMP: ${{ runner.temp }}
         run: ./build.ps1 -Target All -Test
 
+      - name: Build and verify X1 and WSM Dynarmic
+        run: ./iNT/tools/build-jit.ps1
+
       - name: Package and test the extracted binaries
         run: ./tools/package-windows.ps1 -OutputDirectory "$env:RUNNER_TEMP/runtime"
 

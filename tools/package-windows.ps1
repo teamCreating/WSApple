@@ -14,6 +14,8 @@ $files = @(
     'wsm/target/release/wsapple.exe', 'wsm/target/release/wsapple-window.exe'
     'wsm/target/release/wsm.exe', 'wsm/target/release/wsm-sessiond.exe'
     'wsm/target/release/wsm-fwprep.exe'
+    'iNT/build/iuwp-x1.exe', 'iNT/build/iuwp-dynarmic.exe'
+    'iNT/build/iuwp_wsm.dll', 'iNT/build/Dynarmic-LICENSE.txt'
     'iNT/build/iuwp.exe', 'iNT/build/hello'
     'iNT/build/iuwp_phase3.dll', 'iNT/build/phase3-sessiond.exe'
     'iNT/build/Runtime/iUWPUIKit.dylib', 'iNT/build/Runtime/iUWPPasteboard.dylib'

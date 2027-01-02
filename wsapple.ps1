@@ -13,6 +13,17 @@ switch ($Platform) {
     'ios' {
         $arch = [Runtime.InteropServices.RuntimeInformation]::OSArchitecture
         $hostName = if ($arch -eq 'Arm64') { 'iuwp-arm64.exe' } else { 'iuwp.exe' }
+        $backend = $env:WSUAP_JIT_BACKEND
+        if ($backend -and $backend -cne 'unicorn') {
+            if ($arch -ne 'X64' -or $backend -cnotin 'dynarmic','x1') {
+                throw "Unsupported iOS JIT backend $backend on $arch"
+            }
+            $hostName = "iuwp-$backend.exe"
+            if (!(Test-Path -LiteralPath "$PSScriptRoot/iNT/build/$hostName" -PathType Leaf) -or
+                ($backend -eq 'dynarmic' -and !(Test-Path -LiteralPath "$PSScriptRoot/iNT/build/iuwp_wsm.dll" -PathType Leaf))) {
+                throw "Missing $backend runtime, run iNT/tools/build-jit.ps1"
+            }
+        }
         $start.FileName = "$PSScriptRoot/iNT/build/$hostName"
     }
     'ipa' {

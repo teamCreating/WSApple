@@ -70,7 +70,17 @@ def default_host():
     machine = native_machine()
     if machine not in HOSTS:
         raise ValueError(f"unsupported Windows machine {machine:#x}, specify --host")
-    return ROOT / "build" / HOSTS[machine]
+    # Bundled variants share the iNT launch protocol, unlike arbitrary --host
+    # overrides. Keep auto display, app groups and service sessions enabled.
+    backend = os.environ.get("WSUAP_JIT_BACKEND", "unicorn")
+    if backend == "unicorn":
+        return ROOT / "build" / HOSTS[machine]
+    if machine != 0x8664 or backend not in ("dynarmic", "x1"):
+        raise ValueError(f"unsupported iOS JIT backend {backend!r} on {machine:#x}")
+    host = ROOT / "build" / f"iuwp-{backend}.exe"
+    if not host.is_file() or (backend == "dynarmic" and not host.with_name("iuwp_wsm.dll").is_file()):
+        raise ValueError(f"missing {backend} runtime, run iNT/tools/build-jit.ps1")
+    return host
 
 
 def component(value):
