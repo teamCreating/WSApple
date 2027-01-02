@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #include "shared_gate.h"
 
-enum { LOAD64, STORE64, LOAD32, STORE32, STORE, CLEAR, READ, LOOP, PATCH = LOOP + 3 };
+enum { CHAIN_BLOCKS = 16 };
+enum { LOAD64, STORE64, LOAD32, STORE32, STORE, CLEAR, READ, LOOP, PATCH = LOOP + 3,
+       READ_LOOP = PATCH + 3, WRITE_LOOP = READ_LOOP + 3, LINEAR = WRITE_LOOP + 3,
+       CHAIN = LINEAR + 4, CHAIN_LENGTH = CHAIN_BLOCKS * 2 + 2 };
 static const uint32_t program[] = {
     0xc85ffc60, // LDAXR X0,[X3]
     0xc801fc60, // STLXR W1,X0,[X3]
@@ -16,6 +19,9 @@ static const uint32_t program[] = {
     0x91000400, // ADD X0,X0,#1 (replaceable)
     0x14000001, // B next
     0x91000400, // ADD X0,X0,#1
+    0xf9400060, 0xf1000442, 0x54ffffc1, // LDR, SUBS, B.NE
+    0xf9000060, 0xf1000442, 0x54ffffc1, // STR, SUBS, B.NE
+    0x91000400, 0x91000400, 0x91000400, 0x91000400, // straight-line ADDs
 };
 
 typedef struct {
@@ -57,6 +63,8 @@ static void dispatch(Worker *w, unsigned first, unsigned count, bool serial) {
     submit(w + 1, first, count, serial);
     join_pair(w);
 }
+
+#include "consistency.h"
 
 static void check_decoder(void) {
     REQUIRE(register_slice(program + LOOP, 3));
@@ -100,41 +108,15 @@ static void check_exclusive(Worker *w, unsigned load) {
     REQUIRE(get(a->uc, R1) == 1);
 }
 
-static void check_reader(uc_engine *uc, uint64_t pc, uint32_t size, void *ctx) {
-    (void)uc; (void)pc; (void)size;
-    Worker *w = ctx;
-    REQUIRE(!w->lane.locked);
-    REQUIRE(SetEvent(w->entered));
-    REQUIRE(WaitForSingleObject(w->resume, 30000) == WAIT_OBJECT_0);
-}
-
 static void check_code(Worker *w) {
     Lane *lanes[] = {&w[0].lane, &w[1].lane};
     AddressSpace *space = lanes[0]->space;
-    uc_hook hook;
-    w->entered = CreateEventW(NULL, FALSE, FALSE, NULL);
-    w->resume = CreateEventW(NULL, FALSE, FALSE, NULL);
-    REQUIRE(w->entered && w->resume);
-    OK(uc_hook_add(lanes[0]->uc, &hook, UC_HOOK_CODE, check_reader, w,
-                   CODE + PATCH * 4, CODE + PATCH * 4));
     for (unsigned i = 0; i < 32; ++i) {
         bool read = i & 1;
         if (i) publish_word(space, lanes, 2, PATCH, read ? program[READ] : program[PATCH]);
         for (unsigned j = 0; j < 2; ++j) put(lanes[j]->uc, R0, 40 + j);
-        if (!i) {
-            submit(w, PATCH, 3, false);
-            REQUIRE(WaitForSingleObject(w->entered, 30000) == WAIT_OBJECT_0);
-            REQUIRE(!TryAcquireSRWLockExclusive(&space->code_lock));
-            submit(w + 1, PATCH, 3, false);
-            REQUIRE(WaitForSingleObject(w[1].done, 30000) == WAIT_OBJECT_0);
-            REQUIRE(SetEvent(w->resume));
-            REQUIRE(WaitForSingleObject(w->done, 30000) == WAIT_OBJECT_0);
-            OK(uc_hook_del(lanes[0]->uc, hook));
-            CloseHandle(w->entered);
-            CloseHandle(w->resume);
-        } else {
-            dispatch(w, PATCH, 3, false);
-        }
+        if (!i) check_overlap(w, PATCH);
+        else dispatch(w, PATCH, 3, false);
         for (unsigned j = 0; j < 2; ++j)
             REQUIRE(get(lanes[j]->uc, R0) == (read ? 257 : 42 + j));
     }
@@ -158,10 +140,56 @@ static double compute(Worker *w, unsigned loops, bool serial, bool shared) {
     return (after.QuadPart - before.QuadPart) * 1000.0 / frequency.QuadPart;
 }
 
+// Compare one change at a time with both worker threads active in both arms.
+static double measure_gate(Worker *w, const char *mode, bool reference) {
+    AddressSpace *space = w->lane.space;
+    bool reads = !strcmp(mode, "--readers");
+    bool writes = !strcmp(mode, "--writers");
+    bool adjacent = !strcmp(mode, "--adjacent");
+    REQUIRE(reads || writes || adjacent || !strcmp(mode, "--boundary"));
+    space->coarse = reference && (reads || writes);
+    space->wide = reference && !(reads || writes);
+    unsigned first = reads ? READ_LOOP : writes ? WRITE_LOOP : adjacent ? LOOP : CHAIN;
+    unsigned loops = reads ? 300000 : writes ? 40000 : adjacent ? 10000 : 625;
+    LARGE_INTEGER freq, a, b;
+    REQUIRE(QueryPerformanceFrequency(&freq));
+    double ms = 0;
+    for (unsigned i = 0; i < 2; ++i)
+        put(w[i].lane.uc, UC_ARM64_REG_X3, DATA + (writes ? STRIPE * i : 0));
+    for (unsigned n = 0; n < (reads || writes ? 1u : 48u); ++n) {
+        for (unsigned i = 0; i < 2; ++i) {
+            put(w[i].lane.uc, R0, writes ? 256 + i : 0);
+            put(w[i].lane.uc, R2, loops);
+        }
+        REQUIRE(QueryPerformanceCounter(&a));
+        dispatch(w, first, first == CHAIN ? CHAIN_LENGTH : 3, false);
+        if (!reads && !writes) dispatch(w, adjacent ? READ : READ_LOOP, 1, false);
+        REQUIRE(QueryPerformanceCounter(&b));
+        ms += (b.QuadPart - a.QuadPart) * 1000.0 / freq.QuadPart;
+        for (unsigned i = 0; i < 2; ++i) {
+            REQUIRE(get(w[i].lane.uc, R2) == 0);
+            REQUIRE(get(w[i].lane.uc, R0) == (writes ? 256 + i : 256));
+            if (writes) {
+                uint64_t value;
+                OK(uc_mem_read(w[i].lane.uc, DATA + STRIPE * i, &value, sizeof(value)));
+                REQUIRE(value == 256 + i);
+            }
+        }
+    }
+    return ms;
+}
+
 int main(int argc, char **argv) {
     check_decoder();
-    AddressSpace space = {.length = sizeof(program) / sizeof(*program)};
+    AddressSpace space = {.length = CHAIN + CHAIN_LENGTH};
     memcpy(space.image, program, sizeof(program));
+    for (unsigned i = CHAIN; i < CHAIN + CHAIN_BLOCKS * 2; i += 2) {
+        space.image[i] = program[LOOP];
+        space.image[i + 1] = program[PATCH + 1]; // B next
+    }
+    space.image[space.length - 2] = program[LOOP + 1];
+    space.image[space.length - 1] = 0x54000001 | // B.NE chain
+        ((1u - CHAIN_LENGTH) & 0x7ffff) << 5;
     Worker w[2] = {0};
     void *page = VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
     REQUIRE(page);
@@ -180,6 +208,13 @@ int main(int argc, char **argv) {
         REQUIRE(w[i].thread);
     }
     REQUIRE(run_slice(&w[0].lane, LOOP, UINT_MAX, false) == UC_ERR_ARG);
+    check_ranges(w);
+    check_overlap(w, READ);
+    check_overlap(w, STORE);
+    check_host_write(w, page);
+    check_handoff(w);
+    check_boundaries(w);
+    check_retention(w);
     check_exclusive(w, LOAD32);
     check_exclusive(w, LOAD64);
     check_code(w);
@@ -196,6 +231,10 @@ int main(int argc, char **argv) {
             double ms[2] = {0};
             for (unsigned j = 0; j < 2; ++j) {
                 unsigned arm = (i + j) & 1;
+                if (argc == 3 && !frequent) {
+                    ms[arm] = measure_gate(w, argv[2], control || arm);
+                    continue;
+                }
                 for (unsigned k = 0; k < (frequent ? 64u : 1u); ++k)
                     ms[arm] += compute(w, frequent ? 10000 : 3000000, control || arm, true);
             }
@@ -212,6 +251,6 @@ int main(int argc, char **argv) {
         OK(uc_close(w[i].lane.uc));
     }
     REQUIRE(VirtualFree(page, 0, MEM_RELEASE));
-    puts("Shared exclusive races, ABA, CLREX, code replacement and gated slices passed");
+    puts("Shared ranges, exclusives, context handoff and TB invalidation passed");
     return 0;
 }

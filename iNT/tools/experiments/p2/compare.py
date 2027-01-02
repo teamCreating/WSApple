@@ -42,13 +42,13 @@ def shared(folder, groups, cores, version, interval):
     output = folder / f"p2-shared-{interval}-{version}-{cores[0]}-{cores[1]}.csv"
     with output.open("w", newline="") as stream:
         writer = csv.writer(stream)
-        writer.writerow(["group", "control", "pair", "serial_ms", "other_ms"])
+        writer.writerow(["group", "control", "pair", "reference_ms", "other_ms"])
         for group in range(groups):
             for control in random.sample(["AA", "AB"], 2):
                 mode = "--control" if control == "AA" else "--measure"
                 cmd = [folder / f"{version}-shared.exe", mode]
-                if interval == "frequent":
-                    cmd.append("--frequent")
+                if interval != "sparse":
+                    cmd.append("--" + interval)
                 result = subprocess.check_output(cmd, text=True, timeout=60)
                 rows = list(csv.reader(line for line in result.splitlines() if line[:1].isdigit()))
                 if [int(r[0]) for r in rows] != list(range(8)):
@@ -107,14 +107,19 @@ if __name__ == "__main__":
     p.add_argument("folder", type=Path)
     p.add_argument("--groups", type=int, default=12)
     p.add_argument("--cores", type=int, nargs=2, required=True)
-    p.add_argument("--shared-only", action="store_true")
+    only = p.add_mutually_exclusive_group()
+    only.add_argument("--shared-only", action="store_true")
+    only.add_argument("--granularity-only", action="store_true")
     args = p.parse_args()
     if args.groups < 1 or len(set(args.cores)) != 2 or not all(0 <= c < 64 for c in args.cores):
         p.error("Choose a positive group count and two distinct CPU indices from 0 to 63.")
     pin(args.cores)
-    if not args.shared_only:
+    if not args.shared_only and not args.granularity_only:
         for workload in ("--measure", "--mixed"):
             compare(args.folder.resolve(), args.groups, args.cores, workload)
+    intervals = [] if args.granularity_only else ["sparse", "frequent"]
+    if not args.shared_only:
+        intervals.extend(["readers", "writers", "boundary", "adjacent"])
     for version in ("baseline", "candidate"):
-        for interval in ("sparse", "frequent"):
+        for interval in intervals:
             shared(args.folder.resolve(), args.groups, args.cores, version, interval)

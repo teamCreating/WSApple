@@ -40,7 +40,9 @@ Two 12-group runs per CPU pair. The second run also included the shared-page che
 
 The mixed chains consistently consumed fewer cycles. The short chains generally moved in the opposite direction, within local A/A variation. The mixed serial wall time reductions (6.39% and 7.01%) were also within A/A variation (8.97% and 7.69%). Keep the patch experimental until broader dependency patterns and real edge coverage justify changing the default.
 
-## Shared page and execution boundaries
+## Shared page and execution boundaries at e0a5994
+
+This section records the original page-wide experiment. The current locking and invalidation policies are described below.
 
 The shared test maps the same 4 KiB host allocation into two engines. A reader lock keeps the code image stable while a slice runs. Only a small set of register operations and local direct branches can bypass the memory lock. Each change of stop PC retires translations on the fixture's single code page. Without this step a previously translated block at the new stop PC could run past the checked range. Code updates take the writer lock and invalidate both engines.
 
@@ -62,3 +64,53 @@ Each pair compares forced serialization with gated execution in the same binary.
 | Forwarding | 4, 8 | 48.63% | 5.46% | 47.19% | 13.39% |
 
 All 12 groups per cell favored gated execution. Both workloads are compute-heavy. The controls show substantial variation with frequent boundaries, and the experiment does not establish an incremental gain from forwarding or predict game FPS.
+
+## Lock granularity and targeted invalidation
+
+The current probe keeps the same one-page mapping and two private translators. While holding the code reader lock, it classifies a slice and reads the initial base register from the idle CPU. An unsigned-offset 32/64-bit LDR or STR may lead a loop only when the rest of the slice has local control flow and cannot modify the base. Single-instruction LDXR/LDAXR and STXR/STLXR are also recognized. All accesses must fit a single 64-byte stripe. The stripe size is an experimental synchronization choice.
+
+Lock order is code, page, stripe. A known access holds the page lock shared and takes the stripe shared for reads or exclusive for writes. Register-only slices skip both memory locks. Unknown or spanning accesses take the page lock exclusively and discard exclusive state at the boundaries. This conservative fallback can force retries if an unsupported exclusive sequence is split. A store advances every touched stripe's generation, even when it restores the previous bytes. A conditional store checks its reservation under the same lock. Host copies must participate in this protocol too.
+
+The pinned Unicorn revision checks the stop address during translation in `translate-a64.c`. Its return path in `softmmu/cpus.c` invalidates the preceding byte to retire the old exit. For a changed stop the probe removes translations overlapping the **new** four-byte stop instruction. For code publication the writer waits for all readers, updates both engines and invalidates translations overlapping the changed instruction. A generated-edge hook counts 15 interior translations on a cold 16-block chain, zero on the targeted revisit and 15 on a whole-page revisit. The count excludes the exit block.
+
+### Before iOS scheduler integration
+
+The tests exercise the CPU portion of `engines/ios/unicorn.cpp` context handoff in isolation. They use real Unicorn CPU snapshots and a test recovery callback for the synchronization check in `Engine::resume`. The production scheduler and its ready queue remain unchanged.
+
+- Park one CPU inside a guest instruction and verify another reader or disjoint writer can finish. Probe conflicting locks directly without sleep-based assertions.
+- Verify disjoint exclusive updates, same-address races, restored-value writes, spanning stores, host copies, and recovery after an unmapped read.
+- Check duplicate ownership rejection, same-lane and cross-lane restores, TLS, SP, flags, SIMD state, resume PC and exclusive retry after a switch. A changed synchronization generation invokes the recovery callback.
+- Alternate shortened and extended straight-line slices on both engines and replace an interior instruction. Check the resulting PC and register value.
+
+Before live use, coordinate the actual ready queue, work budgets, pending syscall results, IPC and VM mapping lifetimes. Account for aliases and every host writer. Validate restartable ranges with the real process callback and guarantee forward progress for unsupported exclusive sequences. The experiment assumes an idle destination CPU, known terminating code, one mapped data page and no asynchronous remapping.
+
+### Granularity measurements
+
+After building, run each CPU pair in its own comparison. Save the CSVs before repeating with the same output path.
+
+```powershell
+./iNT/.venv/Scripts/python.exe ./iNT/tools/experiments/p2/compare.py ./iNT/build/p2 --granularity-only --cores 2 6 --groups 12
+```
+
+Both arms use both workers. Readers compare page-exclusive locking against shared reads of the same address. Writers compare page-exclusive locking against stores to distinct stripes. Boundary compares whole-page retirement against targeted retirement for a 16-block loop interrupted by a separate load. Adjacent repeats the comparison for a single loop block that ends at the stop address and must already be retired by Unicorn. The A/A control uses the reference policy twice. Each row pools two runs of 12 groups using the paired method above. The second run includes additional untimed handoff and host-write checks.
+
+| Workload | Archive | CPUs | Median wall reduction | A/A absolute P90 | Faster |
+|---|---|---|---:|---:|---:|
+| readers | baseline | 2, 6 | 48.26% | 5.95% | 24/24 |
+| readers | baseline | 4, 8 | 48.04% | 4.91% | 24/24 |
+| readers | candidate | 2, 6 | 47.34% | 5.85% | 24/24 |
+| readers | candidate | 4, 8 | 48.15% | 6.85% | 24/24 |
+| writers | baseline | 2, 6 | 48.41% | 6.11% | 24/24 |
+| writers | baseline | 4, 8 | 49.23% | 6.67% | 24/24 |
+| writers | candidate | 2, 6 | 49.99% | 7.81% | 24/24 |
+| writers | candidate | 4, 8 | 46.44% | 6.52% | 24/24 |
+| boundary | baseline | 2, 6 | 37.28% | 26.37% | 24/24 |
+| boundary | baseline | 4, 8 | 40.73% | 25.97% | 24/24 |
+| boundary | candidate | 2, 6 | 37.35% | 23.55% | 24/24 |
+| boundary | candidate | 4, 8 | 39.34% | 31.32% | 24/24 |
+| adjacent | baseline | 2, 6 | 3.38% | 27.39% | 15/24 |
+| adjacent | baseline | 4, 8 | 1.92% | 25.49% | 15/24 |
+| adjacent | candidate | 2, 6 | 4.15% | 18.60% | 16/24 |
+| adjacent | candidate | 4, 8 | -1.96% | 22.00% | 11/24 |
+
+The concurrent reader and disjoint writer reductions were well above local control variation. The chain also reduced translation work in the deterministic edge check. Timing was noisier for short dispatches. The adjacent case stayed within control variation and showed no reliable gain. These measurements do not establish a game frame rate or rank the two archives.
