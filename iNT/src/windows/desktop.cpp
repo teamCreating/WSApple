@@ -266,6 +266,7 @@ struct Desktop {
     std::optional<PointerPosition> listStart;
     ComposedPan composedPan;
     bool layerServer = false, asyncList = false, coveredMove = false;
+    BOOL animateDrag = TRUE;
     int shift = 0;
     struct WheelMotion {
         int from;
@@ -289,9 +290,10 @@ struct Desktop {
         // A visible retained tree needs only a transform transaction. Do
         // not wait for low-priority WM_PAINT behind a stream of moves or
         // clear the underlying HWND on every pointer sample.
-        if (input && layerServer && composition.canAnimateList(image, shift) &&
-            composition.paint(window, viewport(), image, shift, trace, animationMs, coveredMove)) {
-            composedPan.painted(currentPress, image, shift, coveredMove);
+        if (input && composition.canAnimateList(image, shift) &&
+            composition.paint(window, viewport(), image, shift, trace, animationMs, coveredMove && animateDrag)) {
+            if (asyncList) composedPan.painted(currentPress, image, shift,
+                coveredMove && (!layerServer || composition.listAttached()));
             tracePreview();
             return;
         }
@@ -393,8 +395,10 @@ struct Desktop {
             ++currentPress;
             endPreview();
             float y = point.y * image.height;
-            if (y >= list.top && y < list.bottom && point.x > .08f && point.x < .92f)
+            if (y >= list.top && y < list.bottom && point.x > .08f && point.x < .92f) {
                 listStart = point;
+                if (composition.enabled) SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &animateDrag, 0);
+            }
             return;
         }
         if (!listStart) return;
@@ -404,8 +408,8 @@ struct Desktop {
         int limit = int(list.bottom - list.top) / 12;
         int delta = std::clamp(dy, -std::min(limit, int(list.up)), std::min(limit, int(list.down)));
         if (std::abs(dy) < 10) delta = 0;
+        coveredMove = phase == IUWP_POINTER_MOVE && delta && delta == dy;
         if (asyncList) {
-            coveredMove = phase == IUWP_POINTER_MOVE && delta && delta == dy;
             if (!coveredMove) composedPan.reset();
             else if (shift == delta && !composedPan.frameFor(currentPress))
                 InvalidateRect(window, nullptr, FALSE);
@@ -632,7 +636,7 @@ struct Desktop {
         BOOL animate = TRUE;
         SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &animate, 0);
         int destination = int(std::lround(target));
-        if (animate && destination != shift && layerServer && composition.canAnimateList(image, destination)) {
+        if (animate && destination != shift && composition.canAnimateList(image, destination)) {
             setShift(destination, true, 150);
         } else if (animate && std::abs(target - shift) >= 3) {
             if (!wheelTimer) wheelTimer = CreateWaitableTimerExW(nullptr, nullptr,

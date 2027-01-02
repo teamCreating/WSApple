@@ -29,12 +29,18 @@ class CompositionLayers {
         TextureScroll copy{};
     };
     std::array<Layer, IUWP_MAX_LAYERS> layers;
+    struct ListMotion {
+        ComPtr<IDCompositionTranslateTransform> translation;
+        int shift = 0;
+        LARGE_INTEGER start{};
+        double seconds = 0, delta = 0;
+    };
     struct ScrollGeometry {
-        int top = 0, bottom = 0, shift = 0, edgeSource = 0;
+        int top = 0, bottom = 0, above = 0;
         bool operator==(const ScrollGeometry&) const = default;
     };
-    struct ScrollVisuals {
-        ComPtr<IDCompositionVisual> top, bottom, list, exposed;
+    struct ScrollVisuals : ListMotion {
+        ComPtr<IDCompositionVisual> top, bottom, clip, content, list, above, below;
         ComPtr<IDCompositionSurface> edges;
         ScrollGeometry geometry;
         uint32_t rows = 0;
@@ -44,15 +50,11 @@ class CompositionLayers {
         uint32_t top = 0, bottom = 0, above = 0, rows = 0;
         bool operator==(const ListBounds&) const = default;
     };
-    struct RetainedList {
+    struct RetainedList : ListMotion {
         ComPtr<IDCompositionVisual> header, footer, clip, content;
-        ComPtr<IDCompositionTranslateTransform> translation;
         ComPtr<IDCompositionSurface> texture;
         ListBounds bounds;
         bool dirty = true;
-        int shift = 0;
-        LARGE_INTEGER start{};
-        double seconds = 0, delta = 0;
     } list;
     uint32_t width = 0, height = 0, count = 0;
     RECT viewport{};
@@ -258,33 +260,33 @@ class CompositionLayers {
     // Resample fine drag steps on the compositor clock. Large steps and the
     // initial drag threshold still track the pointer immediately. Wheel
     // curves decelerate, with enough final velocity to avoid a rounded stall.
-    bool animateList(int targetShift, unsigned ms, bool drag) {
+    bool animateList(ListMotion& motion, int origin, int targetShift, unsigned ms, bool drag) {
         LARGE_INTEGER now{}, frequency{};
         if (!QueryPerformanceFrequency(&frequency) || !QueryPerformanceCounter(&now)) return false;
-        double from = list.shift;
-        if (list.seconds > 0) {
-            double elapsed = double(now.QuadPart - list.start.QuadPart) / frequency.QuadPart;
-            double left = std::clamp(1. - elapsed / list.seconds, 0., 1.);
+        double from = motion.shift;
+        if (motion.seconds > 0) {
+            double elapsed = double(now.QuadPart - motion.start.QuadPart) / frequency.QuadPart;
+            double left = std::clamp(1. - elapsed / motion.seconds, 0., 1.);
             // Preserve a fine drag's sampled turning point. Interpolating
             // back to the same subpixel before reaching it loses the turn.
             // Wheels and long movements must stay continuous on retarget.
-            bool turn = drag && std::abs(list.delta) <= 3. && (targetShift - list.shift) * list.delta > 0.;
-            if (!turn) from += list.delta * left * (.5 + .5 * left);
+            bool turn = drag && std::abs(motion.delta) <= 3. && (targetShift - motion.shift) * motion.delta > 0.;
+            if (!turn) from += motion.delta * left * (.5 + .5 * left);
         }
         if (drag ? std::abs(from - targetShift) > 3. : std::abs(from - targetShift) < 3.) return false;
         const double span = ms / 1000.;
         const double delta = from - targetShift;
-        const float end = float(int(list.bounds.top) - int(list.bounds.above) + targetShift);
+        const float end = float(origin + targetShift);
         ComPtr<IDCompositionAnimation> curve;
         if (FAILED(device->CreateAnimation(curve.GetAddressOf())) ||
             FAILED(curve->SetAbsoluteBeginTime(now)) ||
             FAILED(curve->AddCubic(0, float(end + delta), float(-1.5 * delta / span),
                                    float(.5 * delta / (span * span)), 0)) ||
             FAILED(curve->End(span, end)) ||
-            FAILED(list.translation->SetOffsetY(curve.Get()))) return false;
-        list.start = now;
-        list.seconds = span;
-        list.delta = delta;
+            FAILED(motion.translation->SetOffsetY(curve.Get()))) return false;
+        motion.start = now;
+        motion.seconds = span;
+        motion.delta = delta;
         return true;
     }
 
@@ -329,7 +331,7 @@ class CompositionLayers {
         // Cover two refresh intervals at 60 Hz. Integer pointer coordinates
         // can produce alternating short and long intervals at uniform speed.
         if (drag && list.shift && shift) ms = 34;
-        if (rebase || !ms || !animateList(shift, ms, drag)) {
+        if (rebase || !ms || !animateList(list, int(area.top) - int(area.above), shift, ms, drag)) {
             list.seconds = 0;
             ms = 0;
             if (FAILED(list.translation->SetOffsetY(float(int(area.top) - int(area.above) + shift)))) return false;
@@ -339,50 +341,78 @@ class CompositionLayers {
         return true;
     }
 
-    bool setScroll(const Frame& frame, int shift, Frame::EdgeBand band, bool& changed) {
+    // Ordinary UIKit snapshots carry two narrow bands, not a duplicate
+    // full list. Keep the visible rows on the original window surface and
+    // move all three slices under a fixed viewport with one transform.
+    bool setScroll(const Frame& frame, int shift, unsigned& ms, bool drag, bool& changed) {
         auto& layer = layers[0];
         if (!scroll.top) {
             for (auto** visual : {scroll.top.GetAddressOf(), scroll.bottom.GetAddressOf(),
-                                  scroll.list.GetAddressOf(), scroll.exposed.GetAddressOf()})
+                                  scroll.clip.GetAddressOf(), scroll.content.GetAddressOf(),
+                                  scroll.list.GetAddressOf(), scroll.above.GetAddressOf(),
+                                  scroll.below.GetAddressOf()})
                 if (FAILED(device->CreateVisual(visual))) return false;
+            if (FAILED(device->CreateTranslateTransform(scroll.translation.GetAddressOf())) ||
+                FAILED(scroll.content->SetTransform(scroll.translation.Get())) ||
+                FAILED(scroll.clip->AddVisual(scroll.content.Get(), TRUE, nullptr))) return false;
+            for (auto* visual : {scroll.above.Get(), scroll.list.Get(), scroll.below.Get()})
+                if (FAILED(scroll.content->AddVisual(visual, TRUE, nullptr))) return false;
         }
-        bool newEdges = false;
         const uint32_t rows = uint32_t(frame.edges.size() / (size_t(width) * 4));
-        if (rows != scroll.rows) {
+        const bool newEdges = rows != scroll.rows;
+        if (newEdges) {
             scroll.edges.Reset();
             if (FAILED(device->CreateSurface(width, rows, DXGI_FORMAT_B8G8R8A8_UNORM,
                        DXGI_ALPHA_MODE_PREMULTIPLIED, scroll.edges.GetAddressOf()))) return false;
             scroll.rows = rows;
-            scroll.dirty = newEdges = true;
+            scroll.dirty = true;
         }
+        const int above = frame.recoveredRows ? std::max(0, frame.recoveredRows)
+                                              : int(iuwp_edge_rows(frame.list, height, 1));
+        ScrollGeometry geometry{int(frame.list.top), int(frame.list.bottom), above};
+        const bool layout = newEdges || !scroll.attached || geometry != scroll.geometry;
+        const bool rebase = scroll.attached && (layout || scroll.dirty || !visible || changed);
         if (scroll.dirty) {
             if (!upload(scroll.edges.Get(), {0, 0, width, rows}, frame.edges.data())) return false;
             scroll.dirty = false;
             changed = true;
         }
-        // The offsets transform the clips as well as their textures.
-        // In source coordinates the visible band and the newly exposed
-        // rows tile the list exactly. Static chrome stays on the original
-        // surface, with no duplicate base pixels underneath the band.
-        ScrollGeometry geometry{int(frame.list.top), int(frame.list.bottom), shift, band.source};
-        if (newEdges || !scroll.attached || geometry != scroll.geometry) {
-            int start = geometry.top + std::max(0, -shift);
-            int end = geometry.bottom - std::max(0, shift);
-            if (!clip(scroll.top.Get(), layer.surface.Get(), 0, geometry.top) ||
+        if (layout) {
+            // Clips use source coordinates. The packed lower band starts
+            // at 'above', while the first visible row stays at 'top'.
+            if (above > int(rows) ||
+                !clip(scroll.top.Get(), layer.surface.Get(), 0, geometry.top) ||
                 !clip(scroll.bottom.Get(), layer.surface.Get(), geometry.bottom, int(height)) ||
-                !clip(scroll.list.Get(), layer.surface.Get(), start, end) ||
-                !clip(scroll.exposed.Get(), scroll.edges.Get(), band.source, band.source + band.rows) ||
-                FAILED(scroll.list->SetOffsetY(float(shift))) ||
-                FAILED(scroll.exposed->SetOffsetY(float(band.destination - band.source)))) return false;
+                !clip(scroll.list.Get(), layer.surface.Get(), geometry.top, geometry.bottom) ||
+                !clip(scroll.above.Get(), scroll.edges.Get(), 0, above) ||
+                !clip(scroll.below.Get(), scroll.edges.Get(), above, int(rows)) ||
+                FAILED(scroll.above->SetOffsetY(float(geometry.top - above))) ||
+                FAILED(scroll.below->SetOffsetY(float(geometry.bottom - above))) ||
+                FAILED(scroll.clip->SetClip(D2D_RECT_F{0, float(geometry.top), float(width),
+                                                       float(geometry.bottom)}))) return false;
             scroll.geometry = geometry;
             changed = true;
         }
         if (!scroll.attached) {
             if (FAILED(layer.visual->SetContent(nullptr))) return false;
-            for (auto* visual : {scroll.top.Get(), scroll.bottom.Get(), scroll.list.Get(), scroll.exposed.Get()})
+            for (auto* visual : {scroll.top.Get(), scroll.bottom.Get(), scroll.clip.Get()})
                 if (FAILED(layer.visual->AddVisual(visual, TRUE, nullptr))) return false;
             scroll.attached = true;
+            scroll.shift = 0;
+            scroll.seconds = 0;
         }
+        if (!rebase && shift == scroll.shift) {
+            ms = 0;
+            return true;
+        }
+        if (drag && scroll.shift) ms = 34;
+        if (rebase || !ms || !animateList(scroll, 0, shift, ms, drag)) {
+            ms = 0;
+            scroll.seconds = 0;
+            if (FAILED(scroll.translation->SetOffsetY(float(shift)))) return false;
+        }
+        scroll.shift = shift;
+        changed = true;
         return true;
     }
 
@@ -410,7 +440,12 @@ public:
     }
     bool listAttached() const { return enabled && visible && list.texture; }
     bool canAnimateList(const Frame& frame, int targetShift) const {
-        return listAttached() && !list.dirty && list.bounds == listBounds(frame, targetShift);
+        if (listAttached()) return !list.dirty && list.bounds == listBounds(frame, targetShift);
+        // Without a standalone subtree only animate when every exposed
+        // row exists. Partial recovery stays on the bitmap preview path.
+        return enabled && visible && frame.width == width && frame.height == height &&
+               !frame.sharedTexture && frame.listTexture.empty() && !frame.recoveredRows &&
+               targetShift && frame.edgeBand(targetShift).rows == std::abs(targetShift);
     }
     size_t uploadBytes() const { return uploaded; }
     bool committedFrame() const { return committed; }
@@ -583,7 +618,7 @@ public:
         const size_t beforeList = uploaded;
         if (area.rows) {
             if (!setList(frame, area, shift, animationMs, drag, changed)) return fail("update retained list", trace);
-        } else if (shift && !setScroll(frame, shift, band, changed)) {
+        } else if (shift && !setScroll(frame, shift, animationMs, drag, changed)) {
             return fail("update scroll visuals", trace);
         }
         if (!EqualRect(&bounds, &viewport)) {
@@ -603,6 +638,9 @@ public:
         if (trace && changed && area.rows)
             std::fprintf(stderr, "desktop DirectComposition list frame=%u shift=%d rows=%u animation_ms=%u list_upload=%zu upload=%zu\n",
                          frame.retainedFrame, shift, area.rows, animationMs, uploaded - beforeList, uploaded);
+        if (trace && changed && scroll.attached)
+            std::fprintf(stderr, "desktop DirectComposition bands shift=%d animation_ms=%u upload=%zu\n",
+                         shift, animationMs, uploaded);
         if (trace && copied.last)
             std::fprintf(stderr, "desktop DirectComposition retained scroll rows=%u shift=%d upload=%zu\n",
                          copied.last - copied.first, int(copied.first) - int(copied.source), uploaded);

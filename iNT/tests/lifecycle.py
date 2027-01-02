@@ -430,6 +430,32 @@ class Lifecycle(unittest.TestCase):
     def test_direct_composition_list_preview(self):
         self.list_preview(True)
 
+    def test_direct_composition_band_wheel(self):
+        animate, lines = wt.BOOL(), wt.UINT()
+        self.assertTrue(user.SystemParametersInfoW(0x1042, 0, ct.byref(animate), 0))
+        self.assertTrue(user.SystemParametersInfoW(0x68, 0, ct.byref(lines), 0))
+        if not animate.value or not lines.value:
+            self.skipTest("Client animations or wheel scrolling disabled")
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        data = root / "data"
+        data.mkdir()
+        cmd = [args.host, "--window", "--trace", "--display", "320x480", "--sysroot", args.sysroot,
+               "--home", data, "--bundle-id", "org.ioswine.fixture.present", "--uikit-runtime", BUILD / "Runtime",
+               "--guest-env", "IUWP_DIRECT_COMPOSITION=1", BUILD / "present", "viewport",
+               # Keep the runtime's default keyboard arguments after the fixture selector.
+               "-_UIRemoteKeyboardsEnabled", "NO"]
+        with desktop_window(cmd, root) as app:
+            output = root / "stderr.log"
+            app.wait(lambda: b"desktop paint " in output.read_bytes(), "initial list paint", 15)
+            if b"backend=dcomp" not in output.read_bytes():
+                self.skipTest("DirectComposition hardware is unavailable")
+            app.wheel(-240)
+            app.wait(lambda: b"bands shift=-24 animation_ms=150 upload=53760" in output.read_bytes(),
+                     "wheel moves the list and its packed edges together", 5)
+            app.wheel(480)
+            app.wait(lambda: b"bands shift=18 animation_ms=150 upload=0" in output.read_bytes(),
+                     "reversing reuses the same surfaces", 5)
+
     def test_layer_server_list_preview(self):
         self.list_preview(True, subtree=True)
 
@@ -484,6 +510,12 @@ class Lifecycle(unittest.TestCase):
                 app.wait(lambda: list_commits(-24), "negative subtree shift without upload", 5)
             elif composition:
                 app.wait(lambda: preview(-24, 53760), "negative preview and edge texture upload", 5)
+                animate = wt.BOOL()
+                self.assertTrue(user.SystemParametersInfoW(0x1042, 0, ct.byref(animate), 0))
+                ms = 34 if animate.value else 0
+                app.post(0x200, 1, app.point(.5, .7 - 22 / 480))
+                pattern = rb"bands shift=-2[123] animation_ms=%d upload=0" % ms
+                app.wait(lambda: re.search(pattern, output.read_bytes()), "small retained drag step", 5)
             # Reverse while still held. The top strip blends over white.
             app.post(0x200, 1, app.point(.5, .8))
             app.wait(lambda: red(266), "reverse preview", 5)
