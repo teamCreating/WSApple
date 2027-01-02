@@ -8,6 +8,7 @@ extern uint32_t *iuwp_attach_budget(uc_engine *, uint32_t, uint64_t, uint64_t, b
 extern void iuwp_rearm_write(uc_engine *, uint64_t, uint64_t);
 extern void iuwp_enable_identity_ram(uc_engine *);
 extern uc_err iuwp_paged_unmap(uc_engine *, uint64_t, uint64_t);
+extern uc_err iuwp_paged_protect(uc_engine *, uint64_t, uint64_t, uint32_t);
 
 enum { CODE = 0x100000, DATA = 0x200000, PAGE = 16384, PAGES = 1024 };
 
@@ -176,6 +177,33 @@ static void verify_identity_data(void) {
     check(iuwp_paged_unmap(uc, SCRATCH, PAGE));
     check(load(uc, tagged + PAGE, 0));
     check(iuwp_paged_unmap(uc, SCRATCH + PAGE, PAGE));
+    /* A 128 KiB allocation must not evict adjacent data. Both the
+     * ordinary and tagged translations must lose write permission. */
+    check(load(uc, DATA, 0)); /* Refill after the split above. */
+    before = fills;
+    check(uc_mem_map(uc, SCRATCH, 8 * PAGE, rw));
+    check(load(uc, DATA, 0));
+    if (fills != before) exit(24);
+    check(store(uc, tagged, 11));
+    check(store(uc, SCRATCH, 12));
+    check(store(uc, tagged + 7 * PAGE, 13));
+    check(iuwp_paged_protect(uc, SCRATCH, 8 * PAGE, UC_PROT_READ));
+    before = fills;
+    check(load(uc, DATA, 0));
+    if (fills != before) exit(25);
+    if (store(uc, tagged, 14) != UC_ERR_WRITE_PROT ||
+        store(uc, SCRATCH, 15) != UC_ERR_WRITE_PROT ||
+        store(uc, tagged + 7 * PAGE, 16) != UC_ERR_WRITE_PROT) exit(26);
+    check(load(uc, SCRATCH, 12));
+    check(load(uc, tagged + 7 * PAGE, 13));
+    check(iuwp_paged_protect(uc, SCRATCH, 8 * PAGE, rw));
+    check(store(uc, tagged + 7 * PAGE, 17));
+    check(load(uc, SCRATCH + 7 * PAGE, 17));
+    before = fills;
+    check(iuwp_paged_unmap(uc, SCRATCH, 8 * PAGE));
+    check(load(uc, DATA, 0));
+    if (fills != before) exit(27);
+    if (load(uc, tagged + 7 * PAGE, 17) != UC_ERR_READ_UNMAPPED) exit(28);
     /* Non-identity data lives in the dyld interval. Its virtual index is
      * different from the physical page being retired. */
     check(uc_mem_map(uc, CACHE + PAGE, PAGE, rw));

@@ -6240,3 +6240,9 @@ Check the queue at 60 Hz in interactive mode while limiting scene and responder 
 Use the window, context, dimensions and QuartzCore commit ID to skip unchanged expensive single-window idle paints. Keep the activation follow-up, explicit input, graph updates and motion on the regular path. Missing counters fall back to drawing and a periodic refresh still covers external surfaces.
 
 Rebuilt the guest bridges. The WinUI 3 launch displayed Musiver's complete welcome screen with the Vulkan bridge and DirectComposition loaded. The ignored local Musiver shortcut now requests the WinUI host and no longer forces software mode. No additional page benchmarks were run.
+
+## 2027-01-02 15:26:03 +08:00 — Retain hot framework translations across ordinary heap mappings
+
+The existing Musiver service trace contains repeated eight-page VM allocations as well as larger buffers. The x64 virtual TLB discarded unrelated entries for any mapping above two pages and for every protection change. Invalidate only the relevant identity RAM entries for aligned data mappings up to a quarter of the active table, capped at 256 guest pages. Apply the same rule to whole-region data protection changes, checking both old and new rights. Retain the full flush for executable transitions, splits, dyld slots, table growth and other unsupported cases.
+
+Built the pinned Unicorn library and x64 host. The shared TLB fixture passed including 128 KiB map, write revocation through plain and tagged aliases, permission restoration, unmap, and unrelated page retention. Relaunched Musiver from the WinUI app library with Metal enabled and diagnostic logging disabled in the isolated local profile. No fresh timing run.

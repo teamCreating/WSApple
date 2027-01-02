@@ -20,6 +20,7 @@ extern "C" void iuwp_rearm_write(uc_engine*, uint64_t, uint64_t);
 extern "C" int32_t iuwp_svc_registers(uc_engine*, uint64_t[8]);
 extern "C" void iuwp_enable_identity_ram(uc_engine*);
 extern "C" uc_err iuwp_paged_unmap(uc_engine*, uint64_t, uint64_t);
+extern "C" uc_err iuwp_paged_protect(uc_engine*, uint64_t, uint64_t, uint32_t);
 extern "C" size_t iuwp_native_bytes();
 extern "C" void iuwp_native_attach(uc_engine*, const void*, void*, uint64_t[2]);
 extern "C" void iuwp_native_peers(uc_engine*, const void*, const void*, uint64_t[2]);
@@ -1233,7 +1234,12 @@ public:
                     check(uc_ctl_remove_cache(uc, p, p + kPage));
                 }
             }
-        } else check(uc_mem_protect(uc, base, length, prot));
+        } else {
+#if defined(__x86_64__) || defined(_M_X64)
+            if (cache) return check(iuwp_paged_protect(uc, base, length, prot));
+#endif
+            check(uc_mem_protect(uc, base, length, prot));
+        }
         if (cache) check(uc_ctl_flush_tlb(uc));
     }
     void read(uint64_t base, void* data, size_t length) override {

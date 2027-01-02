@@ -8,7 +8,7 @@
      uint64_t *iuwp_translation_stats; /* nanoseconds, completed, unwound */
 --- a/qemu/accel/tcg/cputlb.c
 +++ b/qemu/accel/tcg/cputlb.c
-@@ -408,2 +408,47 @@
+@@ -408,2 +408,51 @@
 +/* The iOS runner maps only RAM, with the dyld physical slots confined
 + * to the cache range. Outside it, data addresses are identity mapped
 + * after stripping the top byte. All TBI0 aliases share one main slot,
@@ -18,7 +18,8 @@
 +{
 +    if (!uc->iuwp_identity_ram || !uc->iuwp_local_stop || uc->snapshot_level ||
 +        TARGET_PAGE_BITS != 14 || uc->iuwp_cache_base >= uc->iuwp_cache_end ||
-+        (perms & UC_PROT_EXEC) || !size || size > 2 * TARGET_PAGE_SIZE ||
++        (perms & UC_PROT_EXEC) || !size || size > 256 * TARGET_PAGE_SIZE ||
++        ((start | size) & (TARGET_PAGE_SIZE - 1)) ||
 +        start >= (UINT64_C(1) << 55) || start + size > (UINT64_C(1) << 55) ||
 +        (start < uc->iuwp_cache_end && start + size > uc->iuwp_cache_base)) {
 +        return false;
@@ -29,7 +30,10 @@
 +        CPUTLBDesc *desc = &env_tlb(env)->d[idx];
 +        /* Preserve normal growth for busy tables and the large-page path. */
 +        size_t slots = tlb_n_entries(&env_tlb(env)->f[TLB_FAST_IDX(idx)]);
-+        if (desc->large_page_addr != (target_ulong)-1 ||
++        /* Keep hot framework pages across heap and bitmap allocations.
++         * Limit the walk to a quarter of the active direct-mapped table. */
++        if (size / TARGET_PAGE_SIZE > slots / 4 ||
++            desc->large_page_addr != (target_ulong)-1 ||
 +            (slots < 4096 && desc->n_used_entries >= 128) ||
 +            (slots < 16384 && desc->n_used_entries >= 1024)) {
 +            return false;
@@ -58,7 +62,7 @@
   * Forget writable translations of one anonymous guest page. All TBI0
 --- a/qemu/softmmu/memory.c
 +++ b/qemu/softmmu/memory.c
-@@ -44,2 +44,27 @@
+@@ -44,2 +44,40 @@
 +bool iuwp_flush_identity_data(struct uc_struct *, uint64_t, uint64_t, uint32_t);
 +
 +void iuwp_enable_identity_ram(struct uc_struct *uc)
@@ -68,20 +72,33 @@
 +
 +/* Called only on the initialized, paused iOS virtual-TLB engine. A split
 + * can move both surviving halves of the RAMBlock. Only target a whole
-+ * data allocation. Always let Unicorn retire code and remove the mapping. */
-+uc_err iuwp_paged_unmap(struct uc_struct *uc, uint64_t start, uint64_t size)
++ * data allocation. Let Unicorn apply the change and retire code. */
++static uc_err iuwp_update_data(struct uc_struct *uc, uint64_t start,
++                               uint64_t size, bool remove, uint32_t perms)
 +{
 +    MemoryRegion *mr = uc->memory_mapping(uc, start);
 +    bool scoped = mr && mr->ram && mr->addr == start &&
 +                  int128_get64(mr->size) == size &&
-+                  iuwp_flush_identity_data(uc, start, size, mr->perms);
++                  iuwp_flush_identity_data(uc, start, size, mr->perms | perms);
 +    uc->iuwp_scoped_ram_update = scoped;
-+    uc_err result = uc_mem_unmap(uc, start, size);
++    uc_err result = remove ? uc_mem_unmap(uc, start, size)
++                           : uc_mem_protect(uc, start, size, perms);
 +    uc->iuwp_scoped_ram_update = false;
 +    if (!scoped && result == UC_ERR_OK) {
 +        return uc_ctl_flush_tlb(uc);
 +    }
 +    return result;
++}
++
++uc_err iuwp_paged_unmap(struct uc_struct *uc, uint64_t start, uint64_t size)
++{
++    return iuwp_update_data(uc, start, size, true, 0);
++}
++
++uc_err iuwp_paged_protect(struct uc_struct *uc, uint64_t start, uint64_t size,
++                          uint32_t perms)
++{
++    return iuwp_update_data(uc, start, size, false, perms);
 +}
 +
  // Unicorn engine
