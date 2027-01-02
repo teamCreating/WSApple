@@ -87,6 +87,7 @@ struct Desktop {
     ATOM registration = 0;
     DPI_AWARENESS_CONTEXT previousDpi = nullptr;
     HANDLE changed = nullptr;
+    InputWake inputWake;
     HANDLE wheelTimer = nullptr;
     bool wheelArmed = false, wheelFallback = false, frameTiming = false;
     bool wasMinimized = false;
@@ -153,6 +154,7 @@ struct Desktop {
         if (registration) UnregisterClassW(className, instance);
         if (wheelTimer) CloseHandle(wheelTimer);
         if (changed) CloseHandle(changed);
+        if (inputWake.event) CloseHandle(inputWake.event);
         if (previousDpi) SetThreadDpiAwarenessContext(previousDpi);
         if (owner) {
             ReleaseMutex(owner);
@@ -1243,6 +1245,15 @@ struct Desktop {
         usesUIKit = !paths.runtime.empty();
         localPasteboard = usesUIKit && (paths.localPasteboard || paths.isolatedPasteboard);
         if (usesUIKit) paths.visibility = &scene;
+        if (usesUIKit && !boot && !paths.systemMode()) {
+            inputWake.event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+            if (inputWake.event) {
+                paths.inputWake = &inputWake;
+                pointers.wakeOnInput([this] {
+                    if (!inputWake.pending.exchange(true)) SetEvent(inputWake.event);
+                });
+            }
+        }
         paths.cancelled = [this] { return closing && GetTickCount64() >= closeDeadline; };
         if (boot) paths.bootMinimized = [this] { return bootMinimized.load(); };
         paths.interactive = true;

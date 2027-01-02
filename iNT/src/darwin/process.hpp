@@ -4919,6 +4919,7 @@ public:
             Workqueue::IdleWait wait;
             wait.include(wakeTimer.get());
             if (message) wait.include(message);
+            if (auto input = ports.inputEvent()) wait.include(input);
             const auto firstPeer = wait.count;
             auto dueAt = wake;
             if (beforeWorkTimers > wake && ports.idleBootWorker()) {
@@ -4939,16 +4940,21 @@ public:
                 if (result < WAIT_OBJECT_0 + wait.count) {
                     if (requested) *requested = dueAt;
                     if (result >= WAIT_OBJECT_0 + firstPeer) work.peerSignalled(wait.handles[result - WAIT_OBJECT_0]);
-                    else if (result == WAIT_OBJECT_0 + 1) ports.messageSignalled();
+                    else if (message && result == WAIT_OBJECT_0 + 1) ports.messageSignalled();
                     return;
                 }
             }
         }
-        if (message) {
+        // Also service window input if high-resolution timers are absent
+        // or the current deadline could not be armed.
+        auto input = ports.inputEvent();
+        if (message || input) {
             auto remaining = ceil<milliseconds>(wake - steady_clock::now()).count();
             if (remaining <= 0) return;
-            auto result = WaitForSingleObject(message, DWORD(std::min<int64_t>(remaining, INFINITE - 1)));
-            if (result == WAIT_OBJECT_0) ports.messageSignalled();
+            HANDLE events[] = {message ? message : input, input};
+            auto result = WaitForMultipleObjects(message && input ? 2 : 1, events, FALSE,
+                                                  DWORD(std::min<int64_t>(remaining, INFINITE - 1)));
+            if (message && result == WAIT_OBJECT_0) ports.messageSignalled();
             else if (result == WAIT_FAILED) std::this_thread::sleep_until(wake);
         } else std::this_thread::sleep_until(wake);
     }
@@ -4959,6 +4965,7 @@ public:
         ports.blocking = locks.blocking = false;
         auto previousEntries = portHardLimit ? ports.ipcEntries(portHardLimit) : 0;
         ports.fireTimers();
+        ports.pollInputWake();
         auto watchPointer = ports.pollDigitizer();
         auto next = ports.pollReceivers(*this, [&](size_t thread, uint32_t value) {
             notify(thread, std::exchange(threads[thread].bsdSemaphore, false)
@@ -5547,7 +5554,8 @@ public:
         }
         if (paths.npu) ports.enableNpu(paths.npu);
         ports.setDisplay(paths.display, paths.bundleIdentifier, paths.present, paths.pollPointer, paths.pollInput,
-                         paths.pickDocument, paths.visibility, paths.inputWaiting);
+                         paths.pickDocument, paths.visibility, paths.inputWaiting,
+                         paths.systemMode() ? nullptr : paths.inputWake);
         if (!paths.systemMode() && ports.kernel.presentPort) {
             ports.kernel.playAudio = paths.playAudio;
             ports.kernel.clearTexture = paths.clearTexture;

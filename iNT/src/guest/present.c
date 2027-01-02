@@ -67,6 +67,7 @@ typedef union {
     TextRequest text;
     DocumentRequest document;
     WordReply word;
+    struct { Header header; uint32_t ndr[2], port; } watch;
     CaretRequest caret;
     AudioRequest audio;
     ClearRequest clear;
@@ -255,6 +256,14 @@ int iuwp_poll_pointer(IuwpPointer *event) {
     if (!valid_pointer(value)) return -1;
     *event = value;
     return 1;
+}
+
+int iuwp_watch_input(uint32_t port) {
+    Message message;
+    message.watch.ndr[0] = 0;
+    message.watch.ndr[1] = 1;
+    message.watch.port = port;
+    return exchange(&message, IUWP_WATCH_INPUT, sizeof(message.watch), sizeof(Reply));
 }
 
 int iuwp_poll_input(IuwpInput *event) {

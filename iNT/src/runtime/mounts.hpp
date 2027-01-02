@@ -193,6 +193,7 @@ struct Mounts {
     PollPointer pollPointer;
     PollInput pollInput;
     std::function<bool(bool wheelOnly)> inputWaiting;
+    InputWake* inputWake = nullptr;
     PickDocument pickDocument;
     std::vector<std::string> environment;
     std::vector<std::string> systemEnvironment;

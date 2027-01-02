@@ -401,6 +401,8 @@ class Ports {
     }
     std::map<uint32_t, KernelMessages::IOObject> ioObjects;
     IODigitizerClient digitizer, powerButton;
+    InputWake* inputWake = nullptr;
+    uint32_t inputTarget = 0;
     IOSurfaceStore surfaces;
     std::deque<SemaphoreWait> semaphoreWaiters;
     uint32_t threadName = 0, restrictedName = 0, queuedTaskNames = 0;
@@ -1301,6 +1303,7 @@ class Ports {
             if (node == &*it) node = nullptr;
             auto detached = ports.extract(it);
             auto dying = detached.key();
+            if (inputTarget == dying) inputTarget = 0;
             if (digitizer.wake == dying) digitizer.unsubscribe([](uint32_t) {});
             if (powerButton.wake == dying) powerButton.unsubscribe([](uint32_t) {});
             if (kernel.bootstrapPort == dying) kernel.bootstrapPort = 0;
@@ -2705,6 +2708,25 @@ public:
     HANDLE messageEvent() const {
         return sessionPoll == Clock::time_point::max() ? nullptr : session.wakeEvent();
     }
+    HANDLE inputEvent() const { return inputTarget ? inputWake->event : nullptr; }
+    void pollInputWake() {
+        if (!inputTarget || !inputWake->pending.load()) return;
+        if (!canReceive(inputTarget) || ports.at(inputTarget).shared) {
+            inputTarget = 0;
+            return;
+        }
+        auto& port = ports.at(inputTarget);
+        if (port.full() || queued + sizeof(Header) > maxQueuedBytes) return;
+        // Clear before reading the queue so a concurrent empty-to-ready
+        // transition cannot be lost. Polling may have drained it already.
+        inputWake->pending = false;
+        if (!kernel.inputWaiting(false)) return;
+        Header h{moveSend << 8, sizeof(Header), 0, inputTarget, 0, IUWP_INPUT_READY};
+        std::vector<uint8_t> bytes(sizeof h);
+        std::memcpy(bytes.data(), &h, sizeof h);
+        port.queue.push_back({std::move(bytes), {}});
+        queued += sizeof h;
+    }
     uint64_t bootRequests() const { return bootRequestCount; }
     uint64_t bootRpcActivity() const { return bootRequestCount + bootReplyCount; }
     void enableIdleBootPolling() { idleBootPolling = true; }
@@ -3431,7 +3453,8 @@ public:
     }
     void setDisplay(Display display, std::string_view bundle = {}, Present present = {},
                     PollPointer poll = {}, PollInput input = {}, PickDocument pick = {},
-                    SceneVisibility* visibility = nullptr, std::function<bool(bool wheelOnly)> waiting = {}) {
+                    SceneVisibility* visibility = nullptr, std::function<bool(bool wheelOnly)> waiting = {},
+                    InputWake* wake = nullptr) {
         kernel.display = display;
         if (display.available()) {
             // A display client can discover its process-local IOSurface root.
@@ -3447,6 +3470,16 @@ public:
                 kernel.pollPointer = std::move(poll);
                 kernel.pollInput = std::move(input);
                 kernel.inputWaiting = std::move(waiting);
+                if (wake && wake->event && kernel.inputWaiting && kernel.pollInput) {
+                    inputWake = wake;
+                    kernel.watchInput = [this](uint32_t port) {
+                        if (port && (!canReceive(port) || ports.at(port).shared ||
+                                     !ports.at(port).sends || ports.at(port).specialReply)) return false;
+                        inputTarget = port;
+                        if (port && kernel.inputWaiting(false)) inputWake->pending = true;
+                        return true;
+                    };
+                }
                 kernel.pickDocument = std::move(pick);
                 kernel.visibility = visibility;
                 kernel.presentPort = newName();

@@ -29,6 +29,8 @@
 #define IUWP_GPU_COMMAND 22u
 #define IUWP_PRESENT_METAL 23u
 #define IUWP_PRESENT_METAL_RESIDENT 24u
+#define IUWP_WATCH_INPUT 25u
+#define IUWP_INPUT_READY 26u
 #define IUWP_GPU_LIBRARY_LIMIT (16u * 1024u * 1024u)
 // IuwpDrawResident.b reserves bit 31 for intermediate encoders. With
 // target zero and no payload this flag finishes outstanding resident work.
@@ -187,6 +189,7 @@ int iuwp_stage_ime_caret(IuwpImeCaret caret);
 // Nonblocking. Returns 1 for an event, 0 for an empty queue, -1 on error.
 int iuwp_poll_pointer(IuwpPointer *event);
 int iuwp_poll_input(IuwpInput *event);
+int iuwp_watch_input(uint32_t port);
 // Same status without dequeuing an event or transferring any input data.
 int iuwp_input_waiting(void);
 int iuwp_wheel_waiting(void);

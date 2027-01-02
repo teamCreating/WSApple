@@ -614,6 +614,21 @@ class Lifecycle(unittest.TestCase):
             draws = [line for line in trace.splitlines() if line.startswith(b"desktop retained frame=")]
             self.assertTrue(any(line.endswith(b"changed=1") for line in draws), draws)
 
+    def test_input_wake(self):
+        """The host wake is a hint. The ordinary timer still delivers the tap once."""
+        root, _, cmd = self.installed("SceneLifecycleProbe", "320x480")
+        cmd[1:1] = ["--guest-env", "IUWP_FRAME_TIMING=1"]
+        with desktop_window(cmd, root) as app:
+            app.marker(b"input source installed")
+            app.marker(b"frame submitted")
+            app.marker(b"idle frame submitted")
+            app.click()
+            app.marker(b"pointer up")
+            app.marker(b"frame submitted")
+            output = app.close()
+        self.assertEqual(output.count("event=tap "), 1)
+        self.assertIn(b" input-ready", (root / "stderr.log").read_bytes())
+
     def test_queued_tap_timing(self):
         """Time guest input dequeue through submission, excluding host queue and scanout."""
         root, _, cmd = self.installed("SceneLifecycleProbe", "320x480")

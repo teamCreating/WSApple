@@ -138,6 +138,13 @@ using GpuScanout = std::function<bool(uint32_t, Frame&)>;
 using GpuCommand = std::function<uint32_t(uint32_t, uint32_t, uint32_t, std::span<const uint8_t>,
                                           uint32_t, uint32_t, std::span<uint8_t>)>;
 
+// Borrowed from the desktop while its guest is running. Only the guest
+// scheduler touches Mach queues. A host wake carries no input data.
+struct InputWake {
+    void* event = nullptr;
+    std::atomic<bool> pending{false};
+};
+
 // Each session has one producer, either Win32 or a capture script. Preserve
 // minimize/restore pairs even when UIKit spends seconds rendering a frame.
 class SceneVisibility {

@@ -190,6 +190,7 @@ static NSUUID *vendorID(id device, SEL selector) {
 @end
 
 static _Bool trace, interactive, needsFrame, activationFrame;
+static _Bool inputSource;
 // SwiftUI's rendering run loop also checks lifecycle state before a pulse.
 static _Atomic(_Bool) background;
 extern void (*iuwp_frame_marker)(const char *);
@@ -482,7 +483,18 @@ static void tick(CFRunLoopTimerRef timer, void *context) {
                 // Coalesce active pulses. Once quiet, present the settled
                 // graph without waiting for the slow idle refresh deadline.
                 double updated = graphUpdatedAt;
-                if (updated <= lastPaintStart || start < updated + .1) return;
+                if (updated <= lastPaintStart || start < updated + .1) {
+                    // The Mach source can advance this deadline at any
+                    // point. Retain periodic scene and focus inspection
+                    // even if the source disappears or a message is lost.
+                    if (inputSource && updated <= lastPaintStart && !pending) {
+                        double delay = nextRefresh - start;
+                        if (delay > .1) delay = .1;
+                        if (delay > 1. / 60)
+                            CFRunLoopTimerSetNextFireDate(timer, CFAbsoluteTimeGetCurrent() + delay);
+                    }
+                    return;
+                }
             }
             // A long deceleration must not postpone feedback indefinitely.
             if (start < scrollQuietAt && start < nextRefresh + .5) return;
@@ -572,6 +584,47 @@ static void tick(CFRunLoopTimerRef timer, void *context) {
     }
 }
 
+typedef struct __CFMachPort *CFMachPortRef;
+typedef struct __CFRunLoopSource *CFRunLoopSourceRef;
+typedef struct {
+    long version;
+    void *info;
+    const void *(*retain)(const void *);
+    void (*release)(const void *);
+    CFStringRef (*copyDescription)(const void *);
+} InputContext;
+extern CFMachPortRef CFMachPortCreate(CFAllocatorRef,
+    void (*)(CFMachPortRef, void *, long, void *), InputContext *, unsigned char *);
+extern uint32_t CFMachPortGetPort(CFMachPortRef);
+extern void CFMachPortInvalidate(CFMachPortRef);
+extern CFRunLoopSourceRef CFMachPortCreateRunLoopSource(CFAllocatorRef, CFMachPortRef, long);
+extern void CFRunLoopAddSource(CFRunLoopRef, CFRunLoopSourceRef, CFStringRef);
+
+static void inputReady(CFMachPortRef port, void *message, long size, void *info) {
+    (void)port;
+    if (size < 24 || ((const uint32_t *)message)[5] != IUWP_INPUT_READY) return;
+    // Never deliver a touch from a nested run loop or from the Mach
+    // callback. Advance the same timer that owns contact and key state.
+    CFRunLoopTimerSetNextFireDate(info, CFAbsoluteTimeGetCurrent());
+    if (iuwp_frame_marker) frameMarker("input-ready");
+}
+
+static _Bool installInputSource(CFRunLoopTimerRef timer) {
+    InputContext context = {.info = timer};
+    CFMachPortRef port = CFMachPortCreate(0, inputReady, &context, 0);
+    if (!port) return 0;
+    CFRunLoopSourceRef source = CFMachPortCreateRunLoopSource(0, port, 0);
+    uint32_t name = CFMachPortGetPort(port);
+    _Bool installed = source && name && !iuwp_watch_input(name);
+    if (installed) {
+        CFRunLoopAddSource(CFRunLoopGetMain(), source, kCFRunLoopCommonModes);
+        TRACE("input source installed");
+    } else CFMachPortInvalidate(port);
+    if (source) CFRelease(source);
+    CFRelease(port);
+    return installed;
+}
+
 @interface IUWPDisplayObserver : NSObject
 + (void)activated:(id)notification;
 + (void)enteredBackground:(id)notification;
@@ -603,6 +656,7 @@ static void tick(CFRunLoopTimerRef timer, void *context) {
     // UIKit switches to tracking mode when a scroll view takes the drag.
     // The input timer must still deliver the release in that mode.
     CFRunLoopAddTimer(CFRunLoopGetMain(), timer, kCFRunLoopCommonModes);
+    if (interactive) inputSource = installInputSource(timer);
     CFRelease(timer); // Owned by the main loop.
 }
 @end

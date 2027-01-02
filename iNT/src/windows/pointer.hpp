@@ -59,6 +59,7 @@ class PointerQueue {
     std::mutex mutex;
     std::array<PendingInput, capacity> events{};
     size_t head = 0, count = 0;
+    std::function<void()> onReady;
     std::array<std::optional<IuwpPointer>, maxContacts> contacts{};
     std::optional<PointerPosition> lastWheel;
     uint64_t lastPointerTime = 0, wheelSequence = 0;
@@ -89,6 +90,8 @@ class PointerQueue {
     }
 
     PendingInput& append() {
+        // The consumer takes the same mutex before reading this slot.
+        if (!count && onReady) onReady();
         return events[(head + count++) % capacity];
     }
 
@@ -103,6 +106,12 @@ class PointerQueue {
     }
 
 public:
+    void wakeOnInput(std::function<void()> wake) {
+        std::lock_guard lock(mutex);
+        onReady = std::move(wake);
+        if (count && onReady) onReady();
+    }
+
     bool wheelWaiting() {
         std::lock_guard lock(mutex);
         if (!count || !lastWheel) return false;

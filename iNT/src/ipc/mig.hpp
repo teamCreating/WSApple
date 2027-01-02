@@ -944,6 +944,7 @@ public:
     PollPointer pollPointer;
     PollInput pollInput;
     std::function<bool(bool wheelOnly)> inputWaiting;
+    std::function<bool(uint32_t)> watchInput;
     SceneVisibility* visibility = nullptr;
     PickDocument pickDocument;
     // The display bridge is local to this task. Never expose a guest
@@ -1113,6 +1114,12 @@ public:
             auto event = pollPointer ? pollPointer() : std::nullopt;
             auto words = std::bit_cast<std::array<uint32_t, 6>>(event.value_or(IuwpPointer{}));
             return response(m, 0, words);
+        }
+        if (m.id == IUWP_WATCH_INPUT) {
+            if (!watchInput) return response(m, badId);
+            if (request.size() != 36 || field<uint32_t>(request.data() + 24) != 0 ||
+                field<uint32_t>(request.data() + 28) != 1) return response(m, badArguments);
+            return response(m, watchInput(field<uint32_t>(request.data() + 32)) ? 0 : invalidArgument);
         }
         if (m.id == IUWP_INPUT_WAITING || m.id == IUWP_WHEEL_WAITING) {
             if (request.size() != 24) return response(m, badArguments);

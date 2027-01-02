@@ -109,6 +109,16 @@ static int subtreeRequests() {
 int main() {
     using namespace iuwp;
     CHECK(!subtreeRequests());
+    {
+        PointerQueue edges;
+        unsigned wakes = 0;
+        CHECK(edges.pushKey(IUWP_KEY_DELETE));
+        edges.wakeOnInput([&] { ++wakes; });
+        CHECK(wakes == 1 && edges.pushKey(IUWP_KEY_DELETE) && wakes == 1);
+        CHECK(edges.pollInput() && edges.pollInput() && edges.empty());
+        CHECK(edges.wheel({.5f, .5f}, .25f) && wakes == 2);
+        CHECK(edges.wheel({.5f, .5f}, .25f) && wakes == 2);
+    }
     PointerQueue queue;
     KernelMessages kernel;
     kernel.pollInput = [&] { return queue.pollInput(); };
@@ -172,6 +182,12 @@ int main() {
     };
     auto poll = [&] { return submit(IUWP_POLL_INPUT, 0, 0, 24); };
     auto waiting = [&] { return submit(IUWP_INPUT_WAITING, 0, 0, 24); };
+    CHECK(submit(IUWP_WATCH_INPUT, 0, 123, 36) == -303);
+    uint32_t target = 0;
+    kernel.watchInput = [&](uint32_t port) { target = port; return true; };
+    CHECK(submit(IUWP_WATCH_INPUT, 0, 123, 36, 0) == -304 && !target);
+    CHECK(submit(IUWP_WATCH_INPUT, 0, 123, 32) == -304 && !target);
+    CHECK(!submit(IUWP_WATCH_INPUT, 0, 123, 36) && target == 123);
     CHECK(waiting() == 0 && submit(IUWP_INPUT_WAITING) == -304);
     auto wheelWaiting = [&] { return submit(IUWP_WHEEL_WAITING, 0, 0, 24); };
     CHECK(!wheelWaiting() && submit(IUWP_WHEEL_WAITING) == -304);
