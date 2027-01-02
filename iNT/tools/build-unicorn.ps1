@@ -99,9 +99,10 @@ if ($Architecture -eq 'x64') {
     }
     $regions = "$PSScriptRoot/unicorn/cache-regions.patch"
     if ($LookupRegion) {
-        $lookup = "$PSScriptRoot/experiments/region/lookup.patch"
-        $lookupInclude = "$PSScriptRoot/experiments/region/lookup.inc"
-        $key += " lookup $((Get-FileHash $lookup).Hash) $((Get-FileHash $lookupInclude).Hash)"
+        $directory = "$PSScriptRoot/experiments/region"
+        $lookup = "$directory/lookup.patch"
+        $lookupFiles = 'lookup.inc','x1-x64.inc','x1.h','x1-cache.c' | ForEach-Object { Join-Path $directory $_ }
+        $key += " lookup $((Get-FileHash -LiteralPath (@($lookup) + $lookupFiles)).Hash -join ' ')"
     }
     $key += " $((Get-FileHash -LiteralPath $regions).Hash)"
     $nativeBodies = "$PSScriptRoot/unicorn/native-bodies.patch"
@@ -311,7 +312,10 @@ try {
             (Get-Content -LiteralPath $lookup -Raw).Replace("`r`n", "`n") |
                 git -C $repo apply --cached --whitespace=error -
             if ($LASTEXITCODE) { throw 'Cannot apply the X1 lookup region compiler' }
-            Copy-Item -LiteralPath $lookupInclude -Destination $stage
+            Copy-Item -LiteralPath $lookupFiles -Destination $stage
+            $digest = [Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($key))
+            '#define X1_VERSION "' + [Convert]::ToHexString($digest) + '"' |
+                Set-Content -LiteralPath "$stage/x1-version.h" -Encoding ascii
         }
     }
     if ($Architecture -eq 'arm64') {
@@ -367,6 +371,7 @@ $config
     $units = $arch + @(Get-UnicornSources 'set(UNICORN_SRCS') + @(Get-UnicornSources 'set(UNICORN_COMMON_SRCS')
     # MinGW uses pthreads for QemuThread and VirtualAlloc for memory.
     $units += 'qemu/util/oslib-win32.c', 'qemu/util/qemu-thread-posix.c'
+    if ($LookupRegion) { $units += 'x1-cache.c' }
     $flags = @('cc', '-target', $target, '-fno-strict-aliasing', '-fwrapv', '-w', '-DNDEBUG', '-DWIN32_LEAN_AND_MEAN',
                '-DUNICORN_HAS_ARM64', "-I$stage", "-I$stage/glib_compat", "-I$stage/qemu",
                "-I$stage/qemu/include", "-I$stage/include", "-I$stage/qemu/tcg", "-I$stage/qemu/tcg/$backend")

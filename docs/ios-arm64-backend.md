@@ -1,6 +1,6 @@
 # Should iNT adopt a dedicated AArch64 to x64 recompiler?
 
-**Keep Unicorn as the default.** The [real IPA comparison](ios-x1-ipa.md) tests the first in-process X1 region compiler against patched Unicorn and the WSM fork on Calculator and FileManager.
+**Keep Unicorn as the default.** The [P1–P4 comparison](ios-x1-native.md) tests direct x64 emission and persistent X1 reuse against current project Unicorn and the WSM fork. The [first in-process X1 study](ios-x1-ipa.md) used an earlier runtime and TCG lowering.
 
 In the earlier [six-host study](#six-way-comparison-with-the-wsm-fork), TapLamp took 4.00 s on the fork with JIT authentication callbacks and stack coverage, 8.73 s on the original Dynarmic probe and 3.27 s on patched Unicorn. The fork closed most of the gap. Foundation still took nearly twice as long as Unicorn.
 

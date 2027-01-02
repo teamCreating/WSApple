@@ -10,12 +10,16 @@
      uint32_t flags; /* flags defining in which context the code was generated */
 --- a/qemu/include/tcg/tcg.h
 +++ b/qemu/include/tcg/tcg.h
-@@ -659,6 +659,8 @@
+@@ -636,3 +636,4 @@
+ } IuwpRamLoop;
+
++#include "x1.h"
+ struct TCGContext {
+@@ -659,6 +660,7 @@
      uint32_t native_words[16];
      unsigned ram_loop_mmu;
      uint64_t ram_loop_steps;
-+    uint64_t lookup_counts[3];
-+    bool lookup_profile;
++    X1Context lookup;
      unsigned native_count, native_end;
      bool native_relative;
 
@@ -69,17 +73,53 @@
 
  /* Conditional branch (immediate)
   *  31           25  24  23                  5   4  3    0
-@@ -1499,7 +1501,9 @@
-         }
-         gen_goto_tb(s, 0, s->base.pc_next);
-         gen_set_label(tcg_ctx, label_match);
--        gen_goto_tb(s, 1, addr);
-+        if (cond != 1 || !lookup_region_emit(s, addr)) {
-+            gen_goto_tb(s, 1, addr);
-+        }
-     } else {
-         /* 0xe and 0xf are both "always" conditions */
-         gen_goto_tb(s, 0, addr);
+@@ -1461,4 +1463,7 @@
+     reset_btype(s);
++    if (cond == 1 && lookup_region_emit(s, addr)) {
++        return;
++    }
+     if (cond < 0x0e) {
+         /* genuinely conditional branches */
+         TCGLabel *label_match = gen_new_label(tcg_ctx);
+--- a/qemu/tcg/tcg.c
++++ b/qemu/tcg/tcg.c
+@@ -3796,5 +3796,16 @@
+
+-    tcg_out_call(s, func_addr);
++    if (func_addr == (tcg_insn_unit *)&s->lookup) {
++        /* The X1 leaf shares the Win64 register/clobber contract with
++         * a helper. Splice it after argument setup and global sync. */
++        const X1Block *body = s->lookup.current;
++        if (!body || !body->length || body->length > X1_CAPACITY ||
++            body->length > TCG_HIGHWATER)
++            tcg_abort();
++        memcpy(s->code_ptr, body->bytes, body->length);
++        s->code_ptr += body->length;
++    } else {
++        tcg_out_call(s, func_addr);
++    }
+
+     /* assign output registers and emit moves if needed */
+     for(i = 0; i < nb_oargs; i++) {
+--- a/qemu/target/arm/helper.h
++++ b/qemu/target/arm/helper.h
+@@ -1,2 +1,3 @@
++DEF_HELPER_1(x1_auth_ok, i32, env)
+ DEF_HELPER_4(uc_tracecode, void, i32, i32, ptr, i64)
+ DEF_HELPER_6(uc_traceopcode, void, ptr, i64, i64, i32, ptr, i64)
+--- a/qemu/target/arm/pauth_helper.c
++++ b/qemu/target/arm/pauth_helper.c
+@@ -379,4 +379,10 @@
+ }
+
++/* Keep potentially trapping authentication at its original guest PC. */
++uint32_t HELPER(x1_auth_ok)(CPUARMState *env)
++{
++    return !pauth_trap_target(env, arm_current_el(env));
++}
++
+ static void pauth_check_trap(CPUARMState *env, int el, uintptr_t ra)
+ {
 --- a/uc.c
 +++ b/uc.c
 @@ -504,5 +504,8 @@

@@ -1,5 +1,7 @@
 # First X1 lookup region in two real IPAs
 
+This historical study uses the region files at `96d55fb`. See the [P1–P4 follow-up](ios-x1-native.md) for direct x64 emission, dispatch and persistent caching on a newer base.
+
 On 2027-01-02, X1 had the lowest median elapsed time on Calculator. The WSM fork led every FileManager round. Keep X1 opt-in while we measure where the time goes.
 
 Each time is the median of six fresh launches, in seconds. The deltas use `100 × (X1 median / comparison median − 1)`. Negative means less elapsed time. The final column comes from separate diagnostic runs.

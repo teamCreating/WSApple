@@ -15,7 +15,12 @@ from PIL import Image
 
 LAUNCHER = Path(__file__).resolve().parents[2] / "ipa.py"
 ORDERS = ("URW", "RWU", "WUR", "WRU", "UWR", "RUW")
-COUNTERS = re.compile(rb"^iNTRegion compiled=(\d+) taken=(\d+) fused=(\d+)\r?$", re.M)
+# Williams design. N is the exact same region host as R without disk reuse.
+CACHE_ORDERS = ("UNWR", "NRUW", "RWNU", "WURN")
+FIELDS = ("compiled", "taken", "fused", "dispatch", "empty", "slow",
+          "generated", "reused", "loaded", "saved", "rejected", "refund")
+COUNTERS = re.compile(rb"^iNTRegion " + b" ".join(
+    name.encode() + rb"=(\d+)" for name in FIELDS) + rb"\r?$", re.M)
 
 
 def run(args, host, key):
@@ -32,6 +37,9 @@ def run(args, host, key):
             cmd += ["--tap", xy]
         env = os.environ.copy()
         env.pop("IUWP_REGION_STATS", None)
+        env.pop("IUWP_REGION_CACHE", None)
+        if args.cache and key == "R":
+            env["IUWP_REGION_CACHE"] = str(args.cache.resolve())
         if args.diagnostic and key == "R":
             env["IUWP_REGION_STATS"] = "1"
         start = perf_counter_ns()
@@ -60,7 +68,7 @@ def run(args, host, key):
         digest = hashlib.sha256(rgb.tobytes()).hexdigest()
         if rgb.size != tuple(map(int, args.display.split("x"))) or digest != args.rgb:
             raise ValueError(f"{key} unexpected RGB {rgb.size}, {digest}")
-        counters = [sum(map(int, col)) for col in zip(*counts)] if counts else [""] * 3
+        counters = [sum(map(int, col)) for col in zip(*counts)] if counts else [""] * len(FIELDS)
         return [bundle, "" if args.diagnostic else f"{ms:.6f}", digest, state, font, *counters]
 
 
@@ -72,14 +80,28 @@ def main():
     parser.add_argument("--display", default="390x844")
     parser.add_argument("--rgb", required=True, help="expected SHA-256 of the verified final RGB pixels")
     parser.add_argument("--diagnostic", action="store_true", help="one untimed pass, require an executed X1 region")
+    parser.add_argument("--cache", type=Path, help="trusted, private X1 cache directory")
+    parser.add_argument("--compare-cache", action="store_true",
+                        help="prime the timed cache and add a fourth configuration without disk reuse")
     args = parser.parse_args()
+    if args.compare_cache and (not args.cache or args.diagnostic):
+        parser.error("--compare-cache needs --cache and non-diagnostic hosts")
+    if args.cache:
+        args.cache.mkdir(parents=True, exist_ok=True)
     hosts = {k: path.resolve(strict=True) for k, path in zip("URW", (args.unicorn, args.region, args.wsm))}
     if len(set(hosts.values())) != 3:
         parser.error("use three distinct hosts")
+    orders = ORDERS[:1] if args.diagnostic else ORDERS
+    if args.compare_cache:
+        # Diagnostic and timed bodies differ. Prime without instrumenting
+        # the generated code, then verify the frame before taking samples.
+        run(args, hosts["R"], "R")
+        hosts["N"] = hosts["R"]
+        orders = CACHE_ORDERS
     writer = csv.writer(sys.stdout, lineterminator="\n")
     writer.writerow(["round", "position", "host", "bundle", "ms", "rgb_sha256", "state_warnings",
-                     "font_warnings", "compiled", "taken", "fused"])
-    for group, order in enumerate(ORDERS[:1] if args.diagnostic else ORDERS, 1):
+                     "font_warnings", *FIELDS])
+    for group, order in enumerate(orders, 1):
         for pos, key in enumerate(order, 1):
             writer.writerow([group, pos, key, *run(args, hosts[key], key)])
             sys.stdout.flush()

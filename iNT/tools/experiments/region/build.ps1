@@ -16,11 +16,13 @@ New-Item -ItemType Directory -Force -Path $out | Out-Null
 $archive = Join-Path $out 'unicorn.a'
 & "$root/tools/build-unicorn.ps1" -Output $archive -LookupRegion -ForwardRegisters
 & $zig cc -target x86_64-windows-gnu -O2 -Wall -Wextra "-I$out/include" `
-    "$PSScriptRoot/check.c" $archive -o "$out/check.exe"
+    "$PSScriptRoot/check.c" $archive -lcrypt32 -o "$out/check.exe"
 if ($LASTEXITCODE) { throw 'Cannot build the region tests.' }
 $oldStats = $env:IUWP_REGION_STATS
+$oldCache = $env:IUWP_REGION_CACHE
 try {
     $env:IUWP_REGION_STATS = '1'
+    $env:IUWP_REGION_CACHE = $null
     & "$out/check.exe" 2> "$out/check.log"
     if ($LASTEXITCODE) {
         Get-Content "$out/check.log" -Tail 8
@@ -28,7 +30,10 @@ try {
     }
 } finally {
     $env:IUWP_REGION_STATS = $oldStats
+    $env:IUWP_REGION_CACHE = $oldCache
 }
+& "$root/.venv/Scripts/python.exe" -B "$PSScriptRoot/cache_check.py" "$out/check.exe"
+if ($LASTEXITCODE) { throw 'X1 cache verification failed.' }
 & $zig c++ -target x86_64-windows-gnu -std=c++20 -O2 -Wall -Wextra -municode `
     "-I$root/third_party/idroid" "-I$out/include" "-I$root/src" `
     "$root/src/main.cpp" "$root/src/windows/desktop.cpp" "$root/../engines/ios/unicorn.cpp" `

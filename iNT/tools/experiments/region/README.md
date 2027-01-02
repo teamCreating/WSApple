@@ -1,9 +1,11 @@
 # X1 in iNT Application Mode
 
-The opt-in Windows x64 host compiles a three-block A64 lookup region while
-running an IPA. The decoder and TCG emitter live in [lookup.inc](lookup.inc).
-The [patch](lookup.patch) adds the frontend hook and tracks the extra
-instruction bytes for cache invalidation. No firmware address list is needed.
+The opt-in Windows x64 host compiles A64 method lookup and dispatch while
+running an IPA. [The decoder](lookup.inc) verifies the graph and exits.
+The [x64 emitter](x1-x64.inc) keeps live operands in registers, defers flag
+publication and emits a relocatable native body. The [patch](lookup.patch)
+integrates it at a Win64 call boundary and tracks all dependent code bytes.
+No firmware address list is needed.
 
 From the repository root, prepare the standard iNT x64 host, runtime and
 sysroot as described in the [iNT guide](../../../README.md), then run
@@ -12,12 +14,22 @@ sysroot as described in the [iNT guide](../../../README.md), then run
 pwsh -NoProfile -File iNT/tools/experiments/region/build.ps1
 ```
 
-This runs [check.c](check.c) and writes a separate host to
+This runs [check.c](check.c) and [cache_check.py](cache_check.py) and writes a separate host to
 `iNT/build/x1-region/iuwp.exe`. Use it with `ipa.py run --host`.
 Set `IUWP_REGION_STATS=1` for a diagnostic process and remove it before
-timing. [benchmark.py](benchmark.py) controls that switch for its children.
-See the [real IPA comparison](../../../../docs/ios-x1-ipa.md) for inputs,
-reproduction commands and limits.
+timing. For persistent reuse set `IUWP_REGION_CACHE` to an existing private,
+trusted, writable directory on the Windows host. Use a directory outside
+guest data. Unset it to use only the per-engine memory cache. The
+[Windows cache](x1-cache.c) binds records to the user and checks the
+compiler and region key. Anyone running as that user is within the trust
+boundary. A failed read falls back to local generation.
+
+[benchmark.py](benchmark.py) controls both environment variables for its
+children. Use `--cache DIR --compare-cache` to prime uninstrumented code and
+add a fourth configuration with disk reuse disabled. The [P1–P4 IPA
+comparison](../../../../docs/ios-x1-native.md) includes exact commands,
+timings and diagnostic counts. [The first X1 study](../../../../docs/ios-x1-ipa.md)
+documents the preceding TCG version.
 
 ## Earlier standalone X1 / X2 experiments
 

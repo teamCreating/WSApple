@@ -1,0 +1,5 @@
+process,bundle,compiled,taken,fused,dispatch,empty,slow,generated,reused,loaded,saved,rejected,refund
+1,com.c12n.calculator,34,252111,216969,361691,33312,3278,3,31,0,3,0,0
+2,com.c12n.calculator,34,255127,219972,356183,33280,3346,0,31,3,0,0,0
+3,com.xsxs18.FileManager,42,752118,659096,1325051,87421,10869,0,39,3,0,0,0
+4,com.xsxs18.FileManager,42,751921,658700,1325367,87374,11003,0,39,3,0,0,0
