@@ -8,6 +8,7 @@
 
 extern _Bool iuwp_capture_edges;
 extern unsigned iuwp_idle_skip_limit;
+extern _Bool iuwp_cache_model, iuwp_reuse_followup, iuwp_reused_model;
 extern _Bool iuwp_update_number_pad(void *window);
 extern _Bool iuwp_wheel(void *window, const IuwpInput *event, _Bool refill);
 extern _Bool iuwp_composed_pan(void *window, uint32_t frame);
@@ -523,12 +524,20 @@ static void tick(CFRunLoopTimerRef timer, void *context) {
         _Bool yieldToWheel = !yieldedInput && !refilled && (wheel || iuwp_capture_edges);
         // On a slow software renderer, use the drag preview surface for
         // immediate feedback. The final follow-up always paints at full scale.
-        _Bool preview = interactive && slowPaint && !late && !contact && !wheel && followups == 2;
+        _Bool preview = interactive && needsFrame && slowPaint && !late &&
+                        !contact && !wheel && followups == 2;
         // A static window can take several seconds to rasterize. Only
         // coalesce idle work, never a pending input or SwiftUI update.
-        iuwp_idle_skip_limit = interactive && !needsFrame && !followups && !contact && !status &&
-                               !activationFrame && graphUpdatedAt <= lastPaintStart ? idleLimit : 0;
+        _Bool quiet = interactive && !needsFrame && !contact && !status &&
+                      !activationFrame && graphUpdatedAt <= lastPaintStart;
+        iuwp_idle_skip_limit = quiet && !followups ? idleLimit : 0;
+        // Reuse only after the action's first paint. The compositor must
+        // still sample animation poses, scroll geometry and the IME caret.
+        iuwp_cache_model = interactive && !activationFrame && !contact;
+        iuwp_reuse_followup = quiet && followups && (slowPaint || followups == 1);
+        iuwp_reused_model = 0;
         int result = iuwp_compose_windows(sample && !wheel ? &motion : 0, preview, yieldToWheel);
+        iuwp_cache_model = iuwp_reuse_followup = 0;
         iuwp_idle_skip_limit = 0;
         iuwp_capture_edges = 0;
         if (result == IUWP_IDLE_UNCHANGED) {
@@ -567,12 +576,14 @@ static void tick(CFRunLoopTimerRef timer, void *context) {
         // When a preview alone consumed the motion budget, the next turn
         // should resolve the final model instead of repeating the preview.
         if (preview && followups == 2 && finish >= motionUntil) followups = 1;
-        if (!preview && !motion) slowPaint = cost > .1;
+        // Sending cached pixels doesn't estimate the next full paint.
+        if (!preview && !motion && !iuwp_reused_model) slowPaint = cost > .1;
         // Never skip the second frame after activation. The first scene
         // transaction can still be populating UIKit's window hierarchy.
         // At the half-second idle cadence even a 100 ms paint can block
         // the next tap. Recheck moderate-cost surfaces after four probes.
-        idleLimit = activationFrame || preview || motion ? 0 : cost > .5 ? 60 : slowPaint ? 4 : 0;
+        if (activationFrame || preview || motion) idleLimit = 0;
+        else if (!iuwp_reused_model) idleLimit = cost > .5 ? 60 : slowPaint ? 4 : 0;
         // A scripted capture has a finite frame budget. Count render time
         // toward its half-second interval instead of adding idle backoff.
         double delay = (wheel || followups == 2) ? .1 : followups ? .35 : .5 + 4 * cost;

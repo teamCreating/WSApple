@@ -2,6 +2,7 @@
 // CPU window collection and rendering adapted from libsystem_kernel/src/snapshot.c,
 // revision 6abc931e37d9c687ef03eb7d73f2ecf081ef236a. Runs on the guest main thread.
 #include "../../src/guest/present.h"
+#include "window_cache.h"
 typedef unsigned long size_t;
 typedef struct { double x, y; } CGPoint;
 typedef struct { double width, height; } CGSize;
@@ -12,6 +13,7 @@ extern void *calloc(size_t, size_t);
 extern void free(void *);
 extern char *getenv(const char *);
 extern int memcmp(const void *, const void *, size_t);
+extern void *memcpy(void *, const void *, size_t);
 extern Class objc_getClass(const char *);
 extern void *CGColorSpaceCreateDeviceRGB(void);
 extern void CGColorSpaceRelease(void *);
@@ -231,6 +233,7 @@ typedef void (*PaintWindow)(void *window, void *context);
 // do not need to link a clock, logger or any additional frameworks.
 _Bool iuwp_capture_edges;
 unsigned iuwp_idle_skip_limit;
+_Bool iuwp_cache_model, iuwp_reuse_followup, iuwp_reused_model;
 IuwpList (*iuwp_list_hint)(void *, double, unsigned, void **);
 _Bool (*iuwp_ime_caret_hint)(void *, double[4]);
 void (*iuwp_frame_marker)(const char *);
@@ -238,12 +241,10 @@ void (*iuwp_frame_marker)(const char *);
 
 // Remember only an accepted, full-size model. Every visible window must
 // participate in this check, in the same back-to-front order.
-typedef struct {
-    uintptr_t window, context;
-    unsigned commit;
-} ModelStamp;
 static ModelStamp lastModel[maxWindows];
 static unsigned lastCount, lastWidth, lastHeight, idleSkips;
+static unsigned reuseCount;
+static _Bool cachedModel, missingEdges;
 static double lastScale;
 static CGPoint lastOrigin;
 static ModelStamp modelStamp(UIView *view) {
@@ -251,7 +252,10 @@ static ModelStamp modelStamp(UIView *view) {
     if (![layer respondsToSelector:@selector(context)]) return (ModelStamp){0};
     id context = [layer context];
     if (![context respondsToSelector:@selector(commitId)]) return (ModelStamp){0};
-    return (ModelStamp){(uintptr_t)view, (uintptr_t)context, [context commitId]};
+    CGRect frame = [view frame], local = [view bounds];
+    return (ModelStamp){(uintptr_t)view, (uintptr_t)layer, (uintptr_t)context, [context commitId],
+                        frame.origin.x - local.origin.x, frame.origin.y - local.origin.y,
+                        local.size.width, local.size.height, [view alpha]};
 }
 // Render a full-width slice of the list layer, independent of window chrome.
 // The layer's bounds origin follows the scroll offset, unlike the window.
@@ -302,7 +306,7 @@ static _Bool retainWindows(void) {
 
 static _Bool submitRetained(unsigned char *pixels, uint32_t width, uint32_t height,
                             uint32_t count, IuwpList list, unsigned char *edges,
-                            _Bool subtree, const IuwpImeCaret *caret) {
+                            _Bool subtree, const IuwpImeCaret *caret, uint64_t reused) {
     IuwpRetainedScene scene = {0};
     _Bool sameShape = retainedWidth == width && retainedHeight == height && retainedCount == count;
     uint32_t next = retainedFrame + 1u;
@@ -316,7 +320,8 @@ static _Bool submitRetained(unsigned char *pixels, uint32_t width, uint32_t heig
             .dst = {0, 0, width, height}, .clip = {0, 0, width, height},
             .uv = {0, 0, 1, 1}, .opacity = 1
         };
-        if (!scene.base || memcmp(retainedPixels + i * bytes, pixels + i * bytes, bytes))
+        if (!scene.base || (!(reused & (UINT64_C(1) << i)) &&
+                            memcmp(retainedPixels + i * bytes, pixels + i * bytes, bytes)))
             scene.changed |= UINT64_C(1) << i;
     }
     int status = -1;
@@ -337,8 +342,7 @@ static _Bool submitRetained(unsigned char *pixels, uint32_t width, uint32_t heig
         }
     }
     if (status) status = iuwp_submit_retained(pixels, list, edges, &scene);
-    free(retainedPixels);
-    retainedPixels = status ? 0 : pixels;
+    // The caller publishes pixel ownership after all submission retries.
     retainedFrame = status ? 0 : next;
     retainedWidth = width;
     retainedHeight = height;
@@ -397,19 +401,21 @@ static int render(Entry *entries, unsigned count, UIScreen *screen, double scale
     }
     ModelStamp stamps[maxWindows];
     _Bool tracked = screen && !preview && iuwp_list_hint;
-    _Bool same = count == lastCount && width == lastWidth && height == lastHeight &&
-                 scale == lastScale && bounds.origin.x == lastOrigin.x && bounds.origin.y == lastOrigin.y;
+    _Bool viewport = width == lastWidth && height == lastHeight &&
+                     scale == lastScale && bounds.origin.x == lastOrigin.x && bounds.origin.y == lastOrigin.y;
+    uint64_t matching = 0;
     for (unsigned i = 0; tracked && i < count; ++i) {
         stamps[i] = modelStamp(entries[i].view);
         tracked = stamps[i].commit != 0;
-        same = same && stamps[i].window == lastModel[i].window &&
-               stamps[i].context == lastModel[i].context && stamps[i].commit == lastModel[i].commit;
+        if (viewport && i < lastCount && sameWindow(stamps[i], lastModel[i]))
+            matching |= UINT64_C(1) << i;
     }
+    _Bool same = count == lastCount && matching == windowMask(count);
     // Retain a periodic repaint for in-place changes to externally backed
     // surfaces. Input and explicit graph updates bypass this check entirely.
     unsigned limit = iuwp_idle_skip_limit;
     if (count > 1 && limit > 4) limit = 4;
-    if (tracked && same && idleSkips < limit) {
+    if (tracked && same && !missingEdges && idleSkips < limit) {
         ++idleSkips;
         return IUWP_IDLE_UNCHANGED;
     }
@@ -429,13 +435,26 @@ static int render(Entry *entries, unsigned count, UIScreen *screen, double scale
     _Bool split = screen && count > 1 && count <= maxFrameBytes / bytes;
 retry:
     ;
-    unsigned char *pixels = calloc(split ? count : 1, bytes);
+    // A flattened stack has no independently reusable planes. Never use
+    // cached model pixels in a presentation-layer or reduced-size preview.
+    _Bool cacheable = tracked && iuwp_cache_model && (split || count == 1);
+    uint64_t reused = cacheable && cachedModel && retainedPixels ?
+        reusableWindows(matching, count, reuseCount, iuwp_reuse_followup,
+                        limit != 0, missingEdges) : 0;
+    _Bool borrow = reused == windowMask(count) && same;
+    unsigned char *pixels = borrow ? retainedPixels : calloc(split ? count : 1, bytes);
     if (!pixels && split) { split = 0; goto retry; }
     if (!pixels) return -1;
     void *space = CGColorSpaceCreateDeviceRGB();
-    if (!space) { free(pixels); return -1; }
+    if (!space) { if (!borrow) free(pixels); return -1; }
     void *ctx = 0;
-    for (unsigned i = 0; i < count; ++i) {
+    unsigned i;
+    for (i = 0; i < count; ++i) {
+        if (reused & (UINT64_C(1) << i)) {
+            if (!borrow) memcpy(pixels + i * bytes, retainedPixels + i * bytes, bytes);
+            MARK("reuse-window");
+            continue;
+        }
         if (!ctx) {
             ctx = CGBitmapContextCreate(pixels + i * bytes, width, height, 8, stride, space,
                 kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little);
@@ -457,14 +476,15 @@ retry:
         else [[view layer] renderInContext:ctx];
         CGContextRestoreGState(ctx);
         MARK("painted");
-        if (split && i + 1 < count) {
+        if (split) {
             CGContextRelease(ctx);
             ctx = 0;
         }
     }
     int status = -1;
-    if (ctx) {
-        CGContextRelease(ctx);
+    _Bool submittedScene = 0, needEdges = 0;
+    if (ctx) CGContextRelease(ctx);
+    if (i == count) {
         IuwpList list = {0};
         void *layer = 0;
         // A reduced live pan can still supply list geometry. Presentation
@@ -482,7 +502,7 @@ retry:
             if (!iuwp_capture_edges || iuwp_input_waiting() == 1) {
                 // A matching window commit cannot replace a missing scroll
                 // texture. Let the first quiet turn populate its edges.
-                tracked = 0;
+                needEdges = 1;
                 if (iuwp_capture_edges) MARK("skip-edges");
             } else {
                 MARK("edges");
@@ -519,10 +539,11 @@ retry:
         // The next submission consumes the geometry even when rejected.
         if (retain) {
             if (hasCaret) iuwp_stage_ime_caret(caret);
-            if (submitRetained(pixels, width, height, layers, list, edges, subtree, hasCaret ? &caret : 0)) {
+            if (submitRetained(pixels, width, height, layers, list, edges, subtree,
+                               hasCaret ? &caret : 0, reused)) {
                 if (edges && !preview) retainedList = (uintptr_t)layer;
                 status = 0;
-                pixels = 0; // The retained snapshot now owns the allocation.
+                submittedScene = 1;
             }
         }
         if (edges && status) {
@@ -541,18 +562,46 @@ retry:
         }
     }
     CGColorSpaceRelease(space);
-    free(pixels);
-    if (split && status) { split = 0; goto retry; }
-    if (!status) {
-        lastCount = tracked ? count : 0;
-        for (unsigned i = 0; i < lastCount; ++i) lastModel[i] = stamps[i];
-        lastWidth = width;
-        lastHeight = height;
-        lastScale = scale;
-        lastOrigin = bounds.origin;
-        idleSkips = 0;
+    if (status) {
+        if (!borrow) free(pixels);
+        if (split) { split = 0; goto retry; }
+        return status;
     }
-    return status;
+    // Use a single allocation for guest redraws and retained IPC. A
+    // legacy submission has no host texture base, even if cached here.
+    if (!submittedScene) retainedFrame = 0;
+    if (cacheable) {
+        // Layout and rendering open an implicit CA transaction. Close it
+        // after submission so its own commit isn't mistaken for new work
+        // at the next turn. Never carry a plane across a surface change.
+        [objc_getClass("CATransaction") flush];
+        for (unsigned j = 0; j < count; ++j) {
+            ModelStamp after = modelStamp(entries[j].view);
+            if (!after.commit || !sameSurface(stamps[j], after)) {
+                cacheable = tracked = 0;
+                break;
+            }
+            stamps[j] = after;
+        }
+    }
+    cachedModel = cacheable && (submittedScene || count <= (maxFrameBytes / 4) / bytes);
+    if (!borrow) free(retainedPixels);
+    if (!cachedModel && !submittedScene) {
+        free(pixels);
+        pixels = 0;
+    }
+    retainedPixels = pixels;
+    reuseCount = reused ? reuseCount + 1 : 0;
+    iuwp_reused_model = reused != 0;
+    missingEdges = needEdges;
+    lastCount = tracked ? count : 0;
+    for (unsigned j = 0; j < lastCount; ++j) lastModel[j] = stamps[j];
+    lastWidth = width;
+    lastHeight = height;
+    lastScale = scale;
+    lastOrigin = bounds.origin;
+    idleSkips = 0;
+    return 0;
 }
 
 int iuwp_present_view(void *view, double scale) {

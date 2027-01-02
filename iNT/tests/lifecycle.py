@@ -568,6 +568,28 @@ class Lifecycle(unittest.TestCase):
     def test_retained_window(self):
         self.print_client(True)
 
+    def test_window_raster_reuse(self):
+        """The final follow-up may reuse a model. The next tap must redraw it."""
+        root, _, cmd = self.installed("TapLamp", "320x480")
+        cmd[1:1] = ["--guest-env", "IUWP_FRAME_TIMING=1"]
+        with desktop_window(cmd, root) as app:
+            app.marker(b"frame submitted")
+            app.marker(b"idle frame submitted")
+            for color in ((255, 255, 0), (0, 0, 255)):
+                app.click()
+                app.marker(b"pointer up")
+                app.marker(b"input settled")
+                app.wait(lambda: app.client_image().getpixel((40, 40)) == color, "lamp repaint", 10)
+            output = app.close()
+        self.assertEqual(output.count("touchUpInside"), 2)
+        phases = re.findall(rb"iUWPFrame [0-9]+ ([\w-]+)", (root / "stderr.log").read_bytes())
+        self.assertIn(b"reuse-window", phases)
+        for _ in range(2):
+            phases = phases[phases.index(b"released") + 1:]
+            first = phases[:phases.index(b"submitted")]
+            self.assertIn(b"paint", first)
+            self.assertNotIn(b"reuse-window", first)
+
     def print_client(self, retained):
         root, _, cmd = self.installed("TapLamp", "320x480")
         if retained:
