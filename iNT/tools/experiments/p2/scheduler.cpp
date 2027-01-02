@@ -161,7 +161,77 @@ static void check_inline_timeout(bool bsd) {
     VERIFY(!e.contexts[0].resumed && !e.contexts[0].cpu);
 }
 
+enum class Preview { finish, prefix, load, store, changed, revoked, pending, lowBudget, clock, edited, registers, shared, off };
+
+static void check_preview(Preview test) {
+    auto cpu = pair_cpu();
+    auto& e = *cpu;
+    constexpr uint64_t data = kGuestLo + 8 * kPage;
+    constexpr unsigned rx = UC_PROT_READ | UC_PROT_EXEC, rw = UC_PROT_READ | UC_PROT_WRITE;
+    uint32_t code[] = {0x91000400, 0x91000400, 0xca010004, 0xf1000442, 0x54ffff81};
+    bool load = test == Preview::load || test == Preview::changed;
+    bool store = test == Preview::store || test == Preview::revoked || test == Preview::shared;
+    if (load) code[0] = 0xf9400060;
+    if (store) code[0] = 0xf9000060;
+    VERIFY(uc_mem_map(e.uc, base, kPage, rx) == UC_ERR_OK);
+    VERIFY(uc_mem_write(e.uc, base, code, sizeof code) == UC_ERR_OK);
+    VERIFY(uc_mem_map(e.uc, data, kPage, rw) == UC_ERR_OK);
+    uint64_t word = 18;
+    VERIFY(uc_mem_write(e.uc, data, &word, 8) == UC_ERR_OK);
+    e.process.pages.emplace(base, Process::Page{rx, rx, false});
+    e.process.pages.emplace(data, Process::Page{rw, rw, false});
+    e.set(UC_ARM64_REG_X2, test == Preview::prefix ? 300 : 128);
+    e.set(UC_ARM64_REG_X3, data);
+    e.allowAhead = test != Preview::off;
+    e.remainingInstructions = test == Preview::lowBudget ? 639 : 10000;
+    e.blocksUntilClockCheck = 256;
+    VERIFY(rotate(e) == base + 64);
+    if (test == Preview::off) {
+        VERIFY(!e.ahead.worker.joinable());
+    } else {
+        std::unique_lock guard(e.ahead.lock);
+        VERIFY(e.ahead.changed.wait_for(guard, std::chrono::seconds(10), [&] {
+            return e.ahead.state != A64Ahead::State::queued;
+        }));
+        VERIFY(e.ahead.state == A64Ahead::State::ready);
+    }
+    if (test == Preview::changed) {
+        word = 99;
+        VERIFY(uc_mem_write(e.uc, data, &word, 8) == UC_ERR_OK);
+    }
+    if (test == Preview::revoked) e.process.pages.at(data).prot = UC_PROT_READ;
+    if (test == Preview::pending) e.contexts[0].resumed = Result{42};
+    if (test == Preview::clock) e.blocksUntilClockCheck = 127;
+    if (test == Preview::shared) e.process.pages.at(data).sharedAnonymous = true;
+    if (test == Preview::edited) {
+        code[0] = 0x91000800;
+        VERIFY(uc_mem_write(e.uc, base, code, sizeof code) == UC_ERR_OK);
+    }
+    if (test == Preview::registers) {
+        uint64_t replacement = 15;
+        VERIFY(uc_context_reg_write(e.contexts[0].cpu.get(), UC_ARM64_REG_X1, &replacement) == UC_ERR_OK);
+    }
+    auto pc = rotate(e);
+    uint64_t actual = 0;
+    VERIFY(uc_mem_read(e.uc, data, &actual, 8) == UC_ERR_OK);
+    VERIFY(actual == (test == Preview::store ? 127 : word));
+    if (test >= Preview::changed) {
+        VERIFY(pc == base && e.blocksUntilClockCheck == (test == Preview::clock ? 127 : 256));
+        VERIFY(!e.accepted && !e.previewInstructions);
+        VERIFY(e.reg(UC_ARM64_REG_X0) == (test == Preview::pending ? 42 : 0));
+        return;
+    }
+    VERIFY(pc == base + (test == Preview::prefix ? 0 : sizeof code));
+    VERIFY(e.reg(UC_ARM64_REG_X2) == (test == Preview::prefix ? 172 : 0));
+    VERIFY(e.reg(UC_ARM64_REG_X0) == (store ? 128 : load ? 19 : 256));
+    VERIFY(e.blocksUntilClockCheck == 128 && e.remainingInstructions == 9360);
+    VERIFY(e.quantumLeft == 65536 - 640);
+    VERIFY(e.previews == 1 && e.accepted == 1 && e.previewInstructions == 640);
+    VERIFY(e.reg(UC_ARM64_REG_NZCV) == (test == Preview::prefix ? 0x20000000 : 0x60000000));
+}
+
 int main() {
+    for (unsigned i = 0; i <= unsigned(Preview::off); ++i) check_preview(Preview(i));
     check_preemption();
     check_wait(false);
     check_wait(true);

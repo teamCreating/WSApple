@@ -5155,6 +5155,18 @@ public:
         return {thread.workqueueStart, top & ~15ull,
                 {self, port, state.stack, list, flags, events.size()}};
     }
+    // Lookahead must not fault in memory, bypass first-write accounting or
+    // speculate on a view whose backing can change outside this process.
+    bool canPreview(uint64_t addr, unsigned rights) const {
+        auto it = pages.find(round_down(addr));
+        if (it == pages.end()) return false;
+        const auto& page = it->second;
+        if (!page.resident() || page.media || page.view || page.sharedAnonymous ||
+            page.purgeState || (page.prot & rights) != rights) return false;
+        if (rights & 4) return !(page.prot & 2);
+        return !(page.prot & 4) && (!(rights & 2) ||
+            (!page.fileBacked && (!membership.memoryLimitMB || page.charge == Charge::privatePage)));
+    }
     std::optional<unsigned> pageProtection(uint64_t addr, bool reading = false, bool writing = false) {
         auto base = round_down(addr);
         auto* it = cachedPage(base);

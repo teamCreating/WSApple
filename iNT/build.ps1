@@ -1,7 +1,8 @@
 #requires -Version 7.0
 [CmdletBinding()]
 param([switch]$Test, [switch]$NativeArm64, [switch]$Arm64, [string]$Sysroot, [switch]$Library, [switch]$SystemGpu, [switch]$Npu, [switch]$Launcher,
-      [switch]$PairedLoads = $true, [switch]$PairedStores = $PairedLoads)
+      [switch]$PairedLoads = $true, [switch]$PairedStores = $PairedLoads,
+      [switch]$ForwardRegisters = $true)
 $ErrorActionPreference = 'Stop'
 Push-Location $PSScriptRoot
 try {
@@ -100,7 +101,7 @@ try {
     function Build-TranslatedHost($architecture, $target, $exe) {
         $pairOptions = @{}
         if ($architecture -eq 'x64') {
-            $pairOptions = @{ PairedLoads = $PairedLoads; PairedStores = $PairedStores }
+            $pairOptions = @{ PairedLoads = $PairedLoads; PairedStores = $PairedStores; ForwardRegisters = $ForwardRegisters }
         }
         ./tools/build-unicorn.ps1 -ZigPath $zig -Architecture $architecture @pairOptions
         $engines = @('../engines/ios/unicorn.cpp')

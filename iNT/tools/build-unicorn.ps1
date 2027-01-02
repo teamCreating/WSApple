@@ -9,11 +9,11 @@ param(
     [switch]$PairedLoads = ($Architecture -eq 'x64'),
     [switch]$PairedStores = $PairedLoads,
     [switch]$ProfileSlots,
-    [switch]$ForwardRegisters
+    [switch]$ForwardRegisters = ($Architecture -eq 'x64' -and !$PSBoundParameters.ContainsKey('Output'))
 )
 $ErrorActionPreference = 'Stop'
-if ($ForwardRegisters -and ($Architecture -ne 'x64' -or !$PSBoundParameters.ContainsKey('Output'))) {
-    throw 'Use a separate x64 -Output archive for the register forwarding experiment.'
+if ($ForwardRegisters -and $Architecture -ne 'x64') {
+    throw 'Register forwarding requires the x64 backend.'
 }
 if ($ProfileSlots -and ($Architecture -ne 'x64' -or !$PSBoundParameters.ContainsKey('Output'))) {
     throw 'Use a separate x64 -Output archive for the dispatch test adapter.'
@@ -227,7 +227,7 @@ try {
         if ($ForwardRegisters) {
             (Get-Content -LiteralPath $forward -Raw).Replace("`r`n", "`n") |
                 git -C $repo apply --cached --whitespace=error -
-            if ($LASTEXITCODE) { throw 'Cannot apply x64 register forwarding experiment' }
+            if ($LASTEXITCODE) { throw 'Cannot apply x64 register forwarding' }
         }
     }
     if ($Architecture -eq 'arm64') {

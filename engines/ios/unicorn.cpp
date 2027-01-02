@@ -30,6 +30,10 @@ extern "C" void iuwp_bind_poll(uc_engine*, uc_cb_hookcode_t, void*);
 extern "C" void iuwp_translation_stats(uc_engine*, uint64_t[3]);
 extern "C" void iuwp_dispatch_stats(uc_engine*, uint64_t[15]);
 
+#if defined(__x86_64__) || defined(_M_X64)
+#include "a64_ahead.hpp"
+#endif
+
 namespace iuwp {
 namespace {
 class Engine final : public Memory {
@@ -526,6 +530,76 @@ class Engine final : public Memory {
         return call.pc;
     }
 
+#if defined(__x86_64__) || defined(_M_X64)
+    A64Ahead ahead;
+    bool allowAhead = false;
+    uint64_t previews = 0, accepted = 0, previewInstructions = 0;
+
+    bool previewInput(size_t id, uc_context* saved, A64Ahead::Input& in) {
+        auto readReg = [&](int reg, void* out) {
+            return (saved ? uc_context_reg_read(saved, reg, out) : uc_reg_read(uc, reg, out)) == UC_ERR_OK;
+        };
+        in.thread = id;
+        in.synchronization = process.synchronization();
+        if (!readReg(UC_ARM64_REG_PC, &in.pc) || (in.pc & 3) || in.pc == returnPC ||
+            (cache && cache->overlaps(in.pc, 4)) || !process.canPreview(in.pc, UC_PROT_READ | UC_PROT_EXEC))
+            return false;
+        unsigned n = unsigned(std::min<uint64_t>(A64Ahead::capacity, (kPage - in.pc % kPage) / 4));
+        if (n < 3 || uc_mem_read(uc, in.pc, in.code.data(), n * 4)) return false;
+        // Most rotations are not in a local counted loop. Avoid copying
+        // registers or starting a worker unless a back edge is present.
+        unsigned end = 2;
+        while (end < n && in.code[end] != (0x54000001u | ((-end & 0x7ffffu) << 5))) ++end;
+        if (end == n) return false;
+        for (unsigned i = 0; i < in.x.size(); ++i)
+            if (!readReg(A64Ahead::reg(i), &in.x[i])) return false;
+        if (!readReg(UC_ARM64_REG_NZCV, &in.flags) || !in.decode(end + 1)) return false;
+        if (!in.width) return true;
+        unsigned rights = UC_PROT_READ | (in.store ? UC_PROT_WRITE : 0);
+        return in.address >= kGuestLo && (!cache || !cache->overlaps(in.address, in.width)) &&
+               process.canPreview(in.address, rights) &&
+               uc_mem_read(uc, in.address, &in.value, in.width) == UC_ERR_OK;
+    }
+
+    uint64_t previewReady(uint64_t pc, bool eligible) {
+        A64Ahead::Input prior{};
+        A64Ahead::Output out{};
+        if (ahead.take(current, prior, out) && eligible && prior.pc == pc &&
+            prior.blocks <= blocksUntilClockCheck && prior.words * prior.blocks <= remainingInstructions &&
+            (!quantumLeft || prior.words * prior.blocks < quantumLeft)) {
+            A64Ahead::Input live{};
+            if (previewInput(current, nullptr, live) && live == prior) {
+                // Only the owner publishes state. All inputs, including the
+                // current access rights and original memory, were rechecked.
+                if (live.store) write(live.address, &out.value, live.width);
+                for (unsigned i = 0; i < live.x.size(); ++i)
+                    if (live.x[i] != out.x[i]) set(A64Ahead::reg(i), out.x[i]);
+                set(UC_ARM64_REG_NZCV, out.flags);
+                pc = out.pc;
+                set(UC_ARM64_REG_PC, pc);
+                blocksUntilClockCheck -= live.blocks;
+                remainingInstructions -= live.blocks * live.words;
+                if (quantumLeft) quantumLeft -= live.blocks * live.words;
+                ++accepted;
+                previewInstructions += live.blocks * live.words;
+            }
+        }
+        if (!ready.empty() && ahead.idle()) {
+            size_t id = ready.front();
+            auto& parked = contexts[id];
+            if (id != current && parked.cpu && !parked.resumed && !process.suspended(id) &&
+                parked.synchronization == process.synchronization()) {
+                A64Ahead::Input in{};
+                if (previewInput(id, parked.cpu.get(), in)) {
+                    ahead.submit(in);
+                    ++previews;
+                }
+            }
+        }
+        return pc;
+    }
+#endif
+
     uint64_t resume(std::chrono::steady_clock::time_point next, std::deque<size_t>::iterator it, bool keepCpu) {
         using Clock = std::chrono::steady_clock;
         bool switched = current != *it;
@@ -537,6 +611,9 @@ class Engine final : public Memory {
         // Drop its saved exclusive reservation before it can issue STLXR.
         if (switched) iuwp_clrex(uc);
         process.switchThread(current);
+#if defined(__x86_64__) || defined(_M_X64)
+        const bool eligible = switched && !saved.resumed && saved.synchronization == process.synchronization();
+#endif
         if (saved.resumed) {
             setResult(*saved.resumed);
             saved.resumed.reset();
@@ -544,7 +621,11 @@ class Engine final : public Memory {
         const bool limited = process.beginWorkSlice();
         quantumLeft = !limited && ready.empty() && next == Clock::time_point::max() ? 0 : 65536;
         auto pc = reg(UC_ARM64_REG_PC);
-        return saved.synchronization == process.synchronization() ? pc : process.restartPC(pc);
+        if (saved.synchronization != process.synchronization()) pc = process.restartPC(pc);
+#if defined(__x86_64__) || defined(_M_X64)
+        if (allowAhead && !limited && !process.isSuspended()) pc = previewReady(pc, eligible);
+#endif
+        return pc;
     }
 
     // One 15-bit allowance per half, with the high bit as an overflow
@@ -904,6 +985,9 @@ public:
     ~Engine() override {
         uc_close(uc);
 #if defined(__x86_64__) || defined(_M_X64)
+        if (allowAhead && cpuTiming.start)
+            std::fprintf(stderr, "iNTLookahead offered=%llu accepted=%llu instructions=%llu\n",
+                         previews, accepted, previewInstructions);
         if (bodies && (trace || system_process::bootMetrics()))
             std::fprintf(stderr, "native-bodies published=%llu reused=%llu\n", nativeStats[0], nativeStats[1]);
         if ((peerViews[0] || peerViews[1]) && (trace || system_process::bootMetrics()))
@@ -1154,6 +1238,11 @@ public:
         std::unique_ptr<LaunchdXpc<Process>> registration;
         if (process.prepareRegistration(image.header))
             registration = std::make_unique<LaunchdXpc<Process>>(uc, image.header);
+#if defined(__x86_64__) || defined(_M_X64)
+        const char* preview = std::getenv("IUWP_CPU_LOOKAHEAD");
+        allowAhead = (!preview || std::string_view(preview) != "0") && !registration &&
+                     !recorder && !profile && !trace && !paths.systemMode();
+#endif
         initial.save(uc);
         for (size_t index = 1; index < process.workerEnd(); ++index) idle.push_back(index);
         // A window or a supervising Job owns the worker lifetime. Explicit

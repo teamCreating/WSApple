@@ -7,7 +7,7 @@ Run the correctness checks from the repository root in PowerShell 7 with the iNT
 ./iNT/tools/experiments/p2/run.ps1 -Cores 2,6 -Groups 12
 ```
 
-Choose two available logical CPU indices for the optional comparison. Use a distinct `-Output` directory to keep repeated runs. Archives, executables and CSV files default to `iNT/build/p2`. The production archive keeps its current behavior.
+Choose two available logical CPU indices for the optional comparison. Use a distinct `-Output` directory to keep repeated runs. Archives, executables and CSV files default to `iNT/build/p2`. The production x64 archive now enables register forwarding. The baseline explicitly disables it.
 
 ## Direct edges
 
@@ -19,7 +19,7 @@ The probe asserts successful links as well as register values. Tests exercise wr
 
 Two warmed Unicorn engines execute on separate Windows threads. Each worker owns its registers, JIT and private writable pages. Both use the same guest addresses. Serial and parallel runs use the same workers, CPU assignments, inputs and result checks. Outside measurement, both map one host page and exchange values for 128 rounds per workload. Each writer owns a separate slot. Windows events separate the stores and loads. This tests phased visibility only.
 
-The live iOS scheduler still owns one CPU and switches saved contexts. Concurrent access to its mutable mappings, Mach rights, thread state, exclusive monitors and executable invalidation requires separate coordination. Do not infer application thread safety from the mailbox check.
+The live iOS scheduler owns the authoritative CPU and switches saved contexts. A separate lookahead CPU receives value snapshots only. Concurrent access to its mutable mappings, Mach rights, thread state, exclusive monitors and executable invalidation requires separate coordination. Do not infer application thread safety from the mailbox check.
 
 ## Measurement
 
@@ -38,7 +38,7 @@ Two 12-group runs per CPU pair. The second run also included the shared-page che
 | Mixed | 2, 6 | 7.69% | 5.22% | 24/24 | 1.87× | 1.92× |
 | Mixed | 4, 8 | 6.43% | 5.09% | 23/24 | 1.91× | 1.90× |
 
-The mixed chains consistently consumed fewer cycles. The short chains generally moved in the opposite direction, within local A/A variation. The mixed serial wall time reductions (6.39% and 7.01%) were also within A/A variation (8.97% and 7.69%). Keep the patch experimental until broader dependency patterns and real edge coverage justify changing the default.
+The mixed chains consistently consumed fewer cycles. The short chains generally moved in the opposite direction, within local A/A variation. The mixed serial wall time reductions (6.39% and 7.01%) were also within A/A variation (8.97% and 7.69%). These historical measurements alone did not establish a broad application speedup.
 
 ## Shared page and execution boundaries at e0a5994
 
@@ -129,3 +129,15 @@ The default `run.ps1` command builds `scheduler.cpp` as a standalone C++20 test 
 The page lock protects a conservative generation snapshot when the decoder cannot identify a single reservation stripe. A later conditional or complex fragment validates the snapshot before proceeding. This preserves an uninterrupted monitor across a split while still rejecting a write that restores the same bytes. A fault, thread switch or mapping mutation discards stale state. Aliased host copies require a current mapping generation and write access.
 
 Tests use counts, register values, PCs, queue state and memory contents as pass criteria. Finite event timeouts guard against hangs. No short wall-time delta is interpreted as a speedup. The standalone scheduler remains single-owner. The two-worker fixture models one backing object with one extra alias and explicit host copies. It does not exercise arbitrary application mappings, all host write paths or concurrent live process callbacks. The fallback budget bounds gate occupancy in the tested loops. It cannot prove fairness under arbitrary guest contention.
+
+## x64 application defaults
+
+The normal `iNT/build.ps1` path enables paired loads, paired stores and direct-link register forwarding. Use `-ForwardRegisters:$false` to build a comparison host. Native body replay and publication retain the standard entry layout. The ARM64 host is unchanged.
+
+The application scheduler can prepare a parked thread's counted integer loop while another thread runs. This path is on by default for translated x64 applications outside System Mode, guest tracing, startup training, registration and PC sampling. Set `IUWP_CPU_LOOKAHEAD=0` to disable it. With `IUWP_PROFILE_TRANSLATION=1` the host reports offered previews, accepted previews and instructions committed at shutdown.
+
+The second CPU starts lazily. Its input contains values only. A candidate has at most 32 instructions on one private RX page, one decrement and one conditional back edge. It must account for at least 512 instructions in at most 128 trips. At most one fixed-address aligned scalar load or store can lead the loop. Only resident private data qualifies. The worker executes on private scratch pages and retires translations covering a changed loop. The process owner never waits for an unfinished result when dispatching.
+
+Before publishing the result, the owner rechecks the thread, PC, code, synchronization generation, GPRs, flags, access permissions, memory value and remaining budgets. A pending syscall result, changed input or insufficient allowance leaves normal execution in control. Shared views, exclusive operations and IPC still run on the authoritative CPU. The two-writer stripe protocol is a separate stress fixture and does not own live application memory.
+
+The scheduler suite tests full and partial loops, scalar loads and stores, replaced code, modified registers and memory, revoked or shared mappings, pending results, insufficient instruction and polling budgets and explicit disablement. Tests wait for a preview only to force a deterministic commit or rejection. They do not measure live acceptance rate or frame rate.
