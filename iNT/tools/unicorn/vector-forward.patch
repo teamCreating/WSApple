@@ -1,0 +1,33 @@
+--- a/qemu/tcg/optimize.c
++++ b/qemu/tcg/optimize.c
+@@ -604,3 +604,4 @@
+     int nb_temps, nb_globals;
+     TCGOp *op, *op_next, *prev_mb = NULL;
++    TCGOp *last_vec_store = NULL;
+     struct tcg_temp_info *infos;
+@@ -654,3 +655,25 @@
++        /* Keep a full NEON result live between adjacent vector operations.
++         * Preserve the architectural store for exceptions and hooks. Only
++         * elide a reload from the very same CPU-state slot. A scalar op,
++         * helper, partial store or reused temporary ends the opportunity. */
++        if (opc == INDEX_op_st_vec) {
++            last_vec_store = TCGOP_VECL(op) == TCG_TYPE_V128 - TCG_TYPE_V64 &&
++                             arg_temp(op->args[0])->type == TCG_TYPE_V128 &&
++                             op->args[1] == tcgv_ptr_arg(s, s->cpu_env) ? op : NULL;
++        } else if (last_vec_store && opc != INDEX_op_insn_start) {
++            if (opc == INDEX_op_ld_vec &&
++                TCGOP_VECL(op) == TCGOP_VECL(last_vec_store) &&
++                op->args[1] == last_vec_store->args[1] &&
++                op->args[2] == last_vec_store->args[2]) {
++                tcg_opt_gen_mov(s, op, op->args[0], last_vec_store->args[0]);
++                continue;
++            }
++            if (!(def->flags & TCG_OPF_VECTOR) || nb_oargs != 1 ||
++                op->args[0] == last_vec_store->args[0]) {
++                last_vec_store = NULL;
++            }
++        }
++
+         /* For commutative operations make constant second argument */
+         switch (opc) {
+         CASE_OP_32_64_VEC(add):

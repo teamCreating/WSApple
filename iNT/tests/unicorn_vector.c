@@ -227,6 +227,43 @@ static void extraction(bool fallback) {
     OK(uc_close(uc));
 }
 
+static void vector_chain(void) {
+    // Compare one translated block with individual architectural steps.
+    // Include a reused accumulator, a partial write and a scalar lane edit.
+    const uint32_t code[] = {
+        0x2f08a420, // UXTL V0.8H,V1.8B
+        0x6e004002, // EXT V2.16B,V0.16B,V0.16B,#8
+        0x0e638044, // SMLAL V4.4S,V2.4H,V3.4H
+        0x4ea484a4, // ADD V4.4S,V5.4S,V4.4S
+        0x0e248480, // ADD V0.8B,V4.8B,V4.8B
+        0x4ea08406, // ADD V6.4S,V0.4S,V0.4S
+        0x4e011c20, // MOV V0.B[0],W1
+        0x4ea08407, // ADD V7.4S,V0.4S,V0.4S
+    };
+    uc_engine *block = open_engine(16384, code, sizeof(code));
+    uc_engine *steps = open_engine(16384, code, sizeof(code));
+    for (unsigned seed = 0; seed < 32; ++seed) {
+        put(block, R1, seed);
+        put(steps, R1, seed);
+        for (unsigned r = 0; r < 8; ++r) {
+            uint8_t value[16];
+            for (unsigned b = 0; b < 16; ++b) value[b] = 97 * seed + 41 * r + 17 * b;
+            OK(uc_reg_write(block, UC_ARM64_REG_Q0 + r, value));
+            OK(uc_reg_write(steps, UC_ARM64_REG_Q0 + r, value));
+        }
+        OK(uc_emu_start(block, CODE, CODE + sizeof(code), 0, 0));
+        for (unsigned i = 0; i < sizeof(code) / sizeof(*code); ++i) execute(steps, i);
+        for (unsigned r = 0; r < 8; ++r) {
+            uint8_t got[16], expected[16];
+            OK(uc_reg_read(block, UC_ARM64_REG_Q0 + r, got));
+            OK(uc_reg_read(steps, UC_ARM64_REG_Q0 + r, expected));
+            REQUIRE(!memcmp(got, expected, sizeof(got)));
+        }
+    }
+    OK(uc_close(steps));
+    OK(uc_close(block));
+}
+
 static void contiguous(unsigned page) {
     // LDP/STP Q31,Q7 and wrapping LD1/ST1 lists, all post-indexed on X2.
     const uint32_t code[] = {
@@ -283,6 +320,7 @@ static void contiguous(unsigned page) {
 }
 
 int main(void) {
+    vector_chain();
     contiguous(4096);
     contiguous(16384);
     extraction(false);

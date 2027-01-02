@@ -64,6 +64,8 @@ if ($Architecture -eq 'x64') {
     $neonVector = "$PSScriptRoot/unicorn/neon-vector.patch"
     $inlineNeon = "$PSScriptRoot/unicorn/inline-neon.patch"
     $key += " $((Get-FileHash -LiteralPath $inlineNeon).Hash)"
+    $vectorForward = "$PSScriptRoot/unicorn/vector-forward.patch"
+    $key += " $((Get-FileHash -LiteralPath $vectorForward).Hash)"
     $key += " $((Get-FileHash -LiteralPath $neonVector).Hash)"
     $key += " $((Get-FileHash -LiteralPath $neonF32).Hash)"
     $key += " $((Get-FileHash -LiteralPath $entryPoll).Hash)"
@@ -287,6 +289,9 @@ try {
         (Get-Content -LiteralPath $inlineNeon -Raw).Replace("`r`n", "`n") |
             git -C $repo apply --cached --whitespace=error -
         if ($LASTEXITCODE) { throw 'Cannot inline x64 NEON widening and extraction' }
+        (Get-Content -LiteralPath $vectorForward -Raw).Replace("`r`n", "`n") |
+            git -C $repo apply --cached --whitespace=error -
+        if ($LASTEXITCODE) { throw 'Cannot forward A64 vector results' }
         if ($ForwardRegisters -and $PairedStores) {
             (Get-Content -LiteralPath $ramLoop -Raw).Replace("`r`n", "`n") |
                 git -C $repo apply --cached --whitespace=error -
