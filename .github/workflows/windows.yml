@@ -46,16 +46,13 @@ jobs:
       - name: Package and test the extracted binaries
         run: ./tools/package-windows.ps1 -OutputDirectory "$env:RUNNER_TEMP/runtime"
 
-      - uses: actions/setup-dotnet@v4
-        with:
-          dotnet-version: '10.0.x'
       - name: Build portable WSUAP and MSIX
         env:
           TAG: ${{ steps.metadata.outputs.tag || 'v0.0.0' }}
           VERSION: ${{ steps.metadata.outputs.version || '0.0.0' }}
         run: |
-          ./launcher/test-support.ps1
           ./launcher/build.ps1 -Version $env:VERSION
+          ./launcher/test-native.ps1
           ./tools/package-wsuap.ps1 -Tag $env:TAG -RuntimeZip "$env:RUNNER_TEMP/runtime/hosts.zip" -OutputDirectory "$env:RUNNER_TEMP/dist"
 
       - name: Sign WSUAP and generate checksums

@@ -2,8 +2,9 @@
 
 Choose a single package from the release. The portable ZIP contains the launcher,
 command-line hosts, embedded Python and runtime. Extract it and start
-`WSUAP/build/Launcher/WSUAP.Launcher.exe`. Install the .NET 10 x64 runtime,
-Visual C++ x64 redistributable and PowerShell 7 for portable use.
+`WSUAP/build/Launcher/WSUAP.Launcher.exe`. The launcher runs natively with the bundled Windows App SDK. Install PowerShell 7 and the Visual C++ x64 redistributable for portable use.
+
+When upgrading from a managed launcher, extract the first native ZIP into a new folder. The old updater requires managed files that are absent from native releases. Existing profiles and application directories stay in place.
 
 The MSIX includes those runtimes and installs WSUAP in the Start menu.
 Only trust a publisher you recognize. Verify the public certificate fingerprint

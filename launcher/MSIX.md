@@ -1,9 +1,8 @@
 # WSUAP for Windows x64 · MSIX
 
 The Windows workflow builds both distributions through tools/package-wsuap.ps1.
-It requires Visual Studio 2026 with MSBuild, Windows SDK, C++ redistributables
-and .NET 10. The script stages a separate MSIX project, builds a self-contained
-launcher and adds the portable runtime, PowerShell and notices. The embedded
+It requires Visual Studio 2026 with MSBuild, Windows SDK and C++ redistributables.
+The script stages the same native C++/WinRT executable, XAML and Windows App SDK files as the portable build and adds the portable runtime, PowerShell and notices. The embedded
 Python, firmware extractor, GPU components and associated licenses come from
 the hash-pinned v0.1.3 archive. Update the archive and digest together when
 refreshing these dependencies.

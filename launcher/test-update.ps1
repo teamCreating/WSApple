@@ -28,11 +28,10 @@ function Close-RestartedLauncher([Diagnostics.Process]$Process) {
     throw 'Restarted launcher did not close.'
 }
 $bin = (Resolve-Path "$PSScriptRoot/../build/Launcher").Path
-$assembly = [Reflection.Assembly]::LoadFrom("$bin/WSUAP.Launcher.dll")
-$flags = [Reflection.BindingFlags]'NonPublic,Static'
-$stagePackage = $assembly.GetType('Launcher.Updater').GetMethod('Stage', $flags)
-$parse = $assembly.GetType('Launcher.Support').GetMethod('ParseRelease', $flags)
-$version = [version]$assembly.GetName().Version.ToString(3)
+$checks = "$bin/../LauncherNative/native-checks.exe"
+if (!(Test-Path $checks)) { & "$PSScriptRoot/test-native.ps1" }
+$version = (Get-Item "$bin/WSUAP.Launcher.exe").VersionInfo.FileVersionRaw
+$tag = if ($version.Revision) { "snapshot-$version" } else { "v$($version.ToString(3))" }
 $temp = [IO.Directory]::CreateTempSubdirectory('WSUAP update test ')
 $root = $temp.FullName
 $zip = "$root/test.zip"
@@ -46,39 +45,33 @@ try {
     foreach ($file in 'wsapple.ps1','launcher/install.ps1','iNT/build/iuwp.exe','build/Launcher/check.txt') {
         [IO.File]::WriteAllText("$fixture/$file", 'new')
     }
-    foreach ($ext in 'exe','dll','runtimeconfig.json','deps.json') {
-        Copy-Item -LiteralPath "$bin/WSUAP.Launcher.$ext" -Destination "$fixture/build/Launcher"
+    foreach ($file in 'WSUAP.Launcher.exe','App.xbf','WSUAP.Launcher.pri','Microsoft.UI.Xaml.dll') {
+        Copy-Item -LiteralPath "$bin/$file" -Destination "$fixture/build/Launcher"
     }
     [IO.Compression.ZipFile]::CreateFromDirectory("$root/fixture", $zip)
     $hash = (Get-FileHash -LiteralPath $zip).Hash
-    $metadata = @{ tag_name = "v$version"; assets = @(@{
-        name = "WSUAP-v$version-windows-x64.zip"; digest = "sha256:$hash"; size = (Get-Item $zip).Length
+    $metadata = @{ tag_name = $tag; assets = @(@{
+        name = "WSUAP-$tag-windows-x64.zip"; digest = "sha256:$hash"; size = (Get-Item $zip).Length
     }) } | ConvertTo-Json -Depth 4
-    $document = [Text.Json.JsonDocument]::Parse([string]$metadata)
-    $release = $parse.Invoke($null, @($document.RootElement))
-    if (!$release.Asset -or $release.Version -ne $version) { throw 'Invalid asset selection.' }
-    $only = [Text.Json.JsonDocument]::Parse($metadata.Replace("WSUAP-v$version-windows-x64.zip", 'WSUAP-Launcher-windows-x64.zip'))
-    $launcherRelease = $parse.Invoke($null, @($only.RootElement))
-    if (!$launcherRelease.Asset.LauncherOnly) { throw 'Missing launcher-only update.' }
+    Set-Content "$root/release.json" $metadata
     [void][IO.Directory]::CreateDirectory("$root/build")
     Copy-Item -LiteralPath $bin -Destination "$root/build/Launcher" -Recurse
     [IO.File]::WriteAllText("$root/wsapple.ps1", 'old')
     [IO.File]::WriteAllText("$root/profile.txt", 'preserve')
     foreach ($mode in 'tampered','launcher','locked','full') {
         $stage = [IO.Directory]::CreateDirectory("$root/.update-$([guid]::NewGuid().ToString('N'))").FullName
-        $stream = [IO.MemoryStream]::new([IO.File]::ReadAllBytes($zip))
-        if ($mode -eq 'tampered') { $stream.WriteByte(0); $stream.Position = 0 }
-        try {
-            $asset = if ($mode -eq 'launcher') { $launcherRelease.Asset } else { $release.Asset }
-            $task = $stagePackage.Invoke($null, @($stream, $stage, $version, $asset,
-                [Progress[int]]::new(), [Threading.CancellationToken]::None))
-            [void]$task.GetAwaiter().GetResult()
-            if ($mode -eq 'tampered') { throw 'Accepted a damaged archive.' }
-        } catch [IO.InvalidDataException] {
-            if ($mode -ne 'tampered' -or $_.Exception.Message -notmatch 'SHA-256') { throw }
+        Copy-Item -LiteralPath $zip -Destination "$stage/package.zip"
+        if ($mode -eq 'tampered') {
+            $stream = [IO.File]::OpenWrite("$stage/package.zip")
+            try { $stream.WriteByte(0) } finally { $stream.Dispose() }
+        }
+        $result = & $checks stage "$root/release.json" $stage 2>&1
+        if ($mode -eq 'tampered') {
+            if (!$LASTEXITCODE -or "$result" -notmatch 'SHA-256') { throw "Unexpected result $result" }
             Write-Output 'Damaged package rejected'
             continue
-        } finally { $stream.Dispose() }
+        }
+        if ($LASTEXITCODE) { throw "Staging failed ($mode) $result" }
         [IO.File]::WriteAllText("$root/build/Launcher/check.txt", 'old')
         Copy-Item -LiteralPath "$PSScriptRoot/update.ps1" -Destination $stage
         $lock = if ($mode -eq 'locked') { [IO.File]::Open("$root/build/Launcher/zzz.lock", 'Create', 'Write', 'None') }

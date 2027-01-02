@@ -26,40 +26,20 @@ function Get-VerifiedArchive($Name, $Url, $Digest) {
     $path
 }
 try {
-    $src = "$work/src"
-    [void][IO.Directory]::CreateDirectory("$src/launcher/Assets")
-    Copy-Item "$root/launcher/*" "$src/launcher" -Recurse -Exclude obj,bin,Assets
-    Copy-Item "$root/docs/images" "$src/docs/images" -Recurse
-    & "$src/launcher/icons.ps1"
-    [xml]$manifest = Get-Content "$src/launcher/Package.appxmanifest.in" -Raw
+    $app = "$work/app"
+    Copy-Item -LiteralPath $LauncherDirectory -Destination $app -Recurse -Exclude *.pdb
+    [xml]$manifest = Get-Content "$root/launcher/Package.appxmanifest.in" -Raw
     $manifest.Package.Identity.Version = $identity
-    $manifest.Save("$src/launcher/Package.appxmanifest")
-    $logo = [Drawing.Bitmap]::FromFile("$src/docs/images/wsuap-logo.png")
+    $manifest.Save("$app/AppxManifest.xml")
+    Add-Type -AssemblyName System.Drawing
+    $logo = [Drawing.Bitmap]::FromFile("$root/docs/images/wsuap-logo.png")
     foreach ($size in 44,50,150) {
         $name = if ($size -eq 50) { 'StoreLogo' } else { "Square${size}x${size}Logo" }
         $bitmap = [Drawing.Bitmap]::new($logo,$size,$size)
-        $bitmap.Save("$src/launcher/Assets/$name.png",[Drawing.Imaging.ImageFormat]::Png)
+        $bitmap.Save("$app/Assets/$name.png",[Drawing.Imaging.ImageFormat]::Png)
         $bitmap.Dispose()
     }
     $logo.Dispose()
-    $project = "$src/launcher/WSUAP.Launcher.csproj"
-    [xml]$xml = Get-Content $project -Raw
-    $xml.Project.PropertyGroup.WindowsPackageType = 'MSIX'
-    $xml.Project.PropertyGroup.MsixTaskAssemblyLocation.InnerText = '$(PkgMicrosoft_Windows_SDK_BuildTools_MSIX)\tools\net472\'
-    $xml.Project.PropertyGroup.SelectSingleNode('MsixTaskAssemblyLocation').RemoveAttribute('Condition')
-    $content = $xml.CreateElement('Content')
-    $content.SetAttribute('Include','Assets/*.png')
-    [void]$xml.Project.ItemGroup.AppendChild($content)
-    $xml.Save($project)
-    & "$vs/MSBuild/Current/Bin/amd64/MSBuild.exe" $project /restore /t:Rebuild /v:minimal "/p:Version=$version" /p:Platform=x64 /p:Configuration=Release /p:SelfContained=true /p:AppxPackageSigningEnabled=false /p:GenerateAppxPackageOnBuild=true /p:AppxBundle=Never /p:AppxAutoIncrementPackageRevision=false /p:UapAppxPackageBuildMode=SideloadOnly
-    $app = "$work/app"
-    $package = Get-ChildItem "$src/build/Launcher/AppPackages" -Recurse -Filter *.msix
-    & "$sdk/makeappx.exe" unpack /p $package.FullName /d $app /o | Out-Null
-    # Use the same C++/WinRT application host as the portable installation.
-    Copy-Item "$LauncherDirectory/WSUAP.Launcher.exe" "$app/WSUAP.Launcher.exe" -Force
-    Remove-Item -LiteralPath "$app/AppxBlockMap.xml"
-
-    # Reuse only the redistributable dependencies from the last complete release.
     $seed = Get-VerifiedArchive 'WSUAP-v0.1.3-windows-x64.zip' 'https://github.com/teamCreating/WSUAP/releases/download/v0.1.3/WSUAP-v0.1.3-windows-x64.zip' 'E18F223C970EF769953FF43680329BA6254561E2AB56FF13B318E1396CCB32AF'
     $shell = Get-VerifiedArchive 'PowerShell-7.6.11-win-x64.zip' 'https://github.com/PowerShell/PowerShell/releases/download/v7.6.11/PowerShell-7.6.11-win-x64.zip' '6be9b24d7675e053209e4c7a388f01524d95c8eb083523b45ee40523d91a463a'
     $portable = "$work/portable/WSUAP"
@@ -87,8 +67,11 @@ try {
     }
     [void][IO.Directory]::CreateDirectory("$portable/build")
     Copy-Item $LauncherDirectory "$portable/build/Launcher" -Recurse -Exclude *.pdb
-    $assembly = [Reflection.AssemblyName]::GetAssemblyName("$portable/build/Launcher/WSUAP.Launcher.dll")
-    if ($assembly.Version.ToString() -ne $identity) { throw 'Launcher version mismatch' }
+    $native = Get-Item "$portable/build/Launcher/WSUAP.Launcher.exe"
+    if ([version]$native.VersionInfo.FileVersionRaw -ne [version]$identity) { throw 'Launcher version mismatch' }
+    foreach ($file in 'App.xbf','WSUAP.Launcher.pri','Microsoft.UI.Xaml.dll','update.ps1') {
+        if (!(Test-Path "$portable/build/Launcher/$file")) { throw "Missing native launcher component $file" }
+    }
     & "$portable/iNT/.venv/Scripts/python.exe" -B "$portable/iNT/tools/ipa.py" --help | Out-Null
     [IO.Compression.ZipFile]::CreateFromDirectory("$work/portable","$base.zip")
     [IO.Compression.ZipFile]::ExtractToDirectory($shell,"$app/PowerShell")
@@ -96,10 +79,7 @@ try {
     foreach ($dir in '.', 'PowerShell','iNT/build','iNT/.venv/Scripts','wsm/target/release') {
         Copy-Item "$($crt.FullName)/*.dll" "$app/$dir" -Force
     }
-    $runtime = ((Get-Content "$app/WSUAP.Launcher.runtimeconfig.json" -Raw | ConvertFrom-Json).runtimeOptions.includedFrameworks | Where-Object name -eq "Microsoft.NETCore.App").version
-    $nuget = if ($env:NUGET_PACKAGES) { $env:NUGET_PACKAGES } else { "$HOME/.nuget/packages" }
-    Copy-Item "$nuget/microsoft.netcore.app.runtime.win-x64/$runtime/*.txt" "$app/licenses" -Force
-    Add-Content "$app/THIRD-PARTY.txt" "MSIX includes .NET $runtime, PowerShell (see PowerShell/), and Visual C++ redistributables."
+    Add-Content "$app/THIRD-PARTY.txt" "MSIX includes PowerShell (see PowerShell/) and Visual C++ redistributables."
     if (([xml](Get-Content "$app/AppxManifest.xml" -Raw)).Package.Identity.Version -ne $identity) { throw 'MSIX version mismatch' }
     & "$sdk/makeappx.exe" pack /d $app /p "$base.msix" /o | Select-Object -Last 5
 } finally {

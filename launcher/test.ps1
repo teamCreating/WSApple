@@ -1,9 +1,10 @@
 #requires -Version 7.4
 # Exercise the real WinUI window with an isolated profile. No downloads or boot.
-param([string]$Sysroot, [string]$Ipa, [string]$Identifier, [switch]$ExpectUpdate)
+param([string]$Sysroot, [string]$Ipa, [string]$Identifier, [switch]$ExpectUpdate, [string]$LauncherDirectory)
 $ErrorActionPreference = 'Stop'
 $repo = (Resolve-Path "$PSScriptRoot/..").Path
-$exe = "$repo/build/Launcher/WSUAP.Launcher.exe"
+if (!$LauncherDirectory) { $LauncherDirectory = "$repo/build/Launcher" }
+$exe = Join-Path $LauncherDirectory "WSUAP.Launcher.exe"
 if (!(Test-Path -LiteralPath $exe)) { throw 'Run ./launcher/build.ps1 first.' }
 if ($Ipa -and (!$Sysroot -or !$Identifier)) { throw 'Specify -Sysroot and -Identifier for the IPA test.' }
 Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes
@@ -145,7 +146,11 @@ try {
     Invoke-HomeAction 'ManageFirmware'
     [void](Wait-LauncherElement '下载 IPSW')
     [void](Wait-LauncherElement '使用已有系统目录')
-    Write-Output 'First run OK'
+    $modules = $app.Modules.ModuleName
+    if ($modules -notcontains "Microsoft.UI.Xaml.dll" -or ($modules -match "^(clr|coreclr|hostfxr|hostpolicy)\.dll$")) {
+        throw "Expected a native WinUI process without CLR"
+    }
+    Write-Output "Native WinUI without CLR and first run OK"
     Test-LauncherStorage
     Invoke-HomeAction 'PART_BackButton'
     [void](Wait-LauncherElement 'WelcomeTitle' -ById)

@@ -1,0 +1,12 @@
+<Project DefaultTargets="Build" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <PropertyGroup Label="Globals"><ProjectGuid>{30958ECE-C061-4471-829B-980AF2A1551C}</ProjectGuid></PropertyGroup>
+  <Import Project="WinUI.props" />
+  <ItemGroup>
+    <PRIResource Include="Strings\en-US\Resources.resw" />
+    <ClCompile Include="native\Launcher.cpp" />
+    <ClCompile Include="native\Services.cpp" />
+    <ClCompile Include="$(Packages)\..\miniz.c"><CompileAs>CompileAsC</CompileAs></ClCompile>
+    <ResourceCompile Include="$(Packages)\..\Launcher.rc" />
+  </ItemGroup>
+  <Import Project="WinUI.targets" />
+</Project>

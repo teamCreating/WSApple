@@ -6,7 +6,7 @@
 
 点击启动器标题栏右侧的 Logo，可预览并切换笑脸窗口（默认）、复古电脑、活力手机和蓝绿立方。选择保存在当前用户配置的 `Launcher/logo.txt` 中，重启后仍生效。窗口图标跟随选择，资源管理器中的程序图标固定使用笑脸窗口。构建脚本会从项目原图生成 16 至 256 像素的多尺寸 ICO。
 
-在 Windows 10 22H2 x64 上使用 WinUI 3。构建需要 PowerShell 7.3+、.NET 10 SDK、Visual Studio 2026 Build Tools（含 Windows SDK 和 C++ 工具）、Git、uv，以及[系统模式的本机工具链](../docs/ios-system-mode.md#1-构建图形宿主)。在项目根目录运行以下命令。
+在 Windows 10 22H2 x64 上使用 WinUI 3。构建需要 PowerShell 7.3+、Visual Studio 2026 Build Tools（含 Windows SDK 和 C++ 工具）、Git、uv，以及[系统模式的本机工具链](../docs/ios-system-mode.md#1-构建图形宿主)。在项目根目录运行以下命令。
 
 ```powershell
 # 首次准备系统图形后端。已有 wsm_reims.dll 或外部 WSM_REIMS_DLL 时可跳过。
@@ -15,7 +15,7 @@
 ./build/Launcher/WSUAP.Launcher.exe
 ```
 
-原生入口、窗口、导航和布局在 `native/` 下。构建脚本使用 Windows App SDK 生成的组件清单和 C++/WinRT 投影，通过 .NET 10 宿主在同一进程加载 XAML、现有任务和对话框。请使用构建脚本完成两个部分的编译。WSM 界面和插图的许可见 [WSM-LICENSE.txt](native/WSM-LICENSE.txt)。
+启动器使用 C++/WinRT 和 WinUI 3。应用入口和页面模板位于 `App.xaml` 和 `App.xaml.cpp`，控制器和服务位于 `native/`。构建脚本通过 NuGet 还原 Windows App SDK，并校验 nlohmann/json 和 miniz 下载。启动器进程不依赖 .NET，安装、启动和诊断沿用现有 PowerShell 与 Python 工具。WSM 界面和插图的许可见 [WSM-LICENSE.txt](native/WSM-LICENSE.txt)。
 
 已有 x64 宿主、UIKit、会话桥、系统图形组件、Python 环境和固件工具时，可用 `./launcher/build.ps1` 单独重建界面。构建输出包含 Windows App SDK 运行时。保留项目目录结构，启动器使用仓库里的 iNT 和 PowerShell 脚本。
 
@@ -76,7 +76,7 @@
 - **应用** 可以设置固定尺寸或自动方向、网络、NPU、Metal、强制 UIKit、窗口复用、私有应用组自动选择、剪贴板（自动、进程内私有、独立进程私有、关闭）和 notifyd（自动、强制原版、关闭）。私有剪贴板会启用 UIKit。允许加速仍需驱动、桥接组件和兼容模型。现有环境变量限制继续生效，允许剪贴板只使用应用已有的授权规则。
 - **网络** 两种模式默认关闭。回环可访问本机服务，客户端模式还允许对外 TCP 连接和 DNS。应用设置适用于所有从该启动器新开的 IPA。
 - **诊断** 可以记录会话标准错误、系统启动指标、应用服务调用或完整执行跟踪。开启指标或跟踪会自动保存对应日志，每份最多 256 MiB。跟踪会影响性能，记录可能包含本机路径及应用数据。请按需启用并定期清理。
-- 运行 `./launcher/test-developer.ps1` 可离线验证设置存取、默认参数、独立数据卷、时钟约束和配置校验。
+- 运行 `./launcher/test-native.ps1` 可离线验证旧设置迁移、默认参数、时钟约束和配置校验。
 
 ## 任务进度
 
@@ -88,9 +88,12 @@
 
 - 每次启动都在后台检查 [GitHub 最新版本](https://github.com/teamCreating/WSUAP/releases/latest)，发现新版时自动弹窗。若正在操作，完成后再弹窗。选择「稍后提醒」可保留页内更新入口，下次启动仍会检查。也可手动检查或打开发布页。有兼容的更新包时，点击「更新并重启」并确认，即可在应用内下载、校验和安装。下载期间可以取消。构建时默认读取最近的可达版本标签（如 `v0.1.0` 或 `0.1.1`），也可用 `./launcher/build.ps1 -Version 0.1.1` 显式指定。没有版本信息时仅在手动检查时显示线上版本。
 - 「导出日志」保存 ZIP，包含本次启动器最近 1000 条记录，以及当前配置下最近的系统日志和应用日志各一份（如有，可能来自之前的会话）。分享前请检查本机路径和应用数据。
-- 「新建 GitHub Issue」打开浏览器，预填复现步骤模板、启动器版本、Windows 和 .NET 版本。日志不会自动上传。请补充问题描述并确认提交。
+- 「新建 GitHub Issue」打开浏览器，预填复现步骤模板、启动器版本、Windows 版本和架构。日志不会自动上传。请补充问题描述并确认提交。
 
 ### 应用内更新
+
+从旧版 .NET 启动器首次升级时，旧更新器会检查原有 DLL 和运行时配置。便携版请下载完整 ZIP 并解压到新目录，打开 `build/Launcher/WSUAP.Launcher.exe`。保留原系统、应用目录和用户配置。源码用户可运行 `./launcher/build.ps1`。原生版之间继续支持应用内更新。
+
 
 更新前请关闭其他启动器实例、应用和系统会话。安装目录需要可写，更新时需保留足够空间存放 ZIP 和解压内容。启动器检查 GitHub 资产的大小、SHA-256、目录结构和程序集版本。安装助手等待启动器退出，再替换文件并重新启动。替换失败或新版在 5 秒内异常退出时尝试恢复旧文件。断电或强制终止安装助手时无法保证自动恢复。
 
@@ -100,4 +103,4 @@
 
 使用低于 GitHub 当前发布版的测试构建时，运行 `./launcher/test.ps1 -ExpectUpdate` 可验证连续启动时的弹窗及暂缓更新操作。此测试需要网络连接和可用的更新包。
 
-运行 `./launcher/test-support.ps1` 可离线检查版本解析、ZIP 内容和 Issue 草稿。
+运行 `./launcher/test-native.ps1` 可离线检查发布版本解析、ZIP 内容和空间清理。
