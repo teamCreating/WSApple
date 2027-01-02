@@ -1,0 +1,129 @@
+--- a/include/uc_priv.h
++++ b/include/uc_priv.h
+@@ -366,6 +366,7 @@
+     int hooks_count[UC_HOOK_MAX];
+     bool iuwp_budget;
+     bool iuwp_local_stop;
++    const void *iuwp_stable_tlb;
+     bool iuwp_identity_ram, iuwp_scoped_ram_update;
+     bool iuwp_compact_jit;
+     uint64_t iuwp_cache_base, iuwp_cache_end;
+--- a/qemu/accel/tcg/cputlb.c
++++ b/qemu/accel/tcg/cputlb.c
+@@ -137,6 +137,13 @@
+     int64_t window_len_ns = window_len_ms * 1000 * 1000;
+     bool window_expired = now > desc->window_begin_ns + window_len_ns;
+
++    /* Code using an inlined mask and displacement lives as long as the
++     * engine. Keep that one allocation stable, but still flush all tags
++     * below in tlb_mmu_flush_locked. Other modes continue to resize. */
++    if (fast == uc->iuwp_stable_tlb) {
++        return;
++    }
++
+     if (desc->n_used_entries > desc->window_max_entries) {
+         desc->window_max_entries = desc->n_used_entries;
+     }
+@@ -218,6 +225,21 @@
+         fast->table = g_try_new(CPUTLBEntry, new_size);
+         desc->iotlb = g_try_new(CPUIOTLBEntry, new_size);
+     }
++}
++
++/* Called at translation time only. Keep the usual growth policy for
++ * small working sets, then specialize the first busy Darwin mode. */
++bool iuwp_stable_tlb(struct uc_struct *uc, CPUTLBDescFast *fast)
++{
++    if (!uc->iuwp_identity_ram || !uc->iuwp_local_stop ||
++        TARGET_PAGE_BITS != 14 || uc->iuwp_cache_end <= uc->iuwp_cache_base) {
++        return false;
++    }
++    if (!uc->iuwp_stable_tlb && tlb_n_entries(fast) >= 16384 &&
++        fast->mask <= INT32_MAX) {
++        uc->iuwp_stable_tlb = fast;
++    }
++    return fast == uc->iuwp_stable_tlb;
+ }
+
+ static void tlb_mmu_flush_locked(CPUTLBDesc *desc, CPUTLBDescFast *fast)
+--- a/qemu/tcg/i386/tcg-target.inc.c
++++ b/qemu/tcg/i386/tcg-target.inc.c
+@@ -1715,6 +1715,8 @@
+
+    First argument register is clobbered.  */
+
++bool iuwp_stable_tlb(struct uc_struct *, CPUTLBDescFast *);
++
+ static inline void tcg_out_tlb_load(TCGContext *s, TCGReg addrlo, TCGReg addrhi,
+                                     int mem_index, MemOp opc,
+                                     unsigned span, tcg_insn_unit **label_ptr, int which)
+@@ -1751,13 +1753,31 @@
+     tcg_out_shifti(s, SHIFT_SHR + tlbrexw, r0,
+                    TARGET_PAGE_BITS - CPU_TLB_ENTRY_BITS);
+
+-    tcg_out_modrm_offset(s, OPC_AND_GvEv + trexw, r0, TCG_AREG0,
+-                         TLB_MASK_TABLE_OFS(mem_index) +
+-                         offsetof(CPUTLBDescFast, mask));
+-
+-    tcg_out_modrm_offset(s, OPC_ADD_GvEv + hrexw, r0, TCG_AREG0,
+-                         TLB_MASK_TABLE_OFS(mem_index) +
+-                         offsetof(CPUTLBDescFast, table));
++    CPUArchState *env = uc->cpu->env_ptr;
++    CPUTLBDescFast *fast = &env_tlb(env)->f[TLB_FAST_IDX(mem_index)];
++    int base = r0, index = -1;
++    intptr_t disp = 0;
++    bool stable = !s->native_out && iuwp_stable_tlb(uc, fast);
++    if (stable) {
++        /* An imm32 AND clears the high half too. Both the full tag and
++         * the addend are still loaded from this CPU on every access. */
++        tgen_arithi(s, ARITH_AND, r0, fast->mask, 0);
++        intptr_t delta = (intptr_t)fast->table - (intptr_t)env;
++        if (delta >= INT32_MIN && delta <= INT32_MAX - (int)sizeof(CPUTLBEntry)) {
++            base = TCG_AREG0;
++            index = r0;
++            disp = delta;
++        }
++    } else {
++        tcg_out_modrm_offset(s, OPC_AND_GvEv + trexw, r0, TCG_AREG0,
++                             TLB_MASK_TABLE_OFS(mem_index) +
++                             offsetof(CPUTLBDescFast, mask));
++    }
++    if (index < 0) {
++        tcg_out_modrm_offset(s, OPC_ADD_GvEv + hrexw, r0, TCG_AREG0,
++                             TLB_MASK_TABLE_OFS(mem_index) +
++                             offsetof(CPUTLBDescFast, table));
++    }
+
+     /* If the required alignment is at least as large as the access, simply
+        copy the address and mask.  For lesser alignments, check that we don't
+@@ -1773,8 +1793,8 @@
+     /* Read-modify-write needs BOTH complete tags from the same slot.
+      * MO_ALIGN includes the natural alignment bits in the comparison. */
+     if (which == -1) {
+-        tcg_out_modrm_offset(s, OPC_CMP_GvEv + trexw, r1, r0,
+-                             offsetof(CPUTLBEntry, addr_read));
++        tcg_out_modrm_sib_offset(s, OPC_CMP_GvEv + trexw, r1, base, index, 0,
++                                 disp + (int)offsetof(CPUTLBEntry, addr_read));
+         tcg_out_opc(s, OPC_JCC_long + JCC_JNE, 0, 0, 0);
+         label_ptr[1] = s->code_ptr;
+         s->code_ptr += 4;
+@@ -1782,7 +1802,7 @@
+     }
+
+     /* cmp 0(r0), r1 */
+-    tcg_out_modrm_offset(s, OPC_CMP_GvEv + trexw, r1, r0, which);
++    tcg_out_modrm_sib_offset(s, OPC_CMP_GvEv + trexw, r1, base, index, 0, disp + which);
+
+     // Unicorn: fast path if hookmem is not enable
+     if (!tcg_uc_has_hookmem(s))
+@@ -1810,8 +1830,8 @@
+      * addend in L1 and use the original address as the SIB index. The L
+      * constraint excludes both scratch registers from address inputs. */
+     QEMU_BUILD_BUG_ON(TCG_TARGET_REG_BITS != 64 || TARGET_LONG_BITS != 64);
+-    tcg_out_modrm_offset(s, OPC_MOVL_GvEv + hrexw, r1, r0,
+-                         offsetof(CPUTLBEntry, addend));
++    tcg_out_modrm_sib_offset(s, OPC_MOVL_GvEv + hrexw, r1, base, index, 0,
++                             disp + (int)offsetof(CPUTLBEntry, addend));
+ }
+
+ /*

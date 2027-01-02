@@ -6282,3 +6282,9 @@ Built the patched x64 library and host. The new ARM64 MAX fixture passed for ord
 The x64 single-owner runner already deferred the exit check for 64-bit RAM stores until a helper could actually request a stop. Apply the same policy when storing an X register's low byte, halfword or word. On a miss, dispatch by the memory operand width so that a small store never touches neighboring bytes. Preserve the ordinary translation for byte-swapped operands and nonlocal exits.
 
 Rebuilt the x64 host and installed it for future launches. Added 4 KiB and 16 KiB page-end, cross-page, protected, unmapped and MMIO checks with post-indexed registers. Store, LSE, vector and shared TLB checks passed.
+
+## 2027-01-02 16:00:17 +08:00 — Shorten x64 address translation after the Darwin TLB grows
+
+Specialize new memory operations once the first busy 16 KiB identity-RAM mode reaches at least 16,384 slots. Keep its allocation stable for the lifetime of that CPU, inline the slot mask and use CPU-relative indexed addressing when the table fits a signed displacement. Continue checking the full tag, alignment, permissions and current page addend. A full flush still invalidates every translation. Other modes, small workloads and native body producers retain dynamic lookup. The specialized mode trades further capacity growth for fewer dependent descriptor reads.
+
+Expanded the identity fixture to grow the table with a guest loop before compiling loads, stores and CAS. Verified both cold and grown modes, conflicting addresses 256 MiB apart, tagged aliases, protection changes, unmapping and remapping. Nine x64 translator fixtures and isolated scene input and typing probes passed. Rebuilt and installed the x64 host for future launches. No user app timing runs.

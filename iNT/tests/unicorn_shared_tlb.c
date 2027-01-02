@@ -136,16 +136,44 @@ static uc_err load(uc_engine *uc, uint64_t address, uint64_t expected) {
     return result;
 }
 
-static void verify_identity_data(void) {
+/* Grow the active MMU before compiling the actual load/store blocks.
+ * Reuse the same guest loop across two table reallocations. */
+static void warm_data(uc_engine *uc) {
+    const uint64_t base = UINT64_C(0x200000000);
+    const uint32_t loop[] = {
+        0xf9400002, // ldr x2,[x0]
+        0x91401000, // add x0,x0,#4,lsl #12
+        0xf1000421, // subs x1,x1,#1
+        0x54ffffa1, // b.ne .-12
+    };
+    check(uc_mem_write(uc, CODE + 64, loop, sizeof loop));
+    check(uc_mem_map(uc, base, 2 * PAGES * PAGE, UC_PROT_READ | UC_PROT_WRITE));
+    for (uint64_t pages = 256; pages <= 2 * PAGES; pages *= 8) {
+        uint64_t end;
+        check(uc_reg_write(uc, UC_ARM64_REG_X0, &base));
+        check(uc_reg_write(uc, UC_ARM64_REG_X1, &pages));
+        check(uc_emu_start(uc, CODE + 64, CODE + 64 + sizeof loop, 0, 0));
+        check(uc_reg_read(uc, UC_ARM64_REG_X0, &end));
+        if (end != base + pages * PAGE) exit(29);
+        check(uc_ctl_flush_tlb(uc));
+    }
+    check(uc_mem_unmap(uc, base, 2 * PAGES * PAGE));
+}
+
+static void verify_identity_data(bool warm) {
     uc_engine *uc;
     uc_hook hook;
-    const uint32_t code[] = {0xf9000001, 0xf9400001}; /* str, ldr x1, [x0] */
+    const uint32_t code[] = {
+        0xf9000001, 0xf9400001, /* str, ldr x1, [x0] */
+        0xc8a07c41,             /* cas x0,x1,[x2] */
+    };
     const unsigned rw = UC_PROT_READ | UC_PROT_WRITE;
     const uint64_t tagged = SCRATCH | UINT64_C(0xab00000000000000);
     uint64_t *backing = calloc(2, PAGE);
     if (!backing) exit(16);
     check(uc_open(UC_ARCH_ARM64, UC_MODE_ARM, &uc));
     check(uc_ctl_set_page_size(uc, PAGE));
+    check(uc_ctl_set_cpu_model(uc, UC_CPU_ARM64_MAX));
     check(uc_ctl_tlb_mode(uc, UC_TLB_VIRTUAL));
     check(uc_hook_add(uc, &hook, UC_HOOK_TLB_FILL, identity_fill, NULL, 1, 0));
     check(uc_mem_map(uc, CODE, PAGE, UC_PROT_ALL));
@@ -153,6 +181,8 @@ static void verify_identity_data(void) {
     check(uc_mem_map(uc, DATA, PAGE, rw));
     iuwp_attach_budget(uc, 0, CACHE, CACHE + 2 * PAGE, true);
     iuwp_enable_identity_ram(uc);
+    if (warm) warm_data(uc);
+    fills = 0;
     check(load(uc, DATA, 0));
     check(uc_mem_map_ptr(uc, SCRATCH, 2 * PAGE, rw, backing));
     check(load(uc, DATA, 0));
@@ -211,12 +241,33 @@ static void verify_identity_data(void) {
     check(load(uc, CACHE, 7));
     check(iuwp_paged_unmap(uc, CACHE + PAGE, PAGE));
     if (load(uc, CACHE, 7) != UC_ERR_READ_UNMAPPED) exit(23);
+    const uint64_t collision = DATA + UINT64_C(16384) * PAGE;
+    check(uc_mem_map(uc, collision, PAGE, rw));
+    check(store(uc, DATA, 100));
+    check(store(uc, collision, 200));
+    check(load(uc, DATA, 100));
+    check(load(uc, collision, 200));
+    check(uc_ctl_flush_tlb(uc));
+    check(load(uc, collision, 200));
+    check(load(uc, DATA, 100));
+    for (unsigned i = 0; i < 2; ++i) {
+        uint64_t expected = 100, desired = 101, at = DATA;
+        check(uc_reg_write(uc, UC_ARM64_REG_X0, &expected));
+        check(uc_reg_write(uc, UC_ARM64_REG_X1, &desired));
+        check(uc_reg_write(uc, UC_ARM64_REG_X2, &at));
+        check(uc_emu_start(uc, CODE + 8, CODE + 12, 0, 0));
+        check(uc_reg_read(uc, UC_ARM64_REG_X0, &expected));
+        if (expected != 100 + i) exit(30);
+        check(load(uc, DATA, 101));
+    }
+    check(load(uc, collision, 200));
     check(uc_close(uc));
     puts("identity data TLB retention, alias invalidation, split and dyld fallback passed");
 }
 
 int main(void) {
-    verify_identity_data();
+    verify_identity_data(false);
+    verify_identity_data(true);
     verify_writes();
     uc_engine *uc;
     uc_hook hook;

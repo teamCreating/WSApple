@@ -81,6 +81,8 @@ if ($Architecture -eq 'x64') {
         $key += " $((Get-FileHash -LiteralPath $vectorMemory).Hash)"
         $lseRam = "$PSScriptRoot/unicorn/lse-ram.patch"
         $key += " $((Get-FileHash -LiteralPath $lseRam).Hash)"
+        $stableTlb = "$PSScriptRoot/unicorn/stable-tlb.patch"
+        $key += " $((Get-FileHash -LiteralPath $stableTlb).Hash)"
     }
     $regions = "$PSScriptRoot/unicorn/cache-regions.patch"
     $key += " $((Get-FileHash -LiteralPath $regions).Hash)"
@@ -247,6 +249,9 @@ try {
             (Get-Content -LiteralPath $lseRam -Raw).Replace("`r`n", "`n") |
                 git -C $repo apply --cached --whitespace=error -
             if ($LASTEXITCODE) { throw 'Cannot lower aligned A64 read-modify-write operations' }
+            (Get-Content -LiteralPath $stableTlb -Raw).Replace("`r`n", "`n") |
+                git -C $repo apply --cached --whitespace=error -
+            if ($LASTEXITCODE) { throw 'Cannot specialize busy x64 TLB lookups' }
         }
         (Get-Content -LiteralPath $inlineNeon -Raw).Replace("`r`n", "`n") |
             git -C $repo apply --cached --whitespace=error -
