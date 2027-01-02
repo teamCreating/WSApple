@@ -737,6 +737,7 @@ public:
         return e.filter == -8 && !(e.flags & (remove | vanished | eventError));
     }
     bool takeReturn() { return std::exchange(returning, false); }
+    bool hasCpuBudget(size_t worker) const { return budgets.contains(worker); }
     bool beginSlice(size_t worker) {
         if (budgets.empty() || !budgets.contains(worker)) return false;
         sliceStart = threadTime();

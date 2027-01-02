@@ -19,7 +19,7 @@ The probe asserts successful links as well as register values. Tests exercise wr
 
 Two warmed Unicorn engines execute on separate Windows threads. Each worker owns its registers, JIT and private writable pages. Both use the same guest addresses. Serial and parallel runs use the same workers, CPU assignments, inputs and result checks. Outside measurement, both map one host page and exchange values for 128 rounds per workload. Each writer owns a separate slot. Windows events separate the stores and loads. This tests phased visibility only.
 
-The live iOS scheduler owns the authoritative CPU and switches saved contexts. A separate lookahead CPU receives value snapshots only. Concurrent access to its mutable mappings, Mach rights, thread state, exclusive monitors and executable invalidation requires separate coordination. Do not infer application thread safety from the mailbox check.
+The live iOS scheduler owns the authoritative CPU and switches saved contexts. The scheduling owner coordinates bounded parallel batches. A separate lookahead CPU receives value snapshots only. Concurrent access to its mutable mappings, Mach rights, thread state, exclusive monitors and executable invalidation requires separate coordination. Do not infer application thread safety from the mailbox check.
 
 ## Measurement
 
@@ -130,7 +130,7 @@ The page lock protects a conservative generation snapshot when the decoder canno
 
 Tests use counts, register values, PCs, queue state and memory contents as pass criteria. Finite event timeouts guard against hangs. No short wall-time delta is interpreted as a speedup. The standalone scheduler remains single-owner. The two-worker fixture models one backing object with one extra alias and explicit host copies. It does not exercise arbitrary application mappings, all host write paths or concurrent live process callbacks. The fallback budget bounds gate occupancy in the tested loops. It cannot prove fairness under arbitrary guest contention.
 
-## x64 application defaults
+## x64 application lookahead
 
 The normal `iNT/build.ps1` path enables paired loads, paired stores and direct-link register forwarding. Use `-ForwardRegisters:$false` to build a comparison host. Native body replay and publication retain the standard entry layout. The ARM64 host is unchanged.
 
@@ -138,6 +138,20 @@ The application scheduler can prepare a parked thread's counted integer loop whi
 
 The second CPU starts lazily. Its input contains values only. A candidate has at most 32 instructions on one private RX page, one decrement and one conditional back edge. It must account for at least 512 instructions in at most 128 trips. At most one fixed-address aligned scalar load or store can lead the loop. Only resident private data qualifies. The worker executes on private scratch pages and retires translations covering a changed loop. The process owner never waits for an unfinished result when dispatching.
 
-Before publishing the result, the owner rechecks the thread, PC, code, synchronization generation, GPRs, flags, access permissions, memory value and remaining budgets. A pending syscall result, changed input or insufficient allowance leaves normal execution in control. Shared views, exclusive operations and IPC still run on the authoritative CPU. The two-writer stripe protocol is a separate stress fixture and does not own live application memory.
+Before publishing the result, the owner rechecks the thread, PC, code, synchronization generation, GPRs, flags, access permissions, memory value and remaining budgets. A pending syscall result, changed input or insufficient allowance leaves normal execution in control. The lookahead worker has no writable process view. The scheduler's parallel batches below have a separate shared working set.
 
 The scheduler suite tests full and partial loops, scalar loads and stores, replaced code, modified registers and memory, revoked or shared mappings, pending results, insufficient instruction and polling budgets and explicit disablement. Tests wait for a preview only to force a deterministic commit or rejection. They do not measure live acceptance rate or frame rate.
+
+## Parallel scheduling in translated x64 applications
+
+The normal application path uses `engines/ios/a64_parallel.hpp` from `Engine::resume` after a guest switch. It can run different ARM64 code on several runnable guest threads, including branches, scalar memory operations, stack accesses and NEON. It does not require a particular loop shape. Ordinary execution remains available at every scheduling boundary. System Mode, guest tracing, PC sampling, startup recording and registration bypass the pool.
+
+- **Capacity.** The process affinity mask and an eight-CPU ceiling bound the pool. `IUWP_CPU_EXECUTORS` can lower the ceiling. A value of 1 disables both parallel batches and lookahead. The scheduler creates workers on demand, trims surplus after 16 underused decisions and releases idle workers before an indefinite wait. Each worker owns a Unicorn CPU, a translation cache and a host thread.
+- **Queue ownership.** The owner selects the current thread and distinct ready peers. It skips suspended, previously charged, budget-managed and pending-result threads and contexts with stale synchronization stamps. Other threads keep their queue positions. The clock and instruction budgets are divided before dispatch. A batch grants at most 64 blocks and 4096 instructions per participant. A peer's actual charge follows its saved context to its next quantum.
+- **Writable memory.** The owner stages resident pages referenced by PCs and general registers, including SP, once per guest page. The CPUs map the same writable bytes using `uc_mem_map_ptr`. Aligned single scalar accesses at block entry lock a 64-byte stripe. Larger or dynamic memory blocks hold the writer lock for the whole block. Register-only blocks need no memory lock. The owner waits for all CPUs before applying changed 64-byte lines and saved register state. Reused code addresses retire old translations before unmapping.
+- **Boundaries.** The owner resolves already-resident read-only dyld slots. The workers never invoke Process callbacks. Unsupported blocks, atomics, barriers, system registers and traps stop before entry. The main CPU handles those operations. External file or Mach views, demand paging, executable writes and first-write accounting stay outside the parallel working set. A memory fault or a participant with no completed block discards the batch. The scheduler backs off for eight attempts after a failed dispatch. The private loop preview is still available when a batch cannot run.
+- **Diagnostics.** With `IUWP_PROFILE_TRANSLATION=1`, the shutdown line `iNTParallel` reports completed and rejected batches, committed instructions and observed stores. The lookahead counters are independent. No parallel hit rate or performance improvement is implied by a successful unit test.
+
+### Correctness checks
+
+Run `./iNT/tools/experiments/p2/run.ps1` with two or more available logical CPUs. The standalone tests force pool widths independently of the host affinity cap to exercise oversubscription. Four real block callbacks rendezvous while holding different stripe locks. Other checks cover conflicting updates, changed translations, cross-page paired writes, NEON, partial-batch rollback, suspended and pending threads, quantum charging, spin preemption, repeated growth and retirement. The full-width test checks eight guest contexts with different loop counts against an exact shared sum. The checks use architectural state, memory contents and counters. Timeouts only detect a hung test.

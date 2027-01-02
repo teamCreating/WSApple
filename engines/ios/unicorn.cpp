@@ -32,6 +32,7 @@ extern "C" void iuwp_dispatch_stats(uc_engine*, uint64_t[15]);
 
 #if defined(__x86_64__) || defined(_M_X64)
 #include "a64_ahead.hpp"
+#include "a64_parallel.hpp"
 #endif
 
 namespace iuwp {
@@ -378,6 +379,7 @@ class Engine final : public Memory {
         std::unique_ptr<uc_context, decltype(&uc_context_free)> cpu{nullptr, uc_context_free};
         uint64_t synchronization = 0;
         std::optional<Result> resumed;
+        unsigned parallelDebt = 0;
         void save(uc_engine* uc) {
             if (!cpu) {
                 uc_context* raw = nullptr;
@@ -487,6 +489,7 @@ class Engine final : public Memory {
             }
             if (closing()) return 0;
 #if defined(__x86_64__) || defined(_M_X64)
+            if (next == Clock::time_point::max()) parallel.park();
             if (smallDaemonCache) iuwp_trim_jit(uc, &trimmedGeneration);
 #endif
             const auto waitStart = cpuTiming.start ? ns() : 0;
@@ -532,8 +535,109 @@ class Engine final : public Memory {
 
 #if defined(__x86_64__) || defined(_M_X64)
     A64Ahead ahead;
+    A64Parallel parallel;
+    bool allowParallel = false;
+    unsigned parallelBackoff = 0;
+    Context active;
     bool allowAhead = false;
     uint64_t previews = 0, accepted = 0, previewInstructions = 0;
+
+    bool runParallel(uint64_t& pc) {
+        if (parallel.limit < 2 || ready.empty() || blocksUntilClockCheck < 2 ||
+            remainingInstructions < 2 || !quantumLeft) {
+            parallel.trim(0);
+            return false;
+        }
+        if (parallelBackoff) {
+            --parallelBackoff;
+            parallel.trim(0);
+            return false;
+        }
+        A64Parallel::Batch batch;
+        std::vector<A64Parallel::Task> tasks;
+        const auto limit = std::min<uint64_t>({parallel.limit, blocksUntilClockCheck,
+                                               remainingInstructions, quantumLeft - 1});
+        auto rights = [&](uint64_t page) { return process.parallelProtection(page); };
+        if (limit < 2 || !(rights(round_down(pc)) & UC_PROT_EXEC)) {
+            parallel.trim(0);
+            return false;
+        }
+        tasks.push_back({current, pc, nullptr});
+        for (size_t id : ready) {
+            if (tasks.size() == limit) break;
+            auto& saved = contexts[id];
+            if (!saved.cpu || saved.resumed || saved.parallelDebt || !process.parallelRunnable(id) ||
+                saved.synchronization != process.synchronization() ||
+                std::any_of(tasks.begin(), tasks.end(), [id](auto t) { return t.id == id; })) continue;
+            uint64_t address{};
+            check(uc_context_reg_read(saved.cpu.get(), UC_ARM64_REG_PC, &address));
+            if (!(address & 3) && (rights(round_down(address)) & UC_PROT_EXEC))
+                tasks.push_back({id, address, saved.cpu.get()});
+        }
+        if (tasks.size() < 2) {
+            parallel.trim(0);
+            return false;
+        }
+        active.save(uc);
+        tasks.front().context = active.cpu.get();
+        batch.blockLimit = std::min<unsigned>(64, blocksUntilClockCheck / tasks.size());
+        batch.instructionLimit = unsigned(std::min<uint64_t>({4096, remainingInstructions / tasks.size(),
+                                                              quantumLeft - 1}));
+        auto stage = [&](uint64_t address) -> A64Parallel::Page* {
+            if (auto* existing = batch.find(address)) return existing;
+            auto base = round_down(address);
+            unsigned prot = rights(base);
+            if (!prot) return nullptr;
+            auto page = std::make_unique<A64Parallel::Page>();
+            page->base = base;
+            page->rights = prot;
+            uint64_t physical = base;
+            if (cache && cache->overlaps(base, kPage)) {
+                // Only already-resident, read-only dyld slots. Never fault a
+                // page or expose the physical cache arena to a guest lane.
+                if (prot & UC_PROT_WRITE || base < cache->base()) return nullptr;
+                auto index = (base - cache->base()) / kPage;
+                if (index / chunkPages >= slots.size() || !slots[index / chunkPages] ||
+                    !(*slots[index / chunkPages])[index % chunkPages]) return nullptr;
+                physical = slotAddress(base);
+            }
+            if (uc_mem_read(uc, physical, page->bytes.data(), kPage)) return nullptr;
+            if (prot & UC_PROT_WRITE)
+                page->original = std::make_unique<decltype(page->bytes)>(page->bytes);
+            batch.pages.push_back(std::move(page));
+            return batch.pages.back().get();
+        };
+        // Stage only resident pages. A pointer chase outside this bounded
+        // working set faults on a disposable CPU and invalidates the batch.
+        for (auto t : tasks) {
+            if (!stage(t.pc)) return false;
+            for (unsigned r = 0; r < 32; ++r) {
+                uint64_t address = 0;
+                int reg = r == 31 ? int(UC_ARM64_REG_SP) : A64Ahead::reg(r);
+                check(uc_context_reg_read(t.context, reg, &address));
+                if (address) stage(address);
+            }
+        }
+        auto generation = process.synchronization();
+        if (!parallel.run(batch, tasks)) {
+            parallelBackoff = 8;
+            return false;
+        }
+        if (closing() || process.isSuspended() || generation != process.synchronization() ||
+            std::chrono::steady_clock::now() >= deadline) return false;
+        // All workers have released their mappings. The owner is the only
+        // publisher and no guest can observe partially committed CPU state.
+        for (auto& page : batch.pages)
+            page->commit([this](auto address, auto bytes, auto length) { write(address, bytes, length); });
+        parallel.publish(tasks, remainingInstructions, blocksUntilClockCheck,
+            [&](size_t id, unsigned count) {
+                if (id == current) quantumLeft -= count;
+                else contexts[id].parallelDebt = count;
+            });
+        check(uc_context_restore(uc, active.cpu.get()));
+        pc = reg(UC_ARM64_REG_PC);
+        return true;
+    }
 
     bool previewInput(size_t id, uc_context* saved, A64Ahead::Input& in) {
         auto readReg = [&](int reg, void* out) {
@@ -623,7 +727,13 @@ class Engine final : public Memory {
         auto pc = reg(UC_ARM64_REG_PC);
         if (saved.synchronization != process.synchronization()) pc = process.restartPC(pc);
 #if defined(__x86_64__) || defined(_M_X64)
-        if (allowAhead && !limited && !process.isSuspended()) pc = previewReady(pc, eligible);
+        auto charged = std::exchange(saved.parallelDebt, 0u);
+        if (quantumLeft) quantumLeft -= charged;
+        if (allowParallel && ready.empty()) parallel.trim(0);
+        if (!limited && !process.isSuspended()) {
+            bool ran = allowParallel && !ready.empty() && eligible && !charged && runParallel(pc);
+            if (!ran && allowAhead) pc = previewReady(pc, eligible);
+        }
 #endif
         return pc;
     }
@@ -988,6 +1098,9 @@ public:
         if (allowAhead && cpuTiming.start)
             std::fprintf(stderr, "iNTLookahead offered=%llu accepted=%llu instructions=%llu\n",
                          previews, accepted, previewInstructions);
+        if (allowParallel && cpuTiming.start)
+            std::fprintf(stderr, "iNTParallel completed=%llu rejected=%llu instructions=%llu writes=%llu\n",
+                         parallel.completed, parallel.rejected, parallel.executed, parallel.writes);
         if (bodies && (trace || system_process::bootMetrics()))
             std::fprintf(stderr, "native-bodies published=%llu reused=%llu\n", nativeStats[0], nativeStats[1]);
         if ((peerViews[0] || peerViews[1]) && (trace || system_process::bootMetrics()))
@@ -1240,8 +1353,10 @@ public:
             registration = std::make_unique<LaunchdXpc<Process>>(uc, image.header);
 #if defined(__x86_64__) || defined(_M_X64)
         const char* preview = std::getenv("IUWP_CPU_LOOKAHEAD");
-        allowAhead = (!preview || std::string_view(preview) != "0") && !registration &&
+        allowAhead = parallel.limit > 1 && (!preview || std::string_view(preview) != "0") && !registration &&
                      !recorder && !profile && !trace && !paths.systemMode();
+        allowParallel = parallel.limit > 1 && !registration && !recorder && !profile &&
+                        !trace && !paths.systemMode();
 #endif
         initial.save(uc);
         for (size_t index = 1; index < process.workerEnd(); ++index) idle.push_back(index);

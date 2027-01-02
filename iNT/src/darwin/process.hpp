@@ -5014,6 +5014,9 @@ public:
     }
     bool workPending() { return (idleWorkers || !atThreadLimit()) && work.pending(*this); }
     bool beginWorkSlice() { return work.beginSlice(current); }
+    bool parallelRunnable(size_t id) const {
+        return !suspended(id) && !work.hasCpuBudget(id);
+    }
     void endWorkSlice() { work.endSlice(current); }
     bool canResume(size_t index, std::chrono::steady_clock::time_point& wake) {
         return !suspended(index) && work.eligible(index, wake);
@@ -5154,6 +5157,18 @@ public:
         }
         return {thread.workqueueStart, top & ~15ull,
                 {self, port, state.stack, list, flags, events.size()}};
+    }
+    // All guest pthreads can share process RAM. External views and first
+    // writes that require resource accounting remain on the owning CPU.
+    unsigned parallelProtection(uint64_t base) const {
+        auto it = pages.find(base);
+        if (it == pages.end()) return 0;
+        const auto& p = it->second;
+        if (!p.resident() || p.media || p.view || p.purgeState || !(p.prot & 1)) return 0;
+        if (p.prot & 4) return (p.prot & 2) ? 0 : p.prot;
+        if (p.fileBacked || (membership.memoryLimitMB && p.charge != Charge::privatePage))
+            return p.prot & ~2u;
+        return p.prot;
     }
     // Lookahead must not fault in memory, bypass first-write accounting or
     // speculate on a view whose backing can change outside this process.
