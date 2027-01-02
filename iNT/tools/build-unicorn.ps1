@@ -98,6 +98,10 @@ if ($Architecture -eq 'x64') {
         $key += " forward $((Get-FileHash -LiteralPath $forward).Hash)"
         $sharedPoll = "$PSScriptRoot/unicorn/shared-poll.patch"
         $key += " $((Get-FileHash -LiteralPath $sharedPoll).Hash)"
+        if ($PairedStores) {
+            $ramLoop = "$PSScriptRoot/unicorn/ram-loop.patch"
+            $key += " $((Get-FileHash -LiteralPath $ramLoop).Hash)"
+        }
     }
     $nativeInclude = "$PSScriptRoot/unicorn/native-bodies.inc"
     $key += " $((Get-FileHash -LiteralPath $nativeBodies).Hash) $((Get-FileHash -LiteralPath $nativeInclude).Hash)"
@@ -271,6 +275,11 @@ try {
         (Get-Content -LiteralPath $inlineNeon -Raw).Replace("`r`n", "`n") |
             git -C $repo apply --cached --whitespace=error -
         if ($LASTEXITCODE) { throw 'Cannot inline x64 NEON widening and extraction' }
+        if ($ForwardRegisters -and $PairedStores) {
+            (Get-Content -LiteralPath $ramLoop -Raw).Replace("`r`n", "`n") |
+                git -C $repo apply --cached --whitespace=error -
+            if ($LASTEXITCODE) { throw 'Cannot coalesce ARM64 RAM loops' }
+        }
     }
     if ($Architecture -eq 'arm64') {
         # Only modify the temporary index. Upstream emits x86 instructions

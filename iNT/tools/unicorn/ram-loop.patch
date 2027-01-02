@@ -1,0 +1,227 @@
+--- a/qemu/include/tcg/tcg.h
++++ b/qemu/include/tcg/tcg.h
+@@ -631,6 +631,14 @@
+     return ((desc & IUWP_Q_LIST) ? desc + i : desc >> (5 * i)) & 31;
+ }
+
++/* Pass the decoded loop shape as one immediate, never a TB pointer. */
++typedef union IuwpRamLoop {
++    struct {
++        uint8_t stride, dst, count, value, second, src, mmu, insns;
++    };
++    uint64_t bits;
++} IuwpRamLoop;
++
+ struct TCGContext {
+     uint8_t *pool_cur, *pool_end;
+     TCGPool *pool_first, *pool_current, *pool_first_large;
+@@ -649,6 +657,8 @@
+     struct IuwpNativeSection *native_out;
+     uint64_t *native_stats;
+     uint32_t native_words[16];
++    unsigned ram_loop_mmu;
++    uint64_t ram_loop_steps;
+     unsigned native_count, native_end;
+     bool native_relative;
+
+--- a/qemu/tcg/tcg.c
++++ b/qemu/tcg/tcg.c
+@@ -914,6 +914,7 @@
+ void tcg_func_start(TCGContext *s)
+ {
+     tcg_pool_reset(s);
++    s->ram_loop_mmu = 0;
+     s->native_count = s->native_end = 0;
+     s->native_relative = false;
+     s->nb_temps = s->nb_globals;
+@@ -3882,6 +3883,66 @@
+     *skip = s->code_ptr - skip - 1;
+ }
+
++void iuwp_run_ram_loop(CPUArchState *, uint64_t);
++
++/* A complete self-loop only. The ordinary body executes its last iteration,
++ * including the original SUBS, conditional branch and all exit handling. */
++static uint64_t iuwp_decode_ram_loop(TCGContext *s, TranslationBlock *tb)
++{
++    unsigned n = tb->icount;
++    const uint32_t *w = s->native_words;
++    if ((n != 3 && n != 5 && n != 6) || n != s->native_count ||
++        tb->size != 4 * n || !s->uc->iuwp_budget || s->uc->iuwp_dispatch_stats ||
++        (tb->cflags & (CF_NOCACHE | CF_LAST_IO | CF_USE_ICOUNT | CF_PARALLEL)) ||
++        HOOK_EXISTS(s->uc, UC_HOOK_CODE) || HOOK_EXISTS(s->uc, UC_HOOK_BLOCK) ||
++        HOOK_EXISTS(s->uc, UC_HOOK_TCG_OPCODE) || HOOK_EXISTS(s->uc, UC_HOOK_MEM_FETCH)) {
++        return 0;
++    }
++    IuwpRamLoop d = { .bits = 0 };
++    d.insns = n;
++    d.mmu = s->ram_loop_mmu - 1;
++    d.dst = (w[0] >> 5) & 31;
++    d.value = w[0] & 31;
++    d.count = w[n - 2] & 31;
++    if (d.dst == 31 || d.count == 31 || d.count == d.dst) return 0;
++    unsigned cond;
++    if (n == 3) {
++        if (d.value == d.dst || d.value == d.count) return 0;
++        if ((w[0] & ~1023u) == 0x38001400u) {
++            d.stride = 1;
++            cond = 1; /* NE */
++        } else if ((w[0] & ~1023u) == 0xf8008400u) {
++            d.stride = 8;
++            cond = 2; /* HS includes the subtraction reaching zero */
++        } else return 0;
++    } else {
++        /* STP or STNP with no writeback, followed by explicit ADD. */
++        if ((w[0] & 0xfeff8000u) != 0xac000000u) return 0;
++        d.second = (w[0] >> 10) & 31;
++        cond = 8; /* HI */
++        if (n == 5) {
++            d.stride = 64;
++            if (w[1] != w[0] + (2u << 15)) return 0;
++        } else {
++            /* Pipeline: the store consumes the preceding pair, then
++             * LDP/LDNP loads the next pair into those same registers. */
++            d.stride = 32;
++            d.src = (w[2] >> 5) & 31;
++            if (d.src == 31 || d.src == d.dst || d.src == d.count ||
++                d.second == d.value ||
++                (w[2] & ~0x01000000u) != (0xac400000u | (d.second << 10) |
++                                           (d.src << 5) | d.value) ||
++                w[3] != 0x91008000u + 33u * d.src) return 0;
++        }
++        if (w[n == 5 ? 2 : 1] != 0x91000000u + (d.stride << 10) + 33u * d.dst)
++            return 0;
++    }
++    if (w[n - 2] != 0xf1000000u + (d.stride << 10) + 33u * d.count ||
++        w[n - 1] != (0x54000000u | (((1u - n) & 0x7ffffu) << 5) | cond))
++        return 0;
++    return d.bits;
++}
++
+ #include "native-bodies.inc"
+
+ int tcg_gen_code(TCGContext *s, TranslationBlock *tb)
+@@ -3991,6 +4052,13 @@
+                 tcg_abort();
+             }
+             tb->iuwp_resume = tcg_current_code_size(s);
++        }
++        uint64_t loop = s->ram_loop_mmu && !tb->iuwp_input ? iuwp_decode_ram_loop(s, tb) : 0;
++        if (loop) {
++            /* No live temporaries or forwarded input at this point. */
++            tcg_out_mov(s, TCG_TYPE_PTR, tcg_target_call_iarg_regs[0], TCG_AREG0);
++            tcg_out_movi(s, TCG_TYPE_I64, tcg_target_call_iarg_regs[1], loop);
++            tcg_out_call(s, (tcg_insn_unit *)iuwp_run_ram_loop);
+         }
+     }
+     s->iuwp_store_end = NULL;
+--- a/qemu/target/arm/translate-a64.c
++++ b/qemu/target/arm/translate-a64.c
+@@ -14811,7 +14811,18 @@
+     s->pc_curr = s->base.pc_next;
+     insn = arm_ldl_code(env, s->base.pc_next, s->sctlr_b);
+     TCGContext *record = s->uc->tcg_ctx;
+-    if ((record->native_in || record->native_out) &&
++    /* Reuse the native recorder only for plausible loop heads. Never
++     * probe code ahead of the normal decoder or across a TB boundary. */
++    if (s->base.num_insns == 1 && !record->native_in && !record->native_out &&
++        ((insn & 0xfffffc00u) == 0x38001400u || /* STRB post #1 */
++         (insn & 0xfffffc00u) == 0xf8008400u || /* STR post #8 */
++         (insn & 0xfeff8000u) == 0xac000000u) && /* STP/STNP Q offset 0 */
++        record->iuwp_entry_poll && s->uc->iuwp_identity_ram && iuwp_pair_q(s) &&
++        !s->base.singlestep_enabled && !s->ss_active && !s->btype &&
++        !s->fp_excp_el && vec_full_reg_size(s) == 16) {
++        record->ram_loop_mmu = get_mem_index(s) + 1;
++    }
++    if ((record->native_in || record->native_out || record->ram_loop_mmu) &&
+         record->native_count < ARRAY_SIZE(record->native_words)) {
+         record->native_words[record->native_count++] = insn;
+     }
+--- a/qemu/accel/tcg/cputlb.c
++++ b/qemu/accel/tcg/cputlb.c
+@@ -432,6 +432,85 @@
+     }
+ }
+
++uint64_t iuwp_ram_loop_steps(uc_engine *uc)
++{
++    return uc->tcg_ctx->ram_loop_steps;
++}
++
++/* The entry poll already charged one iteration. Leave a complete, direct
++ * RAM iteration for the translated body on both pages. That guarantees
++ * SUBS refreshes NZCV before any callback, exception or budget poll. */
++void iuwp_run_ram_loop(CPUArchState *env, uint64_t bits)
++{
++    IuwpRamLoop d = { .bits = bits };
++    uc_engine *uc = env->uc;
++    CPUState *cpu = env_cpu(env);
++    uint32_t budget = cpu_neg(cpu)->iuwp_budget;
++    uint64_t dst = env->xregs[d.dst], count = env->xregs[d.count];
++    if (count < d.stride || (budget & 0x80008000u) ||
++        cpu_loop_exit_requested(cpu) || dst >> 55) return;
++
++    unsigned step = d.stride;
++    unsigned span = TARGET_PAGE_SIZE - (dst & ~TARGET_PAGE_MASK);
++    if (step == 32) {
++        uint64_t src = env->xregs[d.src];
++        if (src >> 55) return;
++        unsigned read_span = TARGET_PAGE_SIZE - (src & ~TARGET_PAGE_MASK);
++        span = MIN(span, read_span);
++    }
++    if (span < 2 * step) return;
++    unsigned n = span / step - 1;
++    /* HS repeats even when the subtraction just reached zero. */
++    n = MIN(n, (count - (step != 8)) / step);
++    n = MIN(n, 0x7fffu - (budget >> 16));
++    n = MIN(n, (0x7fffu - (budget & 0xffff)) / d.insns);
++    if (!n) return;
++
++    CPUTLBEntry *out = tlb_entry(env, d.mmu, dst);
++    if (tlb_addr_write(out) != (dst & TARGET_PAGE_MASK)) return;
++    uint8_t *to = (uint8_t *)(dst + out->addend);
++    unsigned bytes = n * step;
++    if (step == 32) {
++        uint64_t src = env->xregs[d.src];
++        CPUTLBEntry *in = tlb_entry(env, d.mmu, src);
++        if (in->addr_read != (src & TARGET_PAGE_MASK)) return;
++        uint8_t *from = (uint8_t *)(src + in->addend);
++        if ((uintptr_t)to - (uintptr_t)from < bytes ||
++            (uintptr_t)from - (uintptr_t)to < bytes) return;
++        uint64_t *lo = aa64_vfp_qreg(env, d.value);
++        uint64_t *hi = aa64_vfp_qreg(env, d.second);
++        memcpy(to, lo, 16);
++        memcpy(to + 16, hi, 16);
++        memcpy(to + 32, from, bytes - 32);
++        memcpy(lo, from + bytes - 32, 16);
++        memcpy(hi, from + bytes - 16, 16);
++        env->xregs[d.src] += bytes;
++    } else if (step == 64) {
++        uint64_t *lo = aa64_vfp_qreg(env, d.value);
++        uint64_t *hi = aa64_vfp_qreg(env, d.second);
++        if (lo[0] == lo[1] && lo[0] == (uint8_t)lo[0] * UINT64_C(0x0101010101010101) &&
++            lo[0] == hi[0] && lo[0] == hi[1]) {
++            memset(to, (uint8_t)lo[0], bytes);
++        } else {
++            for (unsigned i = 0; i < bytes; i += 32) {
++                memcpy(to + i, lo, 16);
++                memcpy(to + i + 16, hi, 16);
++            }
++        }
++    } else {
++        uint64_t x = d.value == 31 ? 0 : env->xregs[d.value];
++        if (step == 1 || x == (uint8_t)x * UINT64_C(0x0101010101010101)) {
++            memset(to, (uint8_t)x, bytes);
++        } else {
++            for (unsigned i = 0; i < bytes; i += 8) memcpy(to + i, &x, 8);
++        }
++    }
++    env->xregs[d.dst] += bytes;
++    env->xregs[d.count] -= bytes;
++    cpu_neg(cpu)->iuwp_budget = budget + n * (0x10000u + d.insns);
++    uc->tcg_ctx->ram_loop_steps += n;
++}
++
+ /* The iOS runner maps only RAM, with the dyld physical slots confined
+  * to the cache range. Outside it, data addresses are identity mapped
+  * after stripping the top byte. All TBI0 aliases share one main slot,

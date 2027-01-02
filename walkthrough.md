@@ -6318,3 +6318,9 @@ A new indirect-return check failed on the parent when unrelated heap data shared
 Generate a pair of carry and overflow outputs from the processor flags after a width-specific compare or add. Subtraction reads the no-borrow condition. Addition preserves the carry flag for immediate increments. Keep the ordinary TCG result and N/Z expressions so propagation and dead-result elimination still apply. Retain the original implementation outside the budgeted x64 path.
 
 The regular x64 build now runs 14,000 CMP and conditional branch checks plus 2,000 ADDS, SUBS, CCMN and CCMP cases with aliased inputs, immediate increments, NZCV reads, ADC and conditional flag consumers. These and eight memory, branch, vector and syscall fixtures passed. Isolated input wake, modal sheet and full-screen transitions, retained windows and keyboard entry passed with the rebuilt runtime. No app timing comparison.
+
+## 2027-01-02 16:27:38 +08:00 — Batch page-local AArch64 stores and pipelined copies on x64
+
+Existing Application Mode samples showed recurring short store and copy loops. Recognize complete self-branches by their instruction semantics and register relationships during normal decoding. Let the x64 host perform the repeated work on plain TLB hits. Bound both sides by the current page and both scheduler counters. Keep the last iteration in the translated body to preserve branch flags, pipeline state, and poll boundaries. Leave overlap, faults, instrumentation and native body publication on their original routes.
+
+Built a standalone host from main plus this change, excluding concurrent worktree edits. The new differential fixture checks 12 cases including exact byte and vector contents, callback counts, register state, page faults and explicit evidence of batching. All 12 CPU fixture executables passed, as did the isolated input wake and keyboard lifecycle fixtures. No user applications were relaunched or timed.
