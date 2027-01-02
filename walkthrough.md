@@ -6376,3 +6376,11 @@ Verified the standalone build, 192 differential cases, tail invalidation, two el
 Previously sampled image processing code repeatedly widens bytes, rotates halves and multiplies the newly produced lanes. Let the TCG optimizer reuse a live 128-bit result on an exact reload of the same CPU-state slot. Keep the architectural store. Stop at scalar operations, helpers, partial stores or redefinitions of the source temporary. Include the patch in the x64 build signature.
 
 Added a block versus single-step test across 32 input patterns with accumulator overlap, low-half output and scalar lane writes. A separate diagnostic archive confirmed forwarding occurs. The production archive passed the vector, floating point, shared TLB and RAM loop fixtures. The rebuilt host passed ten isolated desktop checks covering input, modal motion, window reuse, typing, scrolling and layer composition. No user app was restarted or timed.
+
+## 2027-01-02 17:13:29 +08:00 — Link the taken A64 conditional edge directly on x64
+
+Swift runtime pages in the existing page switch samples contain frequent compare, zero and bit-test branches. Use the aligned Jcc displacement as the second link when its unique forward label begins the second direct exit. Keep CMP/TEST adjacent to Jcc, preserve the slow PC write and return stub for invalidation, and keep native publication and replay separate.
+
+Branch, compare, budget, native and indirect fixtures passed including 14,000 condition cases, 2,000 flag consumers, target replacement and execution revocation. Modal dismissal missed a middle frame once and passed on isolated rerun. No assertion was relaxed.
+
+A single private desktop Application Mode check used 390x844, isolated accepted preferences, network off, frame markers, Metal and DirectComposition. The real Musiver screens matched at 10.89 s from welcome to the server list and 19.60 s from clicking Navidrome to the configuration form. The latter spent 17.84 s between release and compose and 0.28 s in paint. These are absolute observations, not a controlled speedup or a WinUI shell measurement. A separate first-use attempt exposed a stale welcome image after consent and was excluded.

@@ -1,0 +1,108 @@
+--- a/qemu/include/tcg/tcg.h
++++ b/qemu/include/tcg/tcg.h
+@@ -625,4 +625,6 @@
+     tcg_insn_unit *iuwp_store_end;
+     uint8_t iuwp_stored;
++    TCGLabel *iuwp_cond_label;
++    uint16_t iuwp_cond_offset;
+     const struct IuwpNativeSection *native_in;
+     const struct IuwpNativeSection *native_peers[2];
+--- a/qemu/tcg/tcg.c
++++ b/qemu/tcg/tcg.c
+@@ -3988,4 +3988,27 @@
+     s->iuwp_store_end = NULL;
++    /* Only a single-reference label immediately followed by the second
++     * direct exit can lend its conditional displacement to the linker. */
++    s->iuwp_cond_label = NULL;
++    s->iuwp_cond_offset = 0;
++    if (s->iuwp_entry_poll && s->tb_jmp_insn_offset &&
++        !s->native_in && !s->native_out && !tb->iuwp_indirect) {
++        int left = 6;
++        QTAILQ_FOREACH_REVERSE(op, &s->ops, link) {
++            if (op->opc == INDEX_op_goto_tb) {
++                TCGOp *prev = QTAILQ_PREV(op, link);
++                if (op->args[0] == 1 && prev && prev->opc == INDEX_op_set_label) {
++                    TCGLabel *l = arg_label(prev->args[0]);
++                    if (l->refs == 1) {
++                        s->iuwp_cond_label = l;
++                    }
++                }
++                break;
++            }
++            if (!--left || op->opc == INDEX_op_insn_start) {
++                break;
++            }
++        }
++    }
+     size_t body_start = tcg_current_code_size(s);
+     num_insns = -1;
+     QTAILQ_FOREACH(op, &s->ops, link) {
+--- a/qemu/tcg/i386/tcg-target.inc.c
++++ b/qemu/tcg/i386/tcg-target.inc.c
+@@ -1374,3 +1374,33 @@
++static void tcg_out_nopn(TCGContext *s, int n);
++static _Thread_local uint64_t iuwp_cond_sites;
++
++uint64_t iuwp_conditional_sites(void)
++{
++    return iuwp_cond_sites;
++}
++
++/* An aligned rel32 is the same atomic patch site for Jcc and JMP.
++ * Place padding before CMP/TEST so the compare and Jcc stay adjacent.
++ * Only register and immediate operands are used by tcg_out_cmp here. */
++static void iuwp_align_jcc(TCGContext *s, tcg_insn_unit *start,
++                            TCGLabel *label, int small)
++{
++    if (label != s->iuwp_cond_label || small || label->has_value) {
++        return;
++    }
++    unsigned pad = -(uintptr_t)(s->code_ptr + 2) & 3;
++    if (pad) {
++        size_t bytes = s->code_ptr - start;
++        memmove(start + pad, start, bytes);
++        s->code_ptr = start;
++        tcg_out_nopn(s, pad);
++        s->code_ptr += bytes;
++    }
++    /* Unbound, non-short Jcc has a two-byte opcode. Its ordinary
++     * relocation still points at the slow exit until the first link. */
++    s->iuwp_cond_offset = tcg_current_code_size(s) + 2;
++}
++
+ static void tcg_out_brcond32(TCGContext *s, TCGCond cond,
+                              TCGArg arg1, TCGArg arg2, int const_arg2,
+                              TCGLabel *label, int _small)
+@@ -1377,4 +1407,6 @@
+ {
+-    tcg_out_cmp(s, arg1, arg2, const_arg2, 0);
++    tcg_insn_unit *start = s->code_ptr;
++    tcg_out_cmp(s, arg1, arg2, const_arg2, 0);
++    iuwp_align_jcc(s, start, label, _small);
+     tcg_out_jxx(s, tcg_cond_to_jcc[cond], label, _small);
+ }
+@@ -1386,4 +1418,6 @@
+ {
+-    tcg_out_cmp(s, arg1, arg2, const_arg2, P_REXW);
++    tcg_insn_unit *start = s->code_ptr;
++    tcg_out_cmp(s, arg1, arg2, const_arg2, P_REXW);
++    iuwp_align_jcc(s, start, label, _small);
+     tcg_out_jxx(s, tcg_cond_to_jcc[cond], label, _small);
+ }
+@@ -2527,6 +2561,15 @@
+     case INDEX_op_goto_tb:
+         s->native_end = tcg_current_code_size(s);
+         if (s->tb_jmp_insn_offset) {
+-            iuwp_emit_jump_slot(s, a0);
++            if (a0 == 1 && s->iuwp_cond_offset &&
++                s->iuwp_cond_label->has_value &&
++                s->iuwp_cond_label->u.value_ptr == s->code_ptr) {
++                /* Reset to the normal PC write and exit_tb stub. On a
++                 * hit the taken edge skips a second jump entirely. */
++                s->tb_jmp_insn_offset[a0] = s->iuwp_cond_offset;
++                ++iuwp_cond_sites;
++            } else {
++                iuwp_emit_jump_slot(s, a0);
++            }
+         } else {
+             /* indirect jump method */

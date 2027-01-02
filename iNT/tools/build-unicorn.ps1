@@ -112,6 +112,8 @@ if ($Architecture -eq 'x64') {
         $key += " $((Get-FileHash -LiteralPath $sharedPoll).Hash)"
         $indirectLink = "$PSScriptRoot/unicorn/indirect-link.patch"
         $key += " $((Get-FileHash -LiteralPath $indirectLink).Hash)"
+        $conditionalLink = "$PSScriptRoot/unicorn/conditional-link.patch"
+        $key += " $((Get-FileHash -LiteralPath $conditionalLink).Hash)"
         if ($PairedStores) {
             $ramLoop = "$PSScriptRoot/unicorn/ram-loop.patch"
             $key += " $((Get-FileHash -LiteralPath $ramLoop).Hash)"
@@ -301,6 +303,9 @@ try {
             (Get-Content -LiteralPath $indirectLink -Raw).Replace("`r`n", "`n") |
                 git -C $repo apply --cached --whitespace=error -
             if ($LASTEXITCODE) { throw 'Cannot guard recurring ARM64 branch destinations' }
+            (Get-Content -LiteralPath $conditionalLink -Raw).Replace("`r`n", "`n") |
+                git -C $repo apply --cached --whitespace=error -
+            if ($LASTEXITCODE) { throw 'Cannot link A64 conditional branches directly' }
         }
         if ($LookupRegion) {
             (Get-Content -LiteralPath $lookup -Raw).Replace("`r`n", "`n") |

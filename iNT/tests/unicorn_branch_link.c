@@ -3,6 +3,7 @@
 
 extern void iuwp_enable_identity_ram(uc_engine *);
 extern uint64_t iuwp_indirect_links(void);
+extern uint64_t iuwp_conditional_sites(void);
 extern void iuwp_dispatch_stats(uc_engine *, uint64_t[15]);
 
 enum { page = 16384 };
@@ -96,7 +97,51 @@ static void linked_poll(bool cross_domain) {
     OK(uc_close(uc));
 }
 
+static void conditional(uint32_t branch, bool compare) {
+    // The two exits lead to independent pages. Only the taken edge uses
+    // the conditional displacement. Leave the other exit hot during resets.
+    const uint32_t words[] = {
+        0x7100003f, // cmp w1,#0
+        branch | ((page / 4 - compare) << 5),
+    };
+    uc_engine *uc = open_engine(page, words + !compare, sizeof(words) - 4 * !compare);
+    uint32_t *budget = iuwp_attach_budget(uc, 0, CODE, target + page, true);
+    unsigned stops = 0;
+    iuwp_bind_poll(uc, halt, &stops);
+    iuwp_enable_identity_ram(uc);
+    OK(uc_mem_map(uc, target, page, UC_PROT_ALL));
+    block(uc, CODE + (1 + compare) * 4, 5);
+    block(uc, target, 9);
+    uint64_t sites = iuwp_conditional_sites();
+    for (unsigned i = 0; i < 8; ++i) {
+        put(uc, R0, 0);
+        put(uc, R1, i & 1);
+        OK(uc_emu_start(uc, CODE, stop, 0, 0));
+        REQUIRE(get(uc, R0) == (i & 1 ? 9 : 5));
+    }
+    REQUIRE(iuwp_conditional_sites() == sites + 1);
+    *budget = 0x7ffe0000;
+    put(uc, R0, 0);
+    OK(uc_emu_start(uc, CODE, stop, 0, 0));
+    REQUIRE(stops == 1 && get(uc, UC_ARM64_REG_PC) == target && !get(uc, R0));
+    *budget = 0;
+    OK(uc_mem_protect(uc, target, page, UC_PROT_READ));
+    REQUIRE(uc_emu_start(uc, CODE, stop, 0, 0) == UC_ERR_FETCH_PROT);
+    REQUIRE(get(uc, UC_ARM64_REG_PC) == target && !get(uc, R0));
+    jump(uc, 0, 5, UC_ERR_OK);
+    OK(uc_mem_protect(uc, target, page, UC_PROT_ALL));
+    jump(uc, 1, 9, UC_ERR_OK);
+    OK(uc_ctl_remove_cache(uc, target, target + 8));
+    block(uc, target, 17);
+    jump(uc, 1, 17, UC_ERR_OK);
+    jump(uc, 0, 5, UC_ERR_OK);
+    OK(uc_close(uc));
+}
+
 int main(void) {
+    conditional(0xb5000001, false); // CBNZ X1
+    conditional(0x37000001, false); // TBNZ W1,#0
+    conditional(0x54000001, true);  // B.NE after CMP
     linked_poll(false);
     linked_poll(true);
     const uint32_t branches[] = {0xd61f0020, 0xd63f0020, 0xd65f0020}; // BR, BLR, RET X1
