@@ -217,4 +217,16 @@
   <data name="PreferencesTitle.Text" xml:space="preserve"><value>设置</value></data>
   <data name="DeveloperButton.Content" xml:space="preserve"><value>开发者模式</value></data>
   <data name="UpdateButton.Content" xml:space="preserve"><value>检查更新</value></data>
+  <data name="GuestActions" xml:space="preserve"><value>iOS 操作</value></data>
+  <data name="GuestHome" xml:space="preserve"><value>主屏幕</value></data>
+  <data name="GuestSwitcher" xml:space="preserve"><value>应用切换器</value></data>
+  <data name="GuestSearch" xml:space="preserve"><value>主屏幕聚焦搜索</value></data>
+  <data name="GuestControl" xml:space="preserve"><value>控制中心</value></data>
+  <data name="GuestSwipe" xml:space="preserve"><value>向上轻扫</value></data>
+  <data name="GuestPower" xml:space="preserve"><value>侧边按钮</value></data>
+  <data name="GuestLarger" xml:space="preserve"><value>放大</value></data>
+  <data name="GuestSmaller" xml:space="preserve"><value>缩小</value></data>
+  <data name="GuestReset" xml:space="preserve"><value>默认大小</value></data>
+  <data name="GuestStandard" xml:space="preserve"><value>标准大小</value></data>
+  <data name="GuestHud" xml:space="preserve"><value>性能面板</value></data>
 </root>

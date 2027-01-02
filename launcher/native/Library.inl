@@ -24,6 +24,7 @@ fire_and_forget session(W id = {}, Button runButton = nullptr) {
             auto dir = paths.state / L"SystemData";
             fs::create_directories(dir);
             plan = systemPlan(settings, rootPath, dir / wide(hash(rootPath)), compat);
+            plan.vars[L"WSUAP_WINDOW_HOST"] = (paths.bin / L"WSUAP.Launcher.exe").wstring();
             record(L"Starting system: " +
                    wide(settings["Enabled"] ? settings["ServiceProfile"] : J("idroid")));
             co_await background([&] {
@@ -34,6 +35,7 @@ fire_and_forget session(W id = {}, Button runButton = nullptr) {
                 notice(plan.capture.empty() ? tr(L"BootEnded") : tr(L"BootCapture", {plan.capture}));
         } else {
             plan = appPlan(settings, rootPath, id);
+            plan.vars[L"WSUAP_WINDOW_HOST"] = (paths.bin / L"WSUAP.Launcher.exe").wstring();
             apartment_context ui;
             auto task = background([&] { ipa({}, plan); });
             co_await resume_after(1500ms);

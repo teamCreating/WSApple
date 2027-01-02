@@ -53,13 +53,30 @@
 - 窗口按 iPhone 的支持方向和首选方向打开，并随连续提交的画面转向。命令行使用 `ipa.py run --window --auto-uikit --auto-group --display auto --sysroot <目录> -- <标识符>` 可复用此行为。显式指定分辨率时保持固定窗口方向。
 - 默认复用 iNT Manager 的 `library.json` 中的应用库，未配置时使用 `%LOCALAPPDATA%\iUWP\Apps`。系统选择保存在 `Launcher\system.txt`，下载位置在 `Launcher\storage.txt`，每个系统路径对应单独的 `Launcher\SystemData` 子目录。可用绝对路径环境变量 `INT_MANAGER_PROFILE` 隔离上述配置与应用库。
 
+## iOS 窗口
+
+从启动器打开应用或窗口化系统时，WinUI 3 标题栏的下拉菜单列出可用操作。让窗口获得焦点后也可直接按键。快捷键参考 [Apple 的 iPhone 镜像](https://support.apple.com/en-us/120421)，在 Windows 上用 Ctrl 对应 Command。
+
+| 快捷键 | 操作 |
+| --- | --- |
+| Ctrl+1 | 从底部上滑返回主屏幕 |
+| Ctrl+2 | 从底部上滑并停留，打开应用切换器 |
+| Ctrl+3 | 在主屏幕中间下滑，打开聚焦搜索 |
+| Ctrl+4 | 从右上角下滑，打开控制中心 |
+| F8 / F9 | 向上轻扫 / 侧边按钮 |
+| Ctrl++ / Ctrl+- | 放大 / 缩小 |
+| Ctrl+0 / Ctrl+9 | 恢复按屏幕缩放的默认尺寸 / 标准尺寸（每个逻辑点对应一个屏幕像素） |
+| F7 | 显示或隐藏性能面板 |
+
+系统手势和侧边按钮仅在系统窗口提供，需等待 iOS 接受输入。手势效果取决于当前界面和锁屏状态。缩放受工作区限制。命令行独立运行仍使用 iUWP 自带窗口。
+
 ## 验证
 
 在交互式桌面运行 PowerShell 7.4+。测试在 `build` 下创建独立配置，不改动日常应用库。省略参数只检查首次引导。完整测试需要预先准备 TapLamp 样例和可用系统目录。
 
 ```powershell
 ./launcher/test.ps1
-./launcher/test.ps1 -Sysroot D:/ios/firmware -Ipa ./iNT/build/TapLamp.ipa -Identifier org.ioswine.fixture.taplamp
+./launcher/test.ps1 -Sysroot D:/ios/firmware -Ipa ./iNT/build/TapLamp.ipa -Identifier org.ioswine.fixture.taplamp -TestGuestWindow
 ./iNT/.venv/Scripts/python.exe -B ./iNT/tools/firmware/test_phase5a_services.py
 ```
 

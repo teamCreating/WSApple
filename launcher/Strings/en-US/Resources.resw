@@ -217,4 +217,16 @@
   <data name="PreferencesTitle.Text" xml:space="preserve"><value>Settings</value></data>
   <data name="DeveloperButton.Content" xml:space="preserve"><value>Developer mode</value></data>
   <data name="UpdateButton.Content" xml:space="preserve"><value>Check for updates</value></data>
+  <data name="GuestActions" xml:space="preserve"><value>iOS controls</value></data>
+  <data name="GuestHome" xml:space="preserve"><value>Home Screen</value></data>
+  <data name="GuestSwitcher" xml:space="preserve"><value>App Switcher</value></data>
+  <data name="GuestSearch" xml:space="preserve"><value>Spotlight on Home Screen</value></data>
+  <data name="GuestControl" xml:space="preserve"><value>Control Center</value></data>
+  <data name="GuestSwipe" xml:space="preserve"><value>Swipe up</value></data>
+  <data name="GuestPower" xml:space="preserve"><value>Side button</value></data>
+  <data name="GuestLarger" xml:space="preserve"><value>Larger</value></data>
+  <data name="GuestSmaller" xml:space="preserve"><value>Smaller</value></data>
+  <data name="GuestReset" xml:space="preserve"><value>Default size</value></data>
+  <data name="GuestStandard" xml:space="preserve"><value>Standard size</value></data>
+  <data name="GuestHud" xml:space="preserve"><value>Performance overlay</value></data>
 </root>

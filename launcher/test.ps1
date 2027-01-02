@@ -1,6 +1,6 @@
 #requires -Version 7.4
 # Exercise the real WinUI window with an isolated profile. No downloads or boot.
-param([string]$Sysroot, [string]$Ipa, [string]$Identifier, [switch]$ExpectUpdate, [string]$LauncherDirectory)
+param([string]$Sysroot, [string]$Ipa, [string]$Identifier, [switch]$ExpectUpdate, [switch]$TestGuestWindow, [string]$LauncherDirectory)
 $ErrorActionPreference = 'Stop'
 $repo = (Resolve-Path "$PSScriptRoot/..").Path
 if (!$LauncherDirectory) { $LauncherDirectory = "$repo/build/Launcher" }
@@ -41,6 +41,45 @@ function Select-LauncherPage([string]$id) {
 
 function Invoke-HomeAction([string]$id) {
     (Wait-LauncherElement $id -ById).GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
+}
+
+function Test-ApplicationWindow {
+    $started = Get-Date
+    Invoke-LauncherButton '启动'
+    $deadline = $started.AddSeconds(30)
+    do {
+        Start-Sleep -Milliseconds 300
+        $guest = Get-CimInstance Win32_Process -Filter "Name = 'WSUAP.Launcher.exe'" |
+            Where-Object { $_.CreationDate -ge $started -and $_.ExecutablePath -eq $exe -and
+                           $_.CommandLine -match ' --ios-window [0-9]+ app ' } |
+            Select-Object -First 1
+    } until ($guest -or (Get-Date) -gt $deadline)
+    if (!$guest) { throw 'No WinUI app window' }
+    $app = Get-Process -Id $guest.ProcessId
+    try {
+        $menu = Wait-LauncherElement 'GuestActions' -ById
+        $frame = [Windows.Automation.AutomationElement]::FromHandle($app.MainWindowHandle)
+        $class = [Windows.Automation.AutomationElement]::ClassNameProperty
+        $condition = [Windows.Automation.PropertyCondition]::new($class, 'iUWP.Desktop')
+        $scope = [Windows.Automation.TreeScope]::Descendants
+        if (!$frame.FindFirst($scope, $condition)) { throw 'Missing guest renderer' }
+        $width = $frame.Current.BoundingRectangle.Width
+        $menu.GetCurrentPattern([Windows.Automation.ExpandCollapsePattern]::Pattern).Expand()
+        [void](Wait-LauncherElement 'GuestHud' -ById)
+        $id = [Windows.Automation.AutomationElement]::AutomationIdProperty
+        if ($frame.FindFirst($scope, [Windows.Automation.PropertyCondition]::new($id, 'GuestHome'))) {
+            throw 'System gesture exposed in an app window'
+        }
+        Invoke-HomeAction 'GuestSmaller'
+        Start-Sleep -Milliseconds 800
+        if ($frame.Current.BoundingRectangle.Width -ge $width) { throw 'Zoom out did not resize the window' }
+        Write-Output 'WinUI guest window and flyout OK'
+    } finally {
+        if (!$app.HasExited) {
+            [void]$app.CloseMainWindow()
+            if (!$app.WaitForExit(10000)) { throw 'Guest window did not close' }
+        }
+    }
 }
 
 function Test-StartupPrompt {
@@ -218,6 +257,7 @@ try {
             [void](Wait-LauncherElement '没有匹配的应用。')
             $search.SetValue($Identifier)
             [void](Wait-LauncherElement '启动')
+            if ($TestGuestWindow) { Test-ApplicationWindow }
             Invoke-LauncherButton '卸载'
             [void](Wait-LauncherElement '取消')
             Invoke-LauncherButton '卸载'

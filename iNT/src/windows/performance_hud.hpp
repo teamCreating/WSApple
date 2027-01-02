@@ -40,7 +40,7 @@ struct PerformanceHud {
     }
 
     void place(HWND owner) const {
-        if (!popup || IsIconic(owner) || !IsWindowVisible(owner)) return;
+        if (!popup || IsIconic(GetAncestor(owner, GA_ROOT)) || !IsWindowVisible(owner)) return;
         POINT origin{};
         ClientToScreen(owner, &origin);
         int dpi = GetDpiForWindow(owner);

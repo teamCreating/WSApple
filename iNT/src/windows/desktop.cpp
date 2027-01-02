@@ -2,6 +2,7 @@
 #define WINVER 0x0a00
 #endif
 #include "desktop.hpp"
+#include "guest_frame.hpp"
 #include "../runtime/mounts.hpp"
 #include "window_pointer.hpp"
 #include "clipboard.hpp"
@@ -70,6 +71,11 @@ void setTaskbarIdentity(const std::wstring& key, bool trace) {
 struct Desktop {
     static constexpr wchar_t className[] = L"iUWP.Desktop";
     HINSTANCE instance = GetModuleHandleW(nullptr);
+    static constexpr UINT_PTR gestureTimer = PerformanceHud::timer + 1, powerTimer = gestureTimer + 1;
+    WPARAM pendingGesture{};
+    uint32_t pendingEpoch{};
+    mirror::Frame host;
+    HWND outerWindow() const { return host.handle ? host.handle : window; }
     HWND window = nullptr;
     PerformanceHud hud;
     std::wstring title;
@@ -190,8 +196,8 @@ struct Desktop {
 
     void placeIme() {
         if (placingIme) return;
-        if (!window || !image.imeCaret || window != GetFocus() || window != GetForegroundWindow() ||
-            IsIconic(window) || closing) {
+        if (!window || !image.imeCaret || window != GetFocus() || outerWindow() != GetForegroundWindow() ||
+            IsIconic(outerWindow()) || closing) {
             resetImePlacement();
             return;
         }
@@ -516,13 +522,13 @@ struct Desktop {
         else if (!gpuOnly && dc && !hardware) drawn = drawClient(dc, ps.rcPaint);
         RECT painted{};
         const bool ended = EndPaint(window, &ps);
-        if (hud.pending && ended && drawn && !IsIconic(window) && IntersectRect(&painted, &bounds, &ps.rcPaint)) {
+        if (hud.pending && ended && drawn && !IsIconic(outerWindow()) && IntersectRect(&painted, &bounds, &ps.rcPaint)) {
             hud.pending = false;
             ++hud.frames;
             hud.backend = composed ? (composition.usingD3D12() ? L"D3D12" : L"DComp") : hardware ? L"D2D" : L"CPU";
         }
         if (trace && firstPaint && ended && drawn && !image.empty() &&
-            IntersectRect(&painted, &bounds, &ps.rcPaint) && !IsIconic(window) && IsWindowVisible(window)) {
+            IntersectRect(&painted, &bounds, &ps.rcPaint) && !IsIconic(outerWindow()) && IsWindowVisible(window)) {
             LARGE_INTEGER stamp{};
             QueryPerformanceCounter(&stamp);
             std::fprintf(stderr, "\niUWP first-paint-qpc=%lld\n", stamp.QuadPart);
@@ -537,7 +543,7 @@ struct Desktop {
                          composed ? (composition.usingD3D12() ? "d3d12" : "dcomp") : hardware ? "d2d" : "cpu");
         }
         if (ended && boot && drawn && IntersectRect(&painted, &bounds, &ps.rcPaint) &&
-            !IsIconic(window) && IsWindowVisible(window)) {
+            !IsIconic(outerWindow()) && IsWindowVisible(window)) {
             const auto& stamp = image.boot;
             if (paintedBoot.epoch != stamp.epoch || (!stamp.epoch && paintedBoot.sequence != stamp.sequence)) {
                 paintedAt = GetTickCount64();
@@ -634,8 +640,8 @@ struct Desktop {
     }
 
     std::optional<uint64_t> bootMessageTime() const {
-        if (closing || finished || GetFocus() != window || GetForegroundWindow() != window ||
-            !IsWindowVisible(window) || IsIconic(window)) return {};
+        if (closing || finished || GetFocus() != window || GetForegroundWindow() != outerWindow() ||
+            !IsWindowVisible(window) || IsIconic(outerWindow())) return {};
         // A queued DOWN may predate the paint or subscription. Reconstruct
         // its timestamp across the 32-bit message clock's wrap.
         auto now = GetTickCount64();
@@ -714,7 +720,7 @@ struct Desktop {
         // queue may also have completed in the meantime.
         auto current = [this, hwnd = window, session = focusSession.load(),
                         sequence = GetClipboardSequenceNumber()]() -> std::optional<DWORD> {
-            if (closing || focusSession != session || GetForegroundWindow() != hwnd) return {};
+            if (closing || focusSession != session || GetForegroundWindow() != GetAncestor(hwnd, GA_ROOT)) return {};
             DWORD now = GetClipboardSequenceNumber();
             if (!now || !sequence) return {};
             if (now != sequence && GetClipboardOwner() != hwnd) return {};
@@ -779,8 +785,50 @@ struct Desktop {
         }
         if (self) try {
             switch (message) {
+            case mirror::command: {
+                if (!self->host.handle || GetForegroundWindow() != self->outerWindow()) return 0;
+                if (GetFocus() != hwnd) {
+                    SetFocus(hwnd);
+                    // The side button requires a timestamp after focus was restored.
+                    if (w == mirror::power && GetFocus() == hwnd) {
+                        PostMessageW(hwnd, mirror::command, w, 0);
+                        return 0;
+                    }
+                }
+                if (w == mirror::hud) self->hud.toggle(hwnd);
+                if (!self->boot) return 0;
+                auto time = self->bootMessageTime();
+                if (!time) return 0;
+                if (w >= mirror::home && w <= mirror::controlCenter) {
+                    if (l == 0 && *time < self->paintedAt + self->boot->settleMs()) {
+                        self->pendingGesture = w;
+                        self->pendingEpoch = self->paintedBoot.epoch;
+                        SetTimer(hwnd, gestureTimer, UINT(self->boot->settleMs() + 20), nullptr);
+                        return 0;
+                    }
+                    self->boot->gesture(self->pointers, mirror::Action(w), self->paintedBoot, self->paintedAt, *time);
+                } else if (w == mirror::power) {
+                    self->boot->buttonKey(true, self->paintedBoot, self->paintedAt, *time);
+                    SetTimer(hwnd, powerTimer, 100, nullptr);
+                }
+                return 0;
+            }
             case WM_ERASEBKGND: return 1;
             case WM_TIMER:
+                if (w == 1 && self->host.process && WaitForSingleObject(self->host.process, 0) == WAIT_OBJECT_0) {
+                    PostMessageW(hwnd, WM_CLOSE, 0, 0);
+                    return 0;
+                }
+                if (self->boot && (w == gestureTimer || w == powerTimer)) {
+                    KillTimer(hwnd, w);
+                    if (auto time = self->bootMessageTime()) {
+                        if (w == gestureTimer) {
+                            if (self->pendingGesture && self->pendingEpoch == self->paintedBoot.epoch)
+                                SendMessageW(hwnd, mirror::command, std::exchange(self->pendingGesture, 0), 1);
+                        } else self->boot->buttonKey(false, self->paintedBoot, self->paintedAt, *time);
+                    }
+                    return 0;
+                }
                 if (w == PerformanceHud::timer) {
                     self->hud.sample(self->composition, self->image);
                     return 0;
@@ -807,6 +855,19 @@ struct Desktop {
                 if (w == IMN_OPENCANDIDATE) self->placeIme();
                 break;
             case WM_KEYDOWN:
+                if (self->host.handle && GetKeyState(VK_CONTROL) < 0 && GetKeyState(VK_MENU) >= 0) {
+                    unsigned action = 0;
+                    if (w == VK_OEM_PLUS || w == VK_ADD) action = mirror::larger;
+                    else if (w == VK_OEM_MINUS || w == VK_SUBTRACT) action = mirror::smaller;
+                    else if (w == '0') action = mirror::reset;
+                    else if (w == '9') action = mirror::standard;
+                    else if (self->boot && w >= '1' && w <= '4') action = mirror::home + unsigned(w - '1');
+                    if (action) {
+                        if (!(l & (1u << 30))) PostMessageW(action >= mirror::smaller ? self->host.handle : hwnd,
+                                                          mirror::command, action, 0);
+                        return 0;
+                    }
+                }
                 if (w == VK_F7) {
                     if (!(l & (1u << 30))) self->hud.toggle(hwnd);
                     return 0;
@@ -845,9 +906,11 @@ struct Desktop {
             // does not promote the same touch into a second mouse gesture.
             case WM_POINTERENTER: case WM_POINTERLEAVE: return 0;
             case WM_POINTERDOWN: case WM_POINTERUPDATE: case WM_POINTERUP: case WM_POINTERCAPTURECHANGED:
+                if (message == WM_POINTERDOWN) SetFocus(hwnd);
                 self->pointer(message, w, l);
                 return 0;
             case WM_LBUTTONDOWN: case WM_LBUTTONUP: case WM_MOUSEMOVE:
+                if (message == WM_LBUTTONDOWN) SetFocus(hwnd);
                 self->mouse(message, w, l);
                 return 0;
             case WM_CLOSE:
@@ -869,6 +932,9 @@ struct Desktop {
                 self->resetImePlacement();
                 [[fallthrough]];
             case WM_CANCELMODE:
+                self->pendingGesture = 0;
+                KillTimer(hwnd, gestureTimer);
+                KillTimer(hwnd, powerTimer);
                 if (self->boot) self->boot->cancelButton();
                 self->endPreview();
                 self->cancelContact();
@@ -889,6 +955,9 @@ struct Desktop {
                     if (std::exchange(self->wasMinimized, minimized) && !minimized)
                         QueryPerformanceCounter(&restored);
                 }
+                self->pendingGesture = 0;
+                KillTimer(hwnd, gestureTimer);
+                KillTimer(hwnd, powerTimer);
                 self->paintedBoot = {};
                 if (self->boot) self->boot->cancelButton();
                 self->endPreview();
@@ -900,7 +969,12 @@ struct Desktop {
                     std::fprintf(stderr, "iUWP window-size-restored-qpc=%lld\n", restored.QuadPart);
                 return 0;
             }
+            case WM_DPICHANGED_AFTERPARENT:
+                self->updateIcons(GetDpiForWindow(hwnd));
+                self->placeIme();
+                return 0;
             case WM_DPICHANGED: {
+                if (self->host.handle) break;
                 self->updateIcons(LOWORD(w));
                 auto r = reinterpret_cast<RECT*>(l);
                 SetWindowPos(hwnd, nullptr, r->left, r->top, r->right - r->left, r->bottom - r->top,
@@ -948,7 +1022,7 @@ struct Desktop {
             auto icon = static_cast<HICON>(LoadImageW(nullptr, iconPath.c_str(), IMAGE_ICON,
                                                       size, size, LR_LOADFROMFILE));
             if (!icon) return;
-            SendMessageW(window, WM_SETICON, kind, reinterpret_cast<LPARAM>(icon));
+            SendMessageW(outerWindow(), WM_SETICON, kind, reinterpret_cast<LPARAM>(icon));
             if (current) DestroyIcon(current);
             current = icon;
         };
@@ -967,8 +1041,8 @@ struct Desktop {
                 auto current = [this, target, origin, generation] {
                     auto foreground = GetForegroundWindow();
                     return target && origin && !closing && !finished && focusSession == generation &&
-                        (foreground == origin || foreground == target) &&
-                        IsWindowVisible(target) && IsWindowEnabled(target) && !IsIconic(target);
+                        (foreground == origin || foreground == GetAncestor(target, GA_ROOT)) &&
+                        IsWindowVisible(target) && IsWindowEnabled(target) && !IsIconic(GetAncestor(target, GA_ROOT));
                 };
                 auto imported = importDocuments(home, files, [this] { return closing.load(); },
                                                 false, DocumentInbox::Documents);
@@ -997,7 +1071,7 @@ struct Desktop {
     void followOrientation(const Frame& frame) {
         if (!autoOrient || !frame.width || !frame.height) return;
         const bool wide = frame.width > frame.height;
-        if (frame.width == frame.height || wide == landscape || IsZoomed(window) || IsIconic(window)) {
+        if (frame.width == frame.height || wide == landscape || IsZoomed(outerWindow()) || IsIconic(outerWindow())) {
             rotatedFrames = 0;
             return;
         }
@@ -1006,7 +1080,7 @@ struct Desktop {
         RECT client{}, outer{};
         MONITORINFO monitor{};
         monitor.cbSize = sizeof monitor;
-        if (!GetClientRect(window, &client) || !GetWindowRect(window, &outer) ||
+        if (!GetClientRect(window, &client) || !GetWindowRect(outerWindow(), &outer) ||
             !GetMonitorInfoW(MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST), &monitor)) return;
         // A manually resized window may already have the desired orientation.
         if ((client.right > client.bottom) == wide && client.right != client.bottom) {
@@ -1022,7 +1096,7 @@ struct Desktop {
         const LONG w = std::lround(frame.width * scale) + dx, h = std::lround(frame.height * scale) + dy;
         const LONG x = std::clamp((outer.left + outer.right - w) / 2, work.left, work.right - w);
         const LONG y = std::clamp((outer.top + outer.bottom - h) / 2, work.top, work.bottom - h);
-        if (SetWindowPos(window, nullptr, x, y, w, h, SWP_NOACTIVATE | SWP_NOZORDER)) landscape = wide;
+        if (SetWindowPos(outerWindow(), nullptr, x, y, w, h, SWP_NOACTIVATE | SWP_NOZORDER)) landscape = wide;
     }
 
     void create(std::wstring_view appTitle, Display& display, const std::filesystem::path& documentHome,
@@ -1057,14 +1131,23 @@ struct Desktop {
         // bounds even when UIKit advertises a higher backing scale. Size the
         // virtual panel in pixels independently of the initial window. Keep
         // its aspect ratio and cap the backing size at the phone's 3x mode.
+        auto parent = host.open(boot != nullptr, int(std::lround(display.width)), int(std::lround(display.height)));
         if (pixelPanel) {
             const double backing = std::clamp(fit, 1., 3.);
             display = {float(std::round(display.width * backing)),
                        float(std::round(display.height * backing)), 1};
         }
-        if (!CreateWindowExW(0, className, title.c_str(), style,
-                work.left + (width - w) / 2, work.top + (height - h) / 2, w, h,
-                nullptr, nullptr, instance, this)) winError("create desktop window");
+        int x = work.left + (width - w) / 2, y = work.top + (height - h) / 2;
+        if (parent) {
+            RECT bounds{};
+            GetClientRect(parent, &bounds);
+            x = 0;
+            y = int(INT_PTR(GetPropW(parent, mirror::marker)));
+            w = bounds.right;
+            h = bounds.bottom - y;
+        }
+        if (!CreateWindowExW(0, className, title.c_str(), parent ? WS_CHILD | WS_CLIPSIBLINGS : style,
+                x, y, w, h, parent, nullptr, instance, this)) winError("create desktop window");
         if (!key.empty() && !SetPropW(window, key.c_str(), reinterpret_cast<HANDLE>(1)))
             winError("register application window");
         updateIcons(GetDpiForWindow(window));
@@ -1219,7 +1302,7 @@ struct Desktop {
                     composition.replace(image, next);
                     image = std::move(next);
                     hud.pending = hud.popup != nullptr;
-                    if (focusSession != focus || GetFocus() != window || GetForegroundWindow() != window)
+                    if (focusSession != focus || GetFocus() != window || GetForegroundWindow() != outerWindow())
                         image.imeCaret.reset();
                     if (image.imeCaret || imePlacement) placeIme();
                     if (held) preview(IUWP_POINTER_MOVE, latestPoint);
@@ -1228,9 +1311,9 @@ struct Desktop {
                 }
                 if (picker) {
                     std::vector<std::filesystem::path> choice;
-                    if (!closing && GetForegroundWindow() == window) {
+                    if (!closing && GetForegroundWindow() == outerWindow()) {
                         cancelContact();
-                        choice = DocumentDialog{}.show(window, picker->types, picker->multiple);
+                        choice = DocumentDialog{}.show(outerWindow(), picker->types, picker->multiple);
                     }
                     {
                         std::lock_guard lock(mutex);
@@ -1264,7 +1347,11 @@ bool activateDesktop(const wchar_t* home) {
     QueryPerformanceCounter(&entry);
     auto key = windowKey(home);
     HWND window = nullptr;
-    while ((window = FindWindowExW(nullptr, window, Desktop::className, nullptr))) {
+    HWND root{};
+    while ((root = FindWindowExW(nullptr, root, nullptr, nullptr))) {
+        window = GetPropW(root, mirror::marker) ? FindWindowExW(root, nullptr, Desktop::className, nullptr) : root;
+        wchar_t name[64]{};
+        if (!window || !GetClassNameW(window, name, 64) || wcscmp(name, Desktop::className)) continue;
         if (!GetPropW(window, key.c_str())) continue;
         // Class names and window properties alone do not prove ownership.
         DWORD pid = 0;
@@ -1280,6 +1367,7 @@ bool activateDesktop(const wchar_t* home) {
         if (!queried || !length || length >= 32768 ||
             !std::filesystem::equivalent(ours, theirs, error)) continue;
         LARGE_INTEGER begin{}, end{};
+        window = root;
         if (IsIconic(window)) {
             QueryPerformanceCounter(&begin);
             ShowWindowAsync(window, SW_RESTORE);

@@ -1,4 +1,5 @@
 #pragma once
+#include "guest_commands.hpp"
 #include "../runtime/display.hpp"
 #include <algorithm>
 #include <array>
@@ -336,6 +337,7 @@ class BootPointerGate {
     static constexpr uint64_t swipeDurationMs = 1'200, swipeGuardMs = 350;
     const uint64_t guardHostMs, swipeIntervalNs;
     struct Swipe {
+        mirror::Action action = mirror::home;
         unsigned sent = 0;
         bool cancel = false;
         IuwpPointer last{};
@@ -353,6 +355,7 @@ class BootPointerGate {
         return true;
     }
 public:
+    uint64_t settleMs() const { return guardHostMs; }
     // Require a stable painted input route before scheduling a swipe.
     // Only the digitizer converts the resulting host timestamps to guest ticks.
     explicit BootPointerGate(uint32_t clockDivisor = 1)
@@ -379,6 +382,7 @@ public:
         std::lock_guard input(queue.mutex);
         constexpr auto steps = PointerQueue::steps;
         auto& plan = *swipe;
+        const auto end = steps + (plan.action == mirror::switcher ? steps / 2 : 0);
         if (now <= queue.lastPointerTime || now < plan.last.time_ns) return {};
         const auto elapsed = now - plan.last.time_ns;
         if (elapsed > guardHostMs * 1'000'000) {
@@ -392,13 +396,17 @@ public:
         IuwpPointer point = plan.last;
         if (plan.cancel) point.phase = IUWP_POINTER_CANCEL;
         else {
-            point.phase = !plan.sent ? IUWP_POINTER_DOWN : plan.sent == steps ? IUWP_POINTER_UP : IUWP_POINTER_MOVE;
+            point.phase = !plan.sent ? IUWP_POINTER_DOWN : plan.sent == end ? IUWP_POINTER_UP : IUWP_POINTER_MOVE;
             point.id = 1;
-            point.x = 0.5f;
-            point.y = 0.995f + (0.46f - 0.995f) * (float(plan.sent) / steps);
+            // Hold at mid-screen before lifting for the app switcher.
+            float fraction = float(std::min<unsigned>(plan.sent, steps)) / steps;
+            point.x = plan.action == mirror::controlCenter ? 0.88f : 0.5f;
+            if (plan.action == mirror::controlCenter) point.y = 0.005f + 0.6f * fraction;
+            else if (plan.action == mirror::spotlight) point.y = 0.38f + 0.4f * fraction;
+            else point.y = 0.995f + (0.46f - 0.995f) * fraction;
         }
         point.time_ns = queue.lastPointerTime = now;
-        if (plan.cancel || plan.sent == steps) swipe.reset();
+        if (plan.cancel || plan.sent == end) swipe.reset();
         else {
             ++plan.sent;
             plan.last = point;
@@ -406,7 +414,8 @@ public:
         return point;
     }
     bool swipeKey(PointerQueue& queue, bool down, const BootFrameStamp& painted,
-                  uint64_t paintedAt, uint64_t eventTime, uint64_t now = PointerQueue::timestamp()) {
+                  uint64_t paintedAt, uint64_t eventTime, uint64_t now = PointerQueue::timestamp(),
+                  mirror::Action action = mirror::home) {
         std::lock_guard lock(mutex);
         std::lock_guard input(queue.mutex);
         auto previous = std::exchange(swipeGeneration, 0);
@@ -421,7 +430,13 @@ public:
             eventTime - since < guardHostMs || eventTime - paintedAt < guardHostMs) return false;
         if (now <= queue.lastPointerTime || now - queue.lastPointerTime <= guardHostMs * 1'000'000) return false;
         swipe.emplace().last.time_ns = now;
+        swipe->action = action;
         return true;
+    }
+    bool gesture(PointerQueue& queue, mirror::Action action, const BootFrameStamp& painted,
+                 uint64_t paintedAt, uint64_t eventTime) {
+        swipeKey(queue, true, painted, paintedAt, eventTime);
+        return swipeKey(queue, false, painted, paintedAt, eventTime, PointerQueue::timestamp(), action);
     }
     bool buttonKey(bool down, const BootFrameStamp& painted, uint64_t paintedAt, uint64_t eventTime) {
         {

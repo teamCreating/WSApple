@@ -3,6 +3,9 @@
 #include "pch.h"
 #include "App.xaml.h"
 #include "Services.h"
+#include "../../iNT/src/windows/guest_commands.hpp"
+#include <commctrl.h>
+#pragma comment(lib, "comctl32.lib")
 #include <microsoft.ui.xaml.window.h>
 #include <shobjidl.h>
 #include <shellapi.h>
@@ -46,6 +49,7 @@ using namespace Windows::Foundation;
 
 namespace {
 #include "Ui.inl"
+#include "Guest.inl"
 struct Launcher : std::enable_shared_from_this<Launcher> {
     Window window;
     FrameworkElement root{nullptr};
@@ -196,6 +200,16 @@ struct Launcher : std::enable_shared_from_this<Launcher> {
 };
 } // namespace
 void winrt::Wsuap::implementation::App::OnLaunched(Microsoft::UI::Xaml::LaunchActivatedEventArgs const &) {
+    int count{};
+    auto args = CommandLineToArgvW(GetCommandLineW(), &count);
+    std::unique_ptr<wchar_t *, decltype(&LocalFree)> release(args, LocalFree);
+    if (args && count == 6 && !wcscmp(args[1], L"--ios-window")) {
+        auto guest = std::make_shared<GuestWindow>();
+        controller = guest;
+        guest->start(wcstoul(args[2], nullptr, 10), !wcscmp(args[3], L"system"),
+                     std::clamp(_wtoi(args[4]), 1, 32768), std::clamp(_wtoi(args[5]), 1, 32768));
+        return;
+    }
     auto app = std::make_shared<Launcher>();
     controller = app;
     app->start();

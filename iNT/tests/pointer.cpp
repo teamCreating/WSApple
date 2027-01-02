@@ -19,6 +19,28 @@ static bool matches(const std::optional<IuwpInput>& event, uint32_t key, std::u1
 int main() {
     using namespace iuwp;
     constexpr uint64_t bootIntervalNs = 240'000'000;
+    for (auto action : {mirror::home, mirror::switcher, mirror::spotlight, mirror::controlCenter}) {
+        BootPointerGate gate;
+        PointerQueue contacts;
+        BootFrameStamp frame{13, 23, 1, 42, 1, 1};
+        uint64_t clock = 1'000'000'000;
+        CHECK(!gate.offer(1, 3, 100));
+        CHECK(!gate.swipeKey(contacts, true, frame, 100, 500, clock));
+        CHECK(gate.swipeKey(contacts, false, frame, 100, 510, clock, action));
+        auto first = gate.poll(contacts, clock += bootIntervalNs);
+        CHECK(first && first->phase == IUWP_POINTER_DOWN);
+        CHECK((first->x > .8f) == (action == mirror::controlCenter));
+        CHECK((first->y < .01f) == (action == mirror::controlCenter));
+        auto last = first;
+        unsigned held = 0;
+        while (auto next = gate.poll(contacts, clock += bootIntervalNs)) {
+            if (next->y == last->y) ++held;
+            last = next;
+        }
+        CHECK(last->phase == IUWP_POINTER_UP);
+        CHECK((held > 0) == (action == mirror::switcher));
+        CHECK((last->y > first->y) == (action == mirror::spotlight || action == mirror::controlCenter));
+    }
     {
         BootPointerGate gate;
         PointerQueue contacts;
