@@ -59,7 +59,8 @@ uint32_t iuwp_gpu_command(IuwpGpuRequest request);
 #define IUWP_GPU_MAX_DIMENSION 16384u
 #define IUWP_GPU_MAX_BYTES (64u * 1024u * 1024u)
 typedef struct { double red, green, blue, alpha; } IuwpClearColor;
-#define IUWP_DEFER_WHEEL (-2)
+#define IUWP_DEFER_INPUT (-2)
+#define IUWP_IDLE_UNCHANGED (-3)
 // Full-width list viewport [top,bottom) and available pixel travel.
 typedef struct { uint32_t top, bottom, up, down; } IuwpList;
 // Optional BGRA rows immediately above and below the visible list, packed

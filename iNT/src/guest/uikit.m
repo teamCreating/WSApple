@@ -7,6 +7,7 @@
 #include "runloop.h"
 
 extern _Bool iuwp_capture_edges;
+extern _Bool iuwp_probe_idle;
 extern _Bool iuwp_update_number_pad(void *window);
 extern _Bool iuwp_wheel(void *window, const IuwpInput *event, _Bool refill);
 extern _Bool iuwp_composed_pan(void *window, uint32_t frame);
@@ -249,7 +250,7 @@ static void tick(CFRunLoopTimerRef timer, void *context) {
     static UIWindow *contact;
     static unsigned moves;
     static IuwpInput event;
-    static _Bool pending, yieldedWheel, slowPaint;
+    static _Bool pending, yieldedInput, slowPaint, checkIdle;
     static _Bool deliveringKey;
     static double lastPaintStart, nextRefresh, holdUntil, motionUntil, panUntil, panLimit;
     static double actionTime;
@@ -280,6 +281,17 @@ static void tick(CFRunLoopTimerRef timer, void *context) {
             }
             return;
         }
+        // A quiet scene still needs prompt input, but looking up every
+        // scene, first responder and presented picker at the input rate
+        // consumes the emulated main thread. Probe the host queue without
+        // removing anything until UIKit has a target.
+        static double nextInspection;
+        if (interactive && !contact && !pending && !needsFrame && !followups) {
+            double now = CACurrentMediaTime();
+            if (now < nextRefresh && now < nextInspection &&
+                graphUpdatedAt <= lastPaintStart && iuwp_input_waiting() == 0) return;
+            nextInspection = now + .1;
+        }
         UIWindow *window = contact ? contact : iuwp_key_window();
         if (!contact && iuwp_update_number_pad(window)) needsFrame = 1;
         if (!contact && window && iuwp_update_picker(window)) {
@@ -304,7 +316,7 @@ static void tick(CFRunLoopTimerRef timer, void *context) {
             // The offset callback itself can outlast several trackpad samples.
             // Like move history, take at most one refill before layout. This
             // timer is the only consumer and deliveringKey guards re-entry.
-            if (changed && !yieldedWheel && !background && iuwp_wheel_waiting() == 1 &&
+            if (changed && !yieldedInput && !background && iuwp_wheel_waiting() == 1 &&
                 iuwp_key_window() == window && iuwp_poll_input(&event) > 0) {
                 if (event.key == IUWP_KEY_WHEEL) {
                     refilled = 1;
@@ -321,7 +333,7 @@ static void tick(CFRunLoopTimerRef timer, void *context) {
                 // Keep one refresh for layout changes and list-edge capture,
                 // preserving any pending tap/keyboard refreshes.
                 if (!followups) followups = 1;
-            } else if (!yieldedWheel) return;
+            } else if (!yieldedInput) return;
             needsFrame = 1;
         } else if (status > 0) {
             if (event.key) {
@@ -495,14 +507,24 @@ static void tick(CFRunLoopTimerRef timer, void *context) {
         // Always paint after one deferral, even if the next delta cancels.
         // An idle refresh can also become stale while UIKit lays out the list.
         // The queue only matches a wheel at the last consumed wheel position.
-        _Bool yieldToWheel = !yieldedWheel && !refilled && (wheel || iuwp_capture_edges);
+        _Bool yieldToWheel = !yieldedInput && !refilled && (wheel || iuwp_capture_edges);
         // On a slow software renderer, use the drag preview surface for
         // immediate feedback. The final follow-up always paints at full scale.
         _Bool preview = interactive && slowPaint && !late && !contact && !wheel && followups == 2;
+        // A static window can take several seconds to rasterize. Only
+        // coalesce idle work, never a pending input or SwiftUI update.
+        iuwp_probe_idle = interactive && checkIdle && !needsFrame && !followups &&
+                          !contact && !status && !activationFrame && graphUpdatedAt <= lastPaintStart;
         int result = iuwp_compose_windows(sample && !wheel ? &motion : 0, preview, yieldToWheel);
-        if (result == IUWP_DEFER_WHEEL) yieldedWheel = 1;
-        else if (!result) yieldedWheel = 0;
+        iuwp_probe_idle = 0;
         iuwp_capture_edges = 0;
+        if (result == IUWP_IDLE_UNCHANGED) {
+            nextRefresh = CACurrentMediaTime() + .5;
+            if (iuwp_frame_marker) frameMarker("idle-unchanged");
+            return;
+        }
+        if (result == IUWP_DEFER_INPUT) yieldedInput = 1;
+        else if (!result) yieldedInput = 0;
         if (iuwp_frame_marker) frameMarker(result ? "deferred" : "submitted");
         if (result) return;
         lastPaintStart = start;
@@ -533,6 +555,9 @@ static void tick(CFRunLoopTimerRef timer, void *context) {
         // should resolve the final model instead of repeating the preview.
         if (preview && followups == 2 && finish >= motionUntil) followups = 1;
         if (!preview && !motion) slowPaint = cost > .1;
+        // Never skip the second frame after activation. The first scene
+        // transaction can still be populating UIKit's window hierarchy.
+        checkIdle = !activationFrame && !preview && !motion && cost > .5;
         // A scripted capture has a finite frame budget. Count render time
         // toward its half-second interval instead of adding idle backoff.
         double delay = (wheel || followups == 2) ? .1 : followups ? .35 : .5 + 4 * cost;
@@ -569,7 +594,8 @@ static void tick(CFRunLoopTimerRef timer, void *context) {
     needsFrame = 1;
     activationFrame = interactive;
     if (timer) return;
-    timer = CFRunLoopTimerCreate(0, CFAbsoluteTimeGetCurrent(), 1. / 30, 0, 0, tick, 0);
+    timer = CFRunLoopTimerCreate(0, CFAbsoluteTimeGetCurrent(), interactive ? 1. / 60 : 1. / 30,
+                                 0, 0, tick, 0);
     if (!timer) {
         TRACE("timer creation failed");
         return;

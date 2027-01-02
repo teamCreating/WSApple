@@ -47,12 +47,16 @@ __attribute__((objc_root_class))
 + (void)flush;
 @end
 @interface CALayer : NSObject
+- (id)context;
 - (CGRect)bounds;
 - (void)renderInContext:(void *)context;
 - (_Bool)isHidden;
 - (float)opacity;
 - (NSArray *)sublayers;
 - (id)device;
+@end
+@interface NSObject (IUWPCommit)
+- (unsigned)commitId;
 @end
 @interface UIViewController : NSObject
 - (UIViewController *)presentedViewController;
@@ -226,10 +230,27 @@ typedef void (*PaintWindow)(void *window, void *context);
 // Optional observer installed by the injected bridge. Standalone snapshots
 // do not need to link a clock, logger or any additional frameworks.
 _Bool iuwp_capture_edges;
+_Bool iuwp_probe_idle;
 IuwpList (*iuwp_list_hint)(void *, double, unsigned, void **);
 _Bool (*iuwp_ime_caret_hint)(void *, double[4]);
 void (*iuwp_frame_marker)(const char *);
 #define MARK(phase) do { if (iuwp_frame_marker) iuwp_frame_marker(phase); } while (0)
+
+// Remember the last full model only. A missing counter, an uncommitted
+// context or multiple windows always take the normal snapshot path.
+typedef struct {
+    uintptr_t window, context;
+    unsigned commit, width, height;
+} ModelStamp;
+static ModelStamp lastModel;
+static unsigned idleSkips;
+static ModelStamp modelStamp(UIView *view, unsigned width, unsigned height) {
+    CALayer *layer = [view layer];
+    if (![layer respondsToSelector:@selector(context)]) return (ModelStamp){0};
+    id context = [layer context];
+    if (![context respondsToSelector:@selector(commitId)]) return (ModelStamp){0};
+    return (ModelStamp){(uintptr_t)view, (uintptr_t)context, [context commitId], width, height};
+}
 // Render a full-width slice of the list layer, independent of window chrome.
 // The layer's bounds origin follows the scroll offset, unlike the window.
 static _Bool paintRows(CALayer *layer, unsigned char *pixels, unsigned width, unsigned rows,
@@ -365,10 +386,25 @@ static int render(Entry *entries, unsigned count, UIScreen *screen, double scale
     }
     // Layout and presentation sampling can outlast a wheel burst. Keep
     // UIKit's offset and let the next turn draw the newest position.
-    if (yieldToWheel && iuwp_wheel_waiting() == 1) {
-        MARK("skip-wheel");
-        return IUWP_DEFER_WHEEL;
+    // An idle frame can yield to any input. During a scroll, only a
+    // matching wheel delta can supersede the current position. Both
+    // paths share a one-turn limit so a busy queue cannot starve paint.
+    if (yieldToWheel && (iuwp_capture_edges ? iuwp_input_waiting() : iuwp_wheel_waiting()) == 1) {
+        MARK(iuwp_capture_edges ? "skip-input" : "skip-wheel");
+        return IUWP_DEFER_INPUT;
     }
+    ModelStamp stamp = {0};
+    if (screen && count == 1 && !preview && iuwp_list_hint)
+        stamp = modelStamp(entries[0].view, width, height);
+    // Retain a periodic repaint for in-place changes to externally backed
+    // surfaces. Input and explicit graph updates bypass this check entirely.
+    if (iuwp_probe_idle && stamp.commit && stamp.window == lastModel.window &&
+        stamp.context == lastModel.context && stamp.commit == lastModel.commit &&
+        stamp.width == lastModel.width && stamp.height == lastModel.height && idleSkips < 60) {
+        ++idleSkips;
+        return IUWP_IDLE_UNCHANGED;
+    }
+    if (iuwp_probe_idle) MARK(stamp.commit ? "idle-commit" : "idle-untracked");
     // Live drag previews and transitions can share the same reduced surface.
     if (preview && width >= 320 && height >= 320 && !((width | height) & 1)) {
         width /= 2;
@@ -495,6 +531,10 @@ retry:
     CGColorSpaceRelease(space);
     free(pixels);
     if (split && status) { split = 0; goto retry; }
+    if (!status) {
+        lastModel = stamp;
+        idleSkips = 0;
+    }
     return status;
 }
 

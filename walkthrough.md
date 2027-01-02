@@ -6232,3 +6232,11 @@ An embedded WinUI surface could remain dark while the application was drawing. E
 Musiver stalled after an IOSurface notification error. RenderBox was repeatedly allocating an unsupported RG16Float target, then a Stencil8 target. Support the two formats through the guest and Vulkan bridge, including one-byte stencil rows with a word-sized transfer envelope. Added LA08 private mask layouts and kept BGRA scanout validation separate. A WinUI-hosted Application Mode launch with automatic UIKit, Metal and no forced composition flag reached the full welcome page with a successful draw and completed Metal command buffer. The async notification warning persisted. UIKit still uses software snapshots for final window content.
 
 Back off repeated rejected parallel batches exponentially, bounded at 4096 eligible rotations, and reset after success. Defer construction of the lock array until at least two participants qualify. In one diagnostic run only 1 of 28 attempted batches committed and that batch executed 15 instructions. The scheduler and port fixtures and both GPU format checks passed. Built the x64 host, guest bridges and Vulkan DLL. No page-speed comparison was run.
+
+## 2027-01-02 15:20:12 +08:00 — Prioritize interactive input over redundant UIKit snapshots
+
+Check the queue at 60 Hz in interactive mode while limiting scene and responder inspection to 10 Hz during quiet periods. If input arrives during speculative layout, yield before painting with the same bounded deferral used by wheel input. Scripted runs retain the 30 Hz timer.
+
+Use the window, context, dimensions and QuartzCore commit ID to skip unchanged expensive single-window idle paints. Keep the activation follow-up, explicit input, graph updates and motion on the regular path. Missing counters fall back to drawing and a periodic refresh still covers external surfaces.
+
+Rebuilt the guest bridges. The WinUI 3 launch displayed Musiver's complete welcome screen with the Vulkan bridge and DirectComposition loaded. The ignored local Musiver shortcut now requests the WinUI host and no longer forces software mode. No additional page benchmarks were run.
