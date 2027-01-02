@@ -95,6 +95,54 @@ static void stop_first(uc_engine *uc, uint64_t offset, unsigned size,
     OK(uc_emu_stop(uc));
 }
 
+static void stop_narrow(uc_engine *uc, uint64_t offset, unsigned size,
+                        uint64_t value, void *ctx) {
+    unsigned *width = ctx;
+    REQUIRE(!offset && size == *width && !memcmp(&value, pair, size));
+    *width = 0;
+    OK(uc_emu_stop(uc));
+}
+
+static void narrow_stores(unsigned page) {
+    // STRB, STRH and STR W0,[X2],#width. A stop must suppress writeback.
+    const uint32_t insns[] = {0x38001440, 0x78002440, 0xb8004440};
+    const uint64_t next = DATA + page;
+    for (unsigned i = 0; i < 3; ++i) {
+        uc_engine *uc = open_engine(page, insns + i, sizeof *insns);
+        unsigned width = 1u << i;
+        put(uc, R0, pair[0]);
+        for (unsigned pass = 0; pass < 2; ++pass) {
+            uint64_t expected = pair[1];
+            OK(uc_mem_write(uc, next - 8, &expected, 8));
+            memcpy((uint8_t *)&expected + 8 - width, pair, width);
+            put(uc, R2, next - width);
+            OK(uc_emu_start(uc, CODE, CODE + 4, 0, 0));
+            REQUIRE(get(uc, R2) == next && word(uc, next - 8) == expected);
+        }
+        put(uc, R2, next);
+        REQUIRE(uc_emu_start(uc, CODE, CODE + 4, 0, 0) == UC_ERR_WRITE_UNMAPPED);
+        REQUIRE(get(uc, R2) == next && get(uc, UC_ARM64_REG_PC) == CODE);
+        if (width > 1) {
+            OK(uc_mem_map(uc, next, page, UC_PROT_READ | UC_PROT_WRITE));
+            put(uc, R2, next - 1);
+            OK(uc_emu_start(uc, CODE, CODE + 4, 0, 0));
+            REQUIRE(get(uc, R2) == next - 1 + width);
+            REQUIRE(word(uc, next - 1) == (pair[0] & ((UINT64_C(1) << (8 * width)) - 1)));
+            OK(uc_mem_unmap(uc, next, page));
+        }
+        OK(uc_mem_protect(uc, DATA, page, UC_PROT_READ));
+        OK(uc_ctl_flush_tlb(uc));
+        put(uc, R2, DATA);
+        REQUIRE(uc_emu_start(uc, CODE, CODE + 4, 0, 0) == UC_ERR_WRITE_PROT);
+        REQUIRE(get(uc, R2) == DATA && word(uc, DATA) == 0);
+        OK(uc_mmio_map(uc, next, page, NULL, NULL, stop_narrow, &width));
+        put(uc, R2, next);
+        OK(uc_emu_start(uc, CODE, CODE + 4, 0, 0));
+        REQUIRE(!width && get(uc, R2) == next && get(uc, UC_ARM64_REG_PC) == CODE);
+        OK(uc_close(uc));
+    }
+}
+
 static const uint64_t replacement = UINT64_C(0xdddddddd88888888);
 static void replace_second(uc_engine *uc, uint64_t offset, unsigned size,
                            uint64_t value, void *ctx) {
@@ -214,6 +262,7 @@ int main(int argc, char **argv) {
     if (!bench) {
         for (unsigned page = 4096; page <= 16384; page *= 4) {
             boundaries(page);
+            narrow_stores(page);
             stack_restart(page);
             callbacks(page);
             rewrite(page);

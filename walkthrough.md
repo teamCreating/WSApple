@@ -6276,3 +6276,9 @@ Rebuilt Unicorn and the x64 launcher host. Widening checks passed both normally 
 Earlier shared-cache samples showed frequent A64 atomic operations in Swift and Objective-C lifetime management. In serialized, uninstrumented little-endian translations, calculate the TLB slot once and validate both aligned read and write tags, then issue LOCK CMPXCHG or XADD directly. Misses preserve the ordered helper accesses, including a write check on failed comparisons, and check for a requested exit before publishing the result. Leave exclusive reservations, parallel TCG, hooks and other widths on their original paths.
 
 Built the patched x64 library and host. The new ARM64 MAX fixture passed for ordinary and shared-cache translations, 4 and 16 KiB pages, W/X aliases, protection, faults and MMIO stop/restart. Eight existing translator fixtures and the isolated scene input and text entry probes passed. Installed the matching host for subsequent launcher sessions without disturbing the running app. No app timings collected.
+
+## 2027-01-02 15:55:23 +08:00 — Remove redundant inline stop checks on narrow A64 stores
+
+The x64 single-owner runner already deferred the exit check for 64-bit RAM stores until a helper could actually request a stop. Apply the same policy when storing an X register's low byte, halfword or word. On a miss, dispatch by the memory operand width so that a small store never touches neighboring bytes. Preserve the ordinary translation for byte-swapped operands and nonlocal exits.
+
+Rebuilt the x64 host and installed it for future launches. Added 4 KiB and 16 KiB page-end, cross-page, protected, unmapped and MMIO checks with post-indexed registers. Store, LSE, vector and shared TLB checks passed.
