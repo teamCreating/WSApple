@@ -84,6 +84,8 @@ if ($Architecture -eq 'x64') {
     if ($ForwardRegisters) {
         $forward = "$PSScriptRoot/unicorn/forward-register.patch"
         $key += " forward $((Get-FileHash -LiteralPath $forward).Hash)"
+        $sharedPoll = "$PSScriptRoot/unicorn/shared-poll.patch"
+        $key += " $((Get-FileHash -LiteralPath $sharedPoll).Hash)"
     }
     $nativeInclude = "$PSScriptRoot/unicorn/native-bodies.inc"
     $key += " $((Get-FileHash -LiteralPath $nativeBodies).Hash) $((Get-FileHash -LiteralPath $nativeInclude).Hash)"
@@ -230,6 +232,9 @@ try {
             (Get-Content -LiteralPath $forward -Raw).Replace("`r`n", "`n") |
                 git -C $repo apply --cached --whitespace=error -
             if ($LASTEXITCODE) { throw 'Cannot apply x64 register forwarding' }
+            (Get-Content -LiteralPath $sharedPoll -Raw).Replace("`r`n", "`n") |
+                git -C $repo apply --cached --whitespace=error -
+            if ($LASTEXITCODE) { throw 'Cannot share x64 block poll callbacks' }
         }
         if ($PairedStores) {
             (Get-Content -LiteralPath $vectorMemory -Raw).Replace("`r`n", "`n") |

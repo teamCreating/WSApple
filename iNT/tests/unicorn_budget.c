@@ -36,6 +36,20 @@ static void observe(uc_engine *uc, uint64_t pc, uint32_t size, void *data) {
     ++*(unsigned *)data;
 }
 
+static void resume_block(uc_engine *uc, uint64_t pc, uint32_t size, void *data) {
+    uint32_t *counter = data;
+    uint64_t actual, input;
+    check(uc_reg_read(uc, UC_ARM64_REG_PC, &actual));
+    check(uc_reg_read(uc, UC_ARM64_REG_X0, &input));
+    if (pc != CODE + 8 || actual != pc || size != 8 || input != 1 ||
+        *counter != 0x80000004u) exit(5);
+    // A chained successor must use the callback's input even when the
+    // predecessor forwarded the old value in a host register.
+    input = 90;
+    check(uc_reg_write(uc, UC_ARM64_REG_X0, &input));
+    *counter = 0;
+}
+
 int main(void) {
     const uint32_t code[] = {
         0x91000400, /* add x0, x0, #1 */
@@ -71,6 +85,16 @@ int main(void) {
                     i, polls, observed, *counter, (unsigned long long)pc, (unsigned long long)x0);
             return 4;
         }
+    }
+    iuwp_bind_poll(uc, resume_block, counter);
+    for (unsigned i = 0; i < 8; ++i) {
+        uint64_t x0 = 0, pc = 0;
+        check(uc_reg_write(uc, UC_ARM64_REG_X0, &x0));
+        *counter = 0x7ffe0000;
+        check(uc_emu_start(uc, CODE, CODE + sizeof code, 0, 0));
+        check(uc_reg_read(uc, UC_ARM64_REG_PC, &pc));
+        check(uc_reg_read(uc, UC_ARM64_REG_X0, &x0));
+        if (pc != CODE + sizeof code || x0 != 92 || *counter) return 6;
     }
     check(uc_close(uc));
     puts("block and instruction budgets, PC, hook removal and resume passed");

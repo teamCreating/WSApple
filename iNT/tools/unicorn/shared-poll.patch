@@ -1,0 +1,139 @@
+--- a/qemu/include/exec/exec-all.h
++++ b/qemu/include/exec/exec-all.h
+@@ -303,4 +303,5 @@
+     /* One-based A64 GPR numbers. Zero selects the ordinary entry. */
+     uint8_t iuwp_input, iuwp_skip, iuwp_output[2];
++    uint8_t iuwp_resume; /* offset immediately after the entry guard */
+     target_ulong pc;   /* simulated PC corresponding to this block (EIP + CS base) */
+     target_ulong cs_base; /* CS base for this block */
+--- a/qemu/include/tcg/tcg.h
++++ b/qemu/include/tcg/tcg.h
+@@ -661,4 +661,5 @@
+        extension that allows arithmetic on void*.  */
+     void *code_gen_prologue;
++    void *iuwp_poll_entry;
+     void *code_gen_epilogue;
+     void *code_gen_buffer;
+--- a/qemu/accel/tcg/tcg-runtime.c
++++ b/qemu/accel/tcg/tcg-runtime.c
+@@ -244,4 +244,24 @@
+ /* Only installed for the fixed iUWP poll. The entry sequence has
+  * already stored the entry PC. Preserve the order of hook and exit. */
++/* The common poll stub is outside the translated block. Use the return
++ * address inside its first instruction for precise stop/exception recovery.
++ * Capture block metadata before a callback can invalidate the translation. */
++void *iuwp_poll_tb(CPUArchState *env, const TranslationBlock *tb,
++                   uint64_t *forwarded)
++{
++    uc_engine *uc = env->uc;
++    uintptr_t resume = (uintptr_t)tb->tc.ptr + tb->iuwp_resume;
++    unsigned input = tb->iuwp_input;
++    env->pc = tb->pc;
++    if (cpu_neg(uc->cpu)->iuwp_budget & 0x80008000u) {
++        uc->iuwp_poll_cb(uc, env->pc, tb->size, uc->iuwp_poll_data);
++    }
++    if (cpu_loop_exit_requested(uc->cpu)) {
++        finish_exit_request(uc, resume);
++    }
++    *forwarded = input ? env->xregs[input - 1] : 0;
++    return (void *)resume;
++}
++
+ void HELPER(iuwp_poll)(CPUArchState *env, uint32_t size)
+ {
+--- a/qemu/tcg/i386/tcg-target.inc.c
++++ b/qemu/tcg/i386/tcg-target.inc.c
+@@ -3773,4 +3773,6 @@
+
+ /* Generate global QEMU prologue and epilogue code */
++void *iuwp_poll_tb(CPUArchState *, const TranslationBlock *, uint64_t *);
++
+ static void tcg_target_qemu_prologue(TCGContext *s)
+ {
+@@ -3823,4 +3825,18 @@
+     }
+     tcg_out_opc(s, OPC_RET, 0, 0, 0);
++
++    /* Branch here with the normal TCG frame still live. The caller
++     * supplies the TB in RDX. RBX is the only live imported register
++     * besides the CPU environment and may have changed in the callback. */
++    QEMU_BUILD_BUG_ON(TCG_TARGET_CALL_STACK_OFFSET != 32);
++    QEMU_BUILD_BUG_ON(TCG_STATIC_CALL_ARGS_SIZE < 40);
++    s->iuwp_poll_entry = s->code_ptr;
++    tcg_out_mov(s, TCG_TYPE_PTR, tcg_target_call_iarg_regs[0], TCG_AREG0);
++    tcg_out_modrm_offset(s, OPC_LEA + P_REXW, tcg_target_call_iarg_regs[2],
++                         TCG_REG_ESP, TCG_TARGET_CALL_STACK_OFFSET);
++    tcg_out_call(s, (tcg_insn_unit *)iuwp_poll_tb);
++    tcg_out_ld(s, TCG_TYPE_I64, TCG_REG_RBX, TCG_REG_ESP,
++               TCG_TARGET_CALL_STACK_OFFSET);
++    tcg_out_modrm(s, OPC_GRP5, EXT5_JMPN_Ev, TCG_REG_RAX);
+ }
+
+--- a/qemu/tcg/tcg.c
++++ b/qemu/tcg/tcg.c
+@@ -3824,5 +3824,5 @@
+  * Keeping the envelope outside the IR avoids a branch, a helper call
+  * and a join in every liveness and register allocation pass. */
+-static void iuwp_emit_entry_poll(TCGContext *s, const TranslationBlock *tb)
++static void iuwp_emit_charge(TCGContext *s, const TranslationBlock *tb)
+ {
+     const intptr_t budget = (intptr_t)offsetof(ArchCPU, neg.iuwp_budget) -
+@@ -3832,5 +3832,4 @@
+     const uint32_t insns = tb->size / 4;
+     const TCGReg count = TCG_REG_EAX, flag = TCG_REG_EDX;
+-    tcg_insn_unit *skip;
+
+     /* Charge both 15-bit counters before testing either overflow.
+@@ -3847,4 +3846,12 @@
+     tcg_out8(s, 0xa9); /* test eax, imm32 */
+     tcg_out32(s, 0x80008000u);
++}
++
++/* Keep the self-contained layout for native publication and replay. */
++static void iuwp_emit_entry_poll(TCGContext *s, const TranslationBlock *tb)
++{
++    const TCGReg count = TCG_REG_EAX;
++    tcg_insn_unit *skip;
++    iuwp_emit_charge(s, tb);
+     tcg_out8(s, OPC_JCC_short + JCC_JE);
+     skip = s->code_ptr;
+@@ -3872,4 +3879,5 @@
+ int tcg_gen_code(TCGContext *s, TranslationBlock *tb)
+ {
++    tb->iuwp_resume = 0;
+     tb->iuwp_input = tb->iuwp_skip = 0;
+     tb->iuwp_output[0] = tb->iuwp_output[1] = 0;
+@@ -3964,5 +3972,17 @@
+             }
+         }
+-        iuwp_emit_entry_poll(s, tb);
++        if (s->native_in || s->native_out) {
++            iuwp_emit_entry_poll(s, tb);
++        } else {
++            /* Hot path falls through. Keep the per-block TB address
++             * materialization in a cold branch after the last exit. */
++            iuwp_emit_charge(s, tb);
++            tcg_out_opc(s, OPC_JCC_long + JCC_JNE, 0, 0, 0);
++            tcg_out32(s, 0);
++            if (tcg_current_code_size(s) > UINT8_MAX) {
++                tcg_abort();
++            }
++            tb->iuwp_resume = tcg_current_code_size(s);
++        }
+     }
+     s->iuwp_store_end = NULL;
+@@ -4051,4 +4071,14 @@
+     tcg_debug_assert(num_insns >= 0);
+     s->gen_insn_end_off[num_insns] = tcg_current_code_size(s);
++
++    if (tb->iuwp_resume) {
++        tcg_insn_unit *next = s->code_buf + tb->iuwp_resume;
++        tcg_patch32(next - 4, s->code_ptr - next);
++        tcg_out_movi(s, TCG_TYPE_PTR, tcg_target_call_iarg_regs[1], (uintptr_t)tb);
++        tcg_out_jmp(s, s->iuwp_poll_entry);
++        if (unlikely((void *)s->code_ptr > s->code_gen_highwater)) {
++            return -1;
++        }
++    }
+
+     /* Generate TB finalization at the end of block */
