@@ -11,10 +11,11 @@
      uint32_t flags; /* flags defining in which context the code was generated */
 --- a/qemu/include/tcg/tcg.h
 +++ b/qemu/include/tcg/tcg.h
-@@ -623,6 +623,8 @@
+@@ -623,6 +623,9 @@
      int nb_indirects;
      int nb_ops;
      bool iuwp_entry_poll;
++#define IUWP_FORWARD_REGISTERS 1
 +    tcg_insn_unit *iuwp_store_end;
 +    uint8_t iuwp_stored;
      const struct IuwpNativeSection *native_in;
@@ -113,10 +114,10 @@
      }
  #endif
      if (s->iuwp_entry_poll) {
-+        /* Only a leading integer operation can import a register. Native
-+         * replay and publication require their original entry layout. */
-+        if (!s->native_in && !s->native_out &&
-+            !tcg_regset_test_reg(s->reserved_regs, TCG_REG_RBX)) {
++        /* Only a leading integer operation can import a register.
++         * Native records carry the register number, never the local
++         * entry offset or a linked host address. */
++        if (!tcg_regset_test_reg(s->reserved_regs, TCG_REG_RBX)) {
 +            QTAILQ_FOREACH(op, &s->ops, link) {
 +                if (op->opc == INDEX_op_insn_start || op->opc == INDEX_op_movi_i64) {
 +                    continue;
@@ -153,7 +154,7 @@
 +         * A label can introduce an alternate path without emitting bytes. */
 +        if (opc == INDEX_op_set_label) s->iuwp_store_end = NULL;
 +        if (opc == INDEX_op_goto_tb && s->iuwp_store_end == s->code_ptr &&
-+            s->iuwp_entry_poll && !s->native_in && !s->native_out) {
++            s->iuwp_entry_poll) {
 +            tb->iuwp_output[op->args[0]] = s->iuwp_stored;
 +        }
          switch (opc) {

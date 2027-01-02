@@ -490,7 +490,11 @@ class Engine final : public Memory {
             }
             if (closing()) return 0;
 #if defined(__x86_64__) || defined(_M_X64)
-            if (next == Clock::time_point::max()) parallel.park();
+            if (next == Clock::time_point::max() ||
+                (capacity.managed() && next >= Clock::now() + std::chrono::milliseconds(250))) {
+                parallel.park();
+                if (capacity.managed()) ahead.park();
+            }
             if (smallDaemonCache) iuwp_trim_jit(uc, &trimmedGeneration);
 #endif
             const auto waitStart = cpuTiming.start ? ns() : 0;
@@ -535,6 +539,7 @@ class Engine final : public Memory {
     }
 
 #if defined(__x86_64__) || defined(_M_X64)
+    A64Capacity capacity; // Outlives every preview using its permit handles.
     A64Ahead ahead;
     A64Parallel parallel;
     bool allowParallel = false;
@@ -549,6 +554,35 @@ class Engine final : public Memory {
     Context active;
     bool allowAhead = false;
     uint64_t previews = 0, accepted = 0, previewInstructions = 0;
+    uint64_t lastBatch = 0, lastPreview = 0;
+
+    void configureWorkers(const Mounts& paths, bool instrumented, const char* preview) {
+        if (parallel.limit < 2 || instrumented) return;
+        bool loops = !preview || std::string_view(preview) != "0";
+        if (paths.systemMode()) {
+            auto session = process.idroidDisplaySession();
+            if (!session || paths.signing.serviceProxy) return;
+            const bool foreground = paths.systemApplication && paths.foregroundApplication;
+            const bool board = paths.systemService &&
+                               paths.signing.identifier == system_process::PosterDirectory::springId;
+            // Reserve the wider end of the pool for the foreground app.
+            unsigned width = foreground ? parallel.limit : board ? 4u : 2u;
+            capacity.open(*session, std::min(width, parallel.limit));
+            if (!capacity.managed()) return;
+            loops = loops && (foreground || board);
+        }
+        allowParallel = true;
+        allowAhead = loops;
+    }
+
+    bool workersAvailable() {
+        if (!capacity.managed()) return true;
+        auto now = GetTickCount64();
+        capacity.sample(now);
+        if (!capacity.available() || now - lastBatch >= 1000) parallel.park();
+        if (!capacity.available() || now - lastPreview >= 1000) ahead.park();
+        return capacity.available() != 0;
+    }
 
     bool runParallel(uint64_t& pc) {
         if (parallel.limit < 2 || ready.empty() || blocksUntilClockCheck < 2 ||
@@ -584,6 +618,15 @@ class Engine final : public Memory {
         if (tasks.size() < 2) {
             parallel.trim(0);
             return false;
+        }
+        A64Capacity::Lease lease(capacity.request(), unsigned(tasks.size() - 1));
+        if (capacity.managed()) {
+            if (!lease.size()) {
+                parallel.trim(0);
+                return false;
+            }
+            tasks.resize(1 + lease.size());
+            lastBatch = GetTickCount64();
         }
         A64Parallel::Batch batch;
         active.save(uc);
@@ -707,7 +750,8 @@ class Engine final : public Memory {
                 parked.synchronization == process.synchronization()) {
                 A64Ahead::Input in{};
                 if (previewInput(id, parked.cpu.get(), in)) {
-                    ahead.submit(in);
+                    ahead.submit(in, capacity.request());
+                    if (capacity.managed()) lastPreview = GetTickCount64();
                     ++previews;
                 }
             }
@@ -742,7 +786,7 @@ class Engine final : public Memory {
         auto charged = std::exchange(saved.parallelDebt, 0u);
         if (quantumLeft) quantumLeft -= charged;
         if (allowParallel && ready.empty()) parallel.trim(0);
-        if (!limited && !process.isSuspended()) {
+        if (workersAvailable() && !limited && !process.isSuspended()) {
             bool ran = allowParallel && !ready.empty() && eligible && !charged && runParallel(pc);
             if (!ran && allowAhead) pc = previewReady(pc, eligible);
         }
@@ -1369,11 +1413,8 @@ public:
         if (process.prepareRegistration(image.header))
             registration = std::make_unique<LaunchdXpc<Process>>(uc, image.header);
 #if defined(__x86_64__) || defined(_M_X64)
-        const char* preview = std::getenv("IUWP_CPU_LOOKAHEAD");
-        allowAhead = parallel.limit > 1 && (!preview || std::string_view(preview) != "0") && !registration &&
-                     !recorder && !profile && !trace && !paths.systemMode();
-        allowParallel = parallel.limit > 1 && !registration && !recorder && !profile &&
-                        !trace && !paths.systemMode();
+        configureWorkers(paths, registration || recorder || profile || trace,
+                         std::getenv("IUWP_CPU_LOOKAHEAD"));
 #endif
         initial.save(uc);
         for (size_t index = 1; index < process.workerEnd(); ++index) idle.push_back(index);

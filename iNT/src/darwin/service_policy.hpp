@@ -14,6 +14,27 @@
 #include <vector>
 
 namespace iuwp::system_process {
+// Match the bounded volume marker checked by phase5a.configure_services.
+// A custom service policy alone does not identify an iDroid volume.
+inline bool idroidVolume(const std::filesystem::path& data) {
+    if (data.empty()) return false;
+    namespace fs = std::filesystem;
+    std::error_code error;
+    auto marker = fs::canonical(data / "iUWP" / "ios-service-profile", error);
+    if (error || !fs::is_regular_file(marker, error)) return false;
+    auto relative = marker.lexically_relative(data);
+    if (relative.empty() || *relative.begin() == "..") return false;
+    std::ifstream file(marker, std::ios::binary);
+    char bytes[33];
+    file.read(bytes, sizeof bytes);
+    if (!file.eof() || file.bad()) return false;
+    std::string_view value(bytes, size_t(file.gcount()));
+    constexpr auto whitespace = " \r\n\t\v\f";
+    auto first = value.find_first_not_of(whitespace);
+    return first != value.npos &&
+           value.substr(first, value.find_last_not_of(whitespace) - first + 1) == "idroid";
+}
+
 // launchd queues its console notices asynchronously. Read the pending job
 // while PID 1 is in posix_spawn, before the guest receives a child PID.
 // These private offsets apply only to this exact 24C69 executable.

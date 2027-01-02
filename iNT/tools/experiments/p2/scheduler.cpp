@@ -2,6 +2,7 @@
 // Test-only translation unit. Exercise the real private scheduler without
 // changing the runtime ABI or launching a guest process.
 #include "engines/ios/unicorn.cpp"
+#include <latch>
 using namespace iuwp;
 #define VERIFY(x) do { if (!(x)) { \
     std::fprintf(stderr, "line %d: %s\n", __LINE__, #x); std::exit(1); \
@@ -29,6 +30,33 @@ static std::unique_ptr<Engine> pair_cpu() {
 static uint64_t rotate(Engine& e) {
     e.action = Engine::Switch::rotate;
     return e.schedule();
+}
+
+static Mounts display_paths(bool board) {
+    Mounts paths{};
+    paths.systemPid = 42;
+    paths.systemParent = 1;
+    paths.systemService = board;
+    paths.foregroundApplication = paths.systemApplication = !board;
+    paths.credentials.uid = paths.credentials.gid = 501;
+    paths.signing.flags = codesign::bootStatusPlatform;
+    if (board) paths.signing.identifier = system_process::PosterDirectory::springId;
+    return paths;
+}
+
+static void configure_idroid(Engine& e, bool board) {
+    using namespace system_process;
+    auto root = std::make_shared<Table>(Handle{}, Table::maximumProcessLimit);
+    root->markIdroidProfile();
+    e.process.children = std::make_shared<Table>(root->duplicateBootMapping());
+    auto paths = display_paths(board);
+    e.process.idleWorkingSet.role = board ? BootRole::display : applicationBootRole(paths);
+    VERIFY(e.process.idroidDisplaySession() && e.process.idroidDisplaySession()->uuid == root->session().uuid);
+    e.configureWorkers(paths, false, nullptr);
+    VERIFY(e.allowAhead && e.allowParallel && e.capacity.managed());
+    // Replay load samples explicitly. Real background load must never
+    // change the expected architectural results of these tests.
+    e.capacity.nextSample = UINT64_MAX;
 }
 
 static void check_preemption() {
@@ -163,7 +191,7 @@ static void check_inline_timeout(bool bsd) {
 
 enum class Preview { finish, prefix, load, store, changed, revoked, pending, lowBudget, clock, edited, registers, shared, off };
 
-static void check_preview(Preview test) {
+static void check_preview(Preview test, bool system = false) {
     auto cpu = pair_cpu();
     auto& e = *cpu;
     constexpr uint64_t data = kGuestLo + 8 * kPage;
@@ -182,7 +210,11 @@ static void check_preview(Preview test) {
     e.process.pages.emplace(data, Process::Page{rw, rw, false});
     e.set(UC_ARM64_REG_X2, test == Preview::prefix ? 300 : 128);
     e.set(UC_ARM64_REG_X3, data);
-    e.allowAhead = test != Preview::off;
+    if (system) {
+        e.parallel.limit = 8;
+        configure_idroid(e, true);
+        VERIFY(e.capacity.available() == 3);
+    } else e.allowAhead = test != Preview::off;
     e.remainingInstructions = test == Preview::lowBudget ? 639 : 10000;
     e.blocksUntilClockCheck = 256;
     VERIFY(rotate(e) == base + 64);
@@ -227,12 +259,16 @@ static void check_preview(Preview test) {
     VERIFY(e.blocksUntilClockCheck == 128 && e.remainingInstructions == 9360);
     VERIFY(e.quantumLeft == 65536 - 640);
     VERIFY(e.previews == 1 && e.accepted == 1 && e.previewInstructions == 640);
+    if (system) {
+        e.lastPreview = GetTickCount64() - 1001;
+        VERIFY(e.workersAvailable() && !e.ahead.worker.joinable() && e.ahead.idle());
+    }
     VERIFY(e.reg(UC_ARM64_REG_NZCV) == (test == Preview::prefix ? 0x20000000 : 0x60000000));
 }
 
 enum class Wave { independent, conflict, fault, held, external, atomic, pending, exhausted };
 
-static void check_parallel(Wave test) {
+static void check_parallel(Wave test, bool system = false, unsigned occupied = 0) {
     auto cpu = pair_cpu();
     auto& e = *cpu;
     constexpr uint64_t data = kGuestLo + 8 * kPage;
@@ -247,8 +283,9 @@ static void check_parallel(Wave test) {
     auto& page = e.process.pages.emplace(data, Process::Page{rw, rw, false}).first->second;
     page.sharedAnonymous = true;
     if (test == Wave::external) page.view = std::make_shared<int>(1);
-    e.allowParallel = true;
     e.parallel.limit = 4;
+    if (system) configure_idroid(e, false);
+    else e.allowParallel = true;
     e.remainingInstructions = 10000;
     e.blocksUntilClockCheck = test == Wave::exhausted ? 1 : 256;
     e.deadline = std::chrono::steady_clock::time_point::max();
@@ -268,7 +305,26 @@ static void check_parallel(Wave test) {
     bool skip = test == Wave::held || test == Wave::pending;
     bool success = test == Wave::independent || test == Wave::conflict || skip;
     unsigned count = skip ? 3 : 4;
+    std::latch acquired(1), release(1);
+    std::thread competitor;
+    if (occupied) {
+        VERIFY(system && test == Wave::conflict && occupied <= 3);
+        count -= occupied;
+        success = count > 1;
+        competitor = std::thread([&] {
+            A64Capacity::Lease lease(e.capacity.request(), occupied);
+            VERIFY(lease.size() == occupied);
+            acquired.count_down();
+            release.wait();
+        });
+        acquired.wait();
+    }
     auto pc = rotate(e);
+    if (occupied) {
+        release.count_down();
+        competitor.join();
+        VERIFY(!e.parallelBackoff && !e.parallel.rejected);
+    }
     VERIFY(e.current == peer);
     VERIFY(pc == base + (success ? 16 : 0));
     VERIFY(e.parallel.completed == unsigned(success));
@@ -276,7 +332,7 @@ static void check_parallel(Wave test) {
     for (unsigned i = 0; i < 4; ++i) {
         uint64_t observed = 0;
         VERIFY(uc_mem_read(e.uc, data + i * 64, &observed, 8) == UC_ERR_OK);
-        uint64_t expected = test == Wave::conflict ? (i ? 0 : 4) : success && !(skip && i == 2);
+        uint64_t expected = test == Wave::conflict ? (i || !success ? 0 : count) : success && !(skip && i == 2);
         VERIFY(observed == expected);
     }
     if (!success) {
@@ -292,6 +348,12 @@ static void check_parallel(Wave test) {
     }
     VERIFY(e.parallel.size() == count && e.parallel.writes == count);
     VERIFY(e.blocksUntilClockCheck == 256 - count && e.quantumLeft == 65536 - 4);
+    if (occupied) {
+        VERIFY(!e.contexts[0].parallelDebt && e.contexts[peer + 1].parallelDebt == 4);
+        e.lastBatch = GetTickCount64() - 1001;
+        VERIFY(e.workersAvailable() && !e.parallel.size());
+        return;
+    }
     VERIFY(e.contexts[0].parallelDebt == 4);
     if (skip) VERIFY(!e.contexts[peer + 1].parallelDebt);
     if (test == Wave::independent) {
@@ -452,7 +514,144 @@ static void check_full_width() {
     }
 }
 
-int main() {
+static void check_admission() {
+    using namespace system_process;
+    namespace fs = std::filesystem;
+    auto data = fs::canonical(fs::temp_directory_path()) / BootSession::create().uuid.data();
+    VERIFY(fs::create_directory(data));
+    VERIFY(fs::create_directory(data / "iUWP"));
+    auto file = data / "iUWP" / "ios-service-profile";
+    VERIFY(!idroidVolume(data));
+    std::ofstream(file) << "idroid\n";
+    VERIFY(idroidVolume(data));
+    std::ofstream(file) << "idroid-extra";
+    VERIFY(!idroidVolume(data));
+    std::ofstream(file) << std::string(27, ' ') << "idroid";
+    VERIFY(!idroidVolume(data));
+    VERIFY(fs::remove(file) && fs::remove(file.parent_path()) && fs::remove(data));
+    auto cpu = pair_cpu();
+    auto& e = *cpu;
+    e.parallel.limit = 8;
+    auto paths = display_paths(true);
+    e.process.children = std::make_shared<Table>();
+    e.process.idleWorkingSet.role = BootRole::display;
+    e.configureWorkers(paths, false, nullptr);
+    VERIFY(!e.allowParallel && !e.allowAhead);
+    e.process.children->markIdroidProfile();
+    e.process.idleWorkingSet.role = BootRole::ordinary;
+    e.configureWorkers(paths, false, nullptr);
+    e.process.idleWorkingSet.role = BootRole::launchd;
+    e.configureWorkers(paths, false, nullptr);
+    e.process.idleWorkingSet.role = BootRole::display;
+    e.configureWorkers(paths, true, nullptr);
+    paths.signing.serviceProxy = true;
+    e.configureWorkers(paths, false, nullptr);
+    VERIFY(!e.allowParallel && !e.allowAhead);
+    paths.signing.serviceProxy = false;
+    paths.signing.identifier = "com.apple.backboardd";
+    VERIFY(e.process.bootRole() == BootRole::ordinary);
+    e.configureWorkers(paths, false, nullptr);
+    VERIFY(!e.allowAhead && e.allowParallel && e.capacity.available() == 1);
+    cpu = pair_cpu();
+    cpu->process.children = std::make_shared<Table>();
+    cpu->process.children->markIdroidProfile();
+    cpu->process.idleWorkingSet.role = BootRole::display;
+    cpu->parallel.limit = 1;
+    cpu->configureWorkers(display_paths(false), false, nullptr);
+    VERIFY(!cpu->allowAhead && !cpu->allowParallel);
+    cpu->parallel.limit = 8;
+    cpu->configureWorkers(display_paths(false), false, "0");
+    VERIFY(!cpu->allowAhead && cpu->allowParallel && cpu->capacity.available() == 7);
+}
+
+static void check_pressure() {
+    auto cpu = pair_cpu();
+    auto& e = *cpu;
+    e.parallel.limit = 4;
+    configure_idroid(e, false);
+    auto& pool = e.capacity;
+    pool.observe(50, 100);
+    pool.observe(52, 200);
+    VERIFY(pool.available() == 3);
+    pool.observe(72, 300); // A moderate sample cancels a transient spike.
+    pool.observe(74, 400);
+    VERIFY(pool.available() == 3);
+    pool.observe(76, 500);
+    VERIFY(pool.available() == 1);
+    pool.observe(78, 600);
+    pool.observe(80, 700);
+    VERIFY(!e.workersAvailable());
+    for (unsigned i = 1; i <= 16; ++i) {
+        pool.observe(80 + i * 50, 700 + i * 100);
+        VERIFY(pool.available() == std::min(3u, i / 4));
+    }
+    VERIFY(e.workersAvailable());
+}
+
+static int contested_child(const char* uuid) {
+    system_process::BootSession session{};
+    VERIFY(std::strlen(uuid) == session.uuid.size() - 1);
+    std::memcpy(session.uuid.data(), uuid, session.uuid.size());
+    A64Capacity pool;
+    pool.open(session, 4);
+    A64Capacity::Lease remaining(pool.request(), 3);
+    VERIFY(remaining.size() == 1);
+    ExitProcess(0); // Abandon the last slot without running C++ destructors.
+}
+
+static void check_contention() {
+    const auto session = system_process::BootSession::create();
+    A64Capacity pool;
+    pool.open(session, 4);
+    {
+        A64Capacity::Lease held(pool.request(), 2);
+        VERIFY(held.size() == 2);
+        wchar_t path[32768];
+        auto length = GetModuleFileNameW(nullptr, path, std::size(path));
+        VERIFY(length && length < std::size(path));
+        std::wstring line = L"\"" + std::wstring(path) + L"\" --contested ";
+        line.append(session.uuid.begin(), session.uuid.end() - 1);
+        STARTUPINFOW startup{};
+        startup.cb = sizeof startup;
+        PROCESS_INFORMATION child{};
+        VERIFY(CreateProcessW(path, line.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW,
+                              nullptr, nullptr, &startup, &child));
+        DWORD code;
+        VERIFY(WaitForSingleObject(child.hProcess, 30000) == WAIT_OBJECT_0);
+        VERIFY(GetExitCodeProcess(child.hProcess, &code) && code == 0);
+        CloseHandle(child.hThread);
+        CloseHandle(child.hProcess);
+        std::thread recover([&] {
+            A64Capacity::Lease recovered(pool.request(), 3);
+            VERIFY(recovered.size() == 1);
+        });
+        recover.join();
+    }
+    A64Ahead preview;
+    {
+        A64Capacity::Lease held(pool.request(), 3);
+        VERIFY(held.size() == 3);
+        preview.submit({}, pool.request());
+        std::unique_lock guard(preview.lock);
+        VERIFY(preview.changed.wait_for(guard, std::chrono::seconds(10), [&] {
+            return preview.state != A64Ahead::State::queued;
+        }));
+        VERIFY(preview.state == A64Ahead::State::idle);
+    }
+    preview.park();
+    VERIFY(!preview.worker.joinable());
+}
+
+int main(int argc, char** argv) {
+    if (argc == 3 && std::string_view(argv[1]) == "--contested") return contested_child(argv[2]);
+    check_admission();
+    check_pressure();
+    check_contention();
+    check_preview(Preview::finish, true);
+    check_parallel(Wave::conflict, true, 2);
+    check_parallel(Wave::conflict, true, 3);
+    for (unsigned i = 0; i <= unsigned(Wave::exhausted); ++i) check_parallel(Wave(i), true);
+    std::puts("iDroid display admission, lookahead, parallel RAM, process permits and pressure passed");
     check_full_width();
     check_pool();
     for (unsigned i = 0; i <= unsigned(Wave::exhausted); ++i) check_parallel(Wave(i));

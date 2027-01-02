@@ -4784,6 +4784,12 @@ public:
         if (canSetSystemSpawnPolicy() && executablePath == "/sbin/launchd") return Role::launchd;
         return idleWorkingSet.role;
     }
+    const system_process::BootSession* idroidDisplaySession() const {
+        // The small process profile suppresses boot priority changes. Its
+        // verified display role is still valid for CPU admission.
+        return children && children->idroidProfile() && idleWorkingSet.role == system_process::BootRole::display
+            ? &children->session() : nullptr;
+    }
     void limitSynchronousWaits(std::chrono::steady_clock::time_point deadline) {
         ports.executionDeadline = files.executionDeadline = deadline;
     }
@@ -5375,6 +5381,7 @@ public:
                     throw std::runtime_error("service policy requires verified system launchd");
                 servicePolicy = std::make_unique<system_process::ServicePolicy>(paths.servicePolicy,
                     system_process::LaunchdActivations(image.uuid, image.header));
+                if (children && system_process::idroidVolume(paths.systemData)) children->markIdroidProfile();
                 if (ports.trace || system_process::bootMetrics())
                     std::fprintf(stderr, "\nservice-policy enabled=1\nservice-policy activations=%s\n",
                         servicePolicy->supportsActivations() ? "24C69" : "unsupported");

@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Offline linked-block and independent CPU probe. No system image or application.
 #include "../../../tests/unicorn_pair_fixture.h"
+extern size_t iuwp_native_bytes(void);
+extern void iuwp_native_attach(uc_engine *, const void *, void *, uint64_t [2]);
 
 #ifdef FORWARD_REGISTERS
 extern uint64_t iuwp_forwarded_links(void);
@@ -73,14 +75,21 @@ static void run(Cpu *cpu, int reg, uint64_t seed, unsigned loops) {
     REQUIRE(get(cpu->uc, R2) == 0 && get(cpu->uc, UC_ARM64_REG_PC) == limit);
 }
 
-static void test_links(void) {
+static void test_links(const void *reader, void *writer) {
     Cpu cpu = {0};
     init(&cpu, 0);
     uc_engine *uc = cpu.uc;
-    run(&cpu, R0, UINT64_MAX - 1, 32);
+    uint64_t stats[2] = {0};
+    if (reader || writer) iuwp_native_attach(uc, reader, writer, stats);
 #ifdef FORWARD_REGISTERS
-    printf("forwarded_links=%llu\n", (unsigned long long)iuwp_forwarded_links());
-    REQUIRE(iuwp_forwarded_links() >= blocks - 1);
+    uint64_t before = iuwp_forwarded_links();
+#endif
+    run(&cpu, R0, UINT64_MAX - 1, 32);
+    REQUIRE(stats[0] == (writer ? blocks : 0) && stats[1] == (reader ? blocks : 0));
+#ifdef FORWARD_REGISTERS
+    printf("forwarded_links=%llu published=%llu reused=%llu\n",
+           (unsigned long long)(iuwp_forwarded_links() - before), stats[0], stats[1]);
+    REQUIRE(iuwp_forwarded_links() - before >= blocks - 1);
 #endif
     for (int i = 1; i <= 2; ++i) {
         put(uc, R0, 10);
@@ -276,7 +285,12 @@ static void workers(unsigned loops, unsigned rounds, bool mixed, bool check_exch
 }
 
 int main(int argc, char **argv) {
-    test_links();
+    test_links(NULL, NULL);
+    void *section = calloc(1, iuwp_native_bytes());
+    REQUIRE(section);
+    test_links(NULL, section);
+    test_links(section, NULL);
+    free(section);
     test_mixed();
     for (int reg = 1; reg < 29; ++reg) {
         if (reg == 2) continue;

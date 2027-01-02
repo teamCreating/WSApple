@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #pragma once
+#include "a64_capacity.hpp"
 #include <condition_variable>
 #include <mutex>
 #include <thread>
@@ -131,6 +132,7 @@ private:
     std::mutex lock;
     std::condition_variable changed;
     State state = State::idle;
+    A64Capacity::Request request{};
     Input input{};
     Output output{};
     std::thread worker;
@@ -142,17 +144,24 @@ private:
             changed.wait(guard, [&] { return state == State::queued || state == State::quit; });
             if (state == State::quit) return;
             guard.unlock();
-            bool ok = executor.run(input, output);
+            bool granted, ok;
+            {
+                // A Windows mutex must be released by the acquiring thread.
+                A64Capacity::Lease lease(request, 1);
+                granted = !request.pool || lease.size();
+                ok = !granted || executor.run(input, output);
+            }
             guard.lock();
             if (state == State::quit) return;
-            state = ok ? State::ready : State::failed;
+            state = !granted ? State::idle : ok ? State::ready : State::failed;
             changed.notify_all();
             if (!ok) return;
         }
     }
 
 public:
-    ~A64Ahead() {
+    ~A64Ahead() { park(); }
+    void park() {
         if (!worker.joinable()) return;
         {
             std::lock_guard guard(lock);
@@ -160,6 +169,7 @@ public:
         }
         changed.notify_all();
         worker.join();
+        state = State::idle;
     }
 
     bool idle() {
@@ -167,13 +177,14 @@ public:
         return state == State::idle;
     }
 
-    void submit(const Input& in) {
+    void submit(const Input& in, A64Capacity::Request permits = {}) {
         std::lock_guard guard(lock);
         if (state != State::idle) return;
         if (!worker.joinable()) {
             try { worker = std::thread([this] { work(); }); }
             catch (const std::system_error&) { state = State::failed; return; }
         }
+        request = permits;
         input = in;
         state = State::queued;
         changed.notify_one();

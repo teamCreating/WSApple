@@ -10,7 +10,7 @@ namespace iuwp {
 // Only the scheduler owner touches Process or publishes a completed batch.
 class A64Parallel {
 public:
-    static constexpr unsigned maxCpus = 8, stripeSize = 64;
+    static constexpr unsigned maxCpus = A64Capacity::maxCpus, stripeSize = 64;
     static unsigned capacity() {
         DWORD_PTR mask = 0, system = 0;
         unsigned limit = GetProcessAffinityMask(GetCurrentProcess(), &mask, &system)

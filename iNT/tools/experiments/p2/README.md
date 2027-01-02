@@ -11,7 +11,7 @@ Choose two available logical CPU indices for the optional comparison. Use a dist
 
 ## Direct edges
 
-The candidate preloads the first eligible 64-bit GPR into RBX before the block poll. A direct edge can skip that load if the immediately preceding host store wrote RBX back to the same guest GPR. The stored value stays visible to exceptions and callbacks. Label boundaries discard the outgoing match. The slow poll reloads after calling the handler. Indirect entry and resumed execution use the ordinary block address. Native body replay and publishing are excluded.
+The candidate preloads the first eligible 64-bit GPR into RBX before the block poll. A direct edge can skip that load if the immediately preceding host store wrote RBX back to the same guest GPR. The stored value stays visible to exceptions and callbacks. Label boundaries discard the outgoing match. The slow poll reloads after calling the handler. Indirect entry and resumed execution use the ordinary block address.
 
 The probe asserts successful links as well as register values. Tests exercise wraparound, mismatched inputs, W-register zero extension, conditional exits, stop/resume, callback mutation, code replacement and register selection. The link count reports installed edges, not dynamic execution frequency.
 
@@ -132,9 +132,9 @@ Tests use counts, register values, PCs, queue state and memory contents as pass 
 
 ## x64 application lookahead
 
-The normal `iNT/build.ps1` path enables paired loads, paired stores and direct-link register forwarding. Use `-ForwardRegisters:$false` to build a comparison host. Native body replay and publication retain the standard entry layout. The ARM64 host is unchanged.
+The normal `iNT/build.ps1` path enables paired loads, paired stores and direct-link register forwarding. Use `-ForwardRegisters:$false` to build a comparison host. The ARM64 host is unchanged.
 
-The application scheduler can prepare a parked thread's counted integer loop while another thread runs. This path is on by default for translated x64 applications outside System Mode, guest tracing, startup training, registration and PC sampling. Set `IUWP_CPU_LOOKAHEAD=0` to disable it. With `IUWP_PROFILE_TRANSLATION=1` the host reports offered previews, accepted previews and instructions committed at shutdown.
+The application scheduler can prepare a parked thread's counted integer loop while another thread runs. This path is on by default for translated x64 applications and eligible Lite display processes. Guest tracing, startup training, registration and PC sampling disable it. Set `IUWP_CPU_LOOKAHEAD=0` to disable it. With `IUWP_PROFILE_TRANSLATION=1` the host reports offered previews, accepted previews and instructions committed at shutdown.
 
 The second CPU starts lazily. Its input contains values only. A candidate has at most 32 instructions on one private RX page, one decrement and one conditional back edge. It must account for at least 512 instructions in at most 128 trips. At most one fixed-address aligned scalar load or store can lead the loop. Only resident private data qualifies. The worker executes on private scratch pages and retires translations covering a changed loop. The process owner never waits for an unfinished result when dispatching.
 
@@ -144,13 +144,23 @@ The scheduler suite tests full and partial loops, scalar loads and stores, repla
 
 ## Parallel scheduling in translated x64 applications
 
-The normal application path uses `engines/ios/a64_parallel.hpp` from `Engine::resume` after a guest switch. It can run different ARM64 code on several runnable guest threads, including branches, scalar memory operations, stack accesses and NEON. It does not require a particular loop shape. Ordinary execution remains available at every scheduling boundary. System Mode, guest tracing, PC sampling, startup recording and registration bypass the pool.
+The normal application path uses `engines/ios/a64_parallel.hpp` from `Engine::resume` after a guest switch. It can run different ARM64 code on several runnable guest threads, including branches, scalar memory operations, stack accesses and NEON. It does not require a particular loop shape. Ordinary execution remains available at every scheduling boundary. Guest tracing, PC sampling, startup recording and registration bypass the pool.
 
 - **Capacity.** The process affinity mask and an eight-CPU ceiling bound the pool. `IUWP_CPU_EXECUTORS` can lower the ceiling. A value of 1 disables both parallel batches and lookahead. The scheduler creates workers on demand, trims surplus after 16 underused decisions and releases idle workers before an indefinite wait. Each worker owns a Unicorn CPU, a translation cache and a host thread.
 - **Queue ownership.** The owner selects the current thread and distinct ready peers. It skips suspended, previously charged, budget-managed and pending-result threads and contexts with stale synchronization stamps. Other threads keep their queue positions. The clock and instruction budgets are divided before dispatch. A batch grants at most 64 blocks and 4096 instructions per participant. A peer's actual charge follows its saved context to its next quantum.
 - **Writable memory.** The owner stages resident pages referenced by PCs and general registers, including SP, once per guest page. The CPUs map the same writable bytes using `uc_mem_map_ptr`. Aligned single scalar accesses at block entry lock a 64-byte stripe. Larger or dynamic memory blocks hold the writer lock for the whole block. Register-only blocks need no memory lock. The owner waits for all CPUs before applying changed 64-byte lines and saved register state. Reused code addresses retire old translations before unmapping.
 - **Boundaries.** The owner resolves already-resident read-only dyld slots. The workers never invoke Process callbacks. Unsupported blocks, atomics, barriers, system registers and traps stop before entry. The main CPU handles those operations. External file or Mach views, demand paging, executable writes and first-write accounting stay outside the parallel working set. A memory fault or a participant with no completed block discards the batch. The scheduler backs off for eight attempts after a failed dispatch. The private loop preview is still available when a batch cannot run.
 - **Diagnostics.** With `IUWP_PROFILE_TRANSLATION=1`, the shutdown line `iNTParallel` reports completed and rejected batches, committed instructions and observed stores. The lookahead counters are independent. No parallel hit rate or performance improvement is implied by a successful unit test.
+
+### Lite System Mode on x64
+
+Verified launchd checks both the service policy and the `idroid` volume marker before marking its inherited boot table. Admission uses the validated display role even when a small process limit suppresses boot priority changes. Foreground applications can use up to eight CPUs, SpringBoard up to four and other display services up to two. Only foreground applications and SpringBoard use lookahead. The affinity and executor limits still apply. Launchd, proxies and ordinary daemons stay on their owner thread.
+
+The boot UUID scopes a single set of Windows mutexes. A preview takes one permit on its worker. A batch of N tasks takes N − 1 permits because its owner waits. Acquisition never blocks. Dispatch shrinks to fit available permits or falls back to the owner without penalizing future batches. Abandoned permits are reusable. Only threads in one guest process share writable batch memory. Cross-process mappings remain excluded.
+
+Each participating process samples Windows idle time at most once per 250 ms. Two consecutive samples below 10% idle halve its permit ceiling, down to zero. Four samples at or above 25% restore one permit. Active batches finish before a change takes effect. A scheduled wait of at least 250 ms releases workers. On subsequent rotations the scheduler also retires each pool after one second without work.
+
+Native body records carry one-based guest register numbers. The reader checks the format tag, register range and guest words and emits its own load, poll, skip offset and direct exit. The link probe repeats callback mutation, stop/resume and code replacement during publication and replay. The scheduler tests use an inherited policy table, a separate Windows test process, controlled contention and injected load counters. They require no firmware or application.
 
 ### Correctness checks
 

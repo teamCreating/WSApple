@@ -10,6 +10,7 @@ typedef struct IuwpNativeSlot {
     uint32_t words[16];
     uint16_t ends[16];
     uint8_t body[256];
+    uint8_t input, output; /* One-based guest GPRs, in the old tail padding. */
 } IuwpNativeSlot;
 
 /* A cold reader only needs the 64 KiB directory for negative probes.
@@ -52,6 +53,9 @@ static unsigned iuwp_native_index(uint64_t pc)
 static uint32_t iuwp_native_tag(TCGContext *s, TranslationBlock *tb)
 {
     uint32_t tag = (uint32_t)(tb->pc >> 2) ^ s->native_words[0];
+#ifdef IUWP_FORWARD_REGISTERS
+    tag ^= 0x80000000u; /* Keep legacy readers away from RBX-dependent bodies. */
+#endif
     return tag ? tag : 1;
 }
 
@@ -113,6 +117,12 @@ static void iuwp_native_publish(TCGContext *s, TranslationBlock *tb, size_t star
     slot->pc = tb->pc;
     slot->count = tb->icount;
     slot->length = length;
+#ifdef IUWP_FORWARD_REGISTERS
+    slot->input = tb->iuwp_input;
+    slot->output = tb->iuwp_output[0];
+#else
+    slot->input = slot->output = 0;
+#endif
     memcpy(slot->words, s->native_words, tb->size);
     memcpy(slot->body, s->code_buf + start, length);
     __atomic_store_n(tag, iuwp_native_tag(s, tb), __ATOMIC_RELEASE);
@@ -152,8 +162,23 @@ static int iuwp_native_replay(TCGContext *s, TranslationBlock *tb)
     }
     if (!iuwp_native_candidate(s, tb)) return 0;
 
+#ifdef IUWP_FORWARD_REGISTERS
+    if (slot->input > 31 || slot->output > 31 ||
+        tcg_regset_test_reg(s->reserved_regs, TCG_REG_RBX)) return 0;
+#else
+    if (slot->input || slot->output) return 0;
+#endif
     s->code_buf = s->code_ptr = tb->tc.ptr;
     s->pool_labels = NULL;
+#ifdef IUWP_FORWARD_REGISTERS
+    tb->iuwp_output[0] = slot->output;
+    if (slot->input) {
+        tb->iuwp_input = slot->input;
+        tcg_out_ld(s, TCG_TYPE_I64, TCG_REG_RBX, TCG_AREG0,
+                   offsetof(CPUARMState, xregs) + (slot->input - 1) * 8);
+        tb->iuwp_skip = tcg_current_code_size(s);
+    }
+#endif
     iuwp_emit_entry_poll(s, tb);
     unsigned start = tcg_current_code_size(s);
     memcpy(s->code_ptr, slot->body, slot->length);

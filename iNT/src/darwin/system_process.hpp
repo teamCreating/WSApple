@@ -1855,7 +1855,7 @@ class Table {
         LONG pid, auditVersion;
         uint32_t processLimit;
         BootString productVersion{}, releaseType{};
-        uint32_t idleExit = 0, idroidJetsam = 0;
+        uint32_t idleExit = 0, idroidJetsam = 0, idroidProfile = 0;
     };
     // One inherited mapping per boot. File mappings may outlive the table,
     // so sharedMemory() returns an alias owning the complete mapped view.
@@ -2139,6 +2139,10 @@ public:
         }
     }
     const BootSession& session() const { return boot->session; }
+    // Set by verified launchd before its first spawn. A child does not
+    // inherit the policy path, and idle exit can be independently disabled.
+    void markIdroidProfile() { boot->counters.idroidProfile = 1; }
+    bool idroidProfile() const { return boot->counters.idroidProfile != 0; }
     BootString& bootString(bool productVersion) {
         return productVersion ? boot->counters.productVersion : boot->counters.releaseType;
     }
