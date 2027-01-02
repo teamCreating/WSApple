@@ -9,9 +9,14 @@ param(
     [switch]$PairedLoads = ($Architecture -eq 'x64'),
     [switch]$PairedStores = $PairedLoads,
     [switch]$ProfileSlots,
+    [switch]$LookupRegion,
     [switch]$ForwardRegisters = ($Architecture -eq 'x64' -and !$PSBoundParameters.ContainsKey('Output'))
 )
 $ErrorActionPreference = 'Stop'
+if ($LookupRegion -and ($Architecture -ne 'x64' -or !$ForwardRegisters -or
+    !$PairedStores -or !$PairedLoads -or !$PSBoundParameters.ContainsKey('Output'))) {
+    throw 'Use a separate x64 -Output archive with -ForwardRegisters and paired memory operations for X1.'
+}
 if ($ForwardRegisters -and $Architecture -ne 'x64') {
     throw 'Register forwarding requires the x64 backend.'
 }
@@ -91,6 +96,11 @@ if ($Architecture -eq 'x64') {
         $key += " $((Get-FileHash -LiteralPath $arithFlags).Hash)"
     }
     $regions = "$PSScriptRoot/unicorn/cache-regions.patch"
+    if ($LookupRegion) {
+        $lookup = "$PSScriptRoot/experiments/region/lookup.patch"
+        $lookupInclude = "$PSScriptRoot/experiments/region/lookup.inc"
+        $key += " lookup $((Get-FileHash $lookup).Hash) $((Get-FileHash $lookupInclude).Hash)"
+    }
     $key += " $((Get-FileHash -LiteralPath $regions).Hash)"
     $nativeBodies = "$PSScriptRoot/unicorn/native-bodies.patch"
     if ($ForwardRegisters) {
@@ -286,6 +296,12 @@ try {
             (Get-Content -LiteralPath $indirectLink -Raw).Replace("`r`n", "`n") |
                 git -C $repo apply --cached --whitespace=error -
             if ($LASTEXITCODE) { throw 'Cannot guard recurring ARM64 branch destinations' }
+        }
+        if ($LookupRegion) {
+            (Get-Content -LiteralPath $lookup -Raw).Replace("`r`n", "`n") |
+                git -C $repo apply --cached --whitespace=error -
+            if ($LASTEXITCODE) { throw 'Cannot apply the X1 lookup region compiler' }
+            Copy-Item -LiteralPath $lookupInclude -Destination $stage
         }
     }
     if ($Architecture -eq 'arm64') {

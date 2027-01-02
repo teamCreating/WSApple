@@ -6362,3 +6362,11 @@ Rebuilt the guest runtime. A native policy fixture covered independent layer com
 The WinUI 3 child window normally gets viewport pixels plus narrow edge strips. Keep the header and footer fixed and translate all three list slices together under one clip. This lets DirectComposition drive wheel curves and interpolate small covered drag steps directly from input without waiting for WM_PAINT or a separate full-size list texture. Preserve guest input delivery, honor the Windows animation preference and retain the bitmap path for missing rows.
 
 Built the x64 host with the existing main Unicorn archive. Six private-desktop fixture checks passed including both list representations, wheel reversal, fine drag, resize, cancel, layer updates and texture scroll. The packed-edge fixture uploads 53,760 bytes once, then zero for the reverse movement. These are fixture assertions, not app timing measurements.
+
+## 2027-01-02 17:00:16 +08:00 — Run the X1 lookup region on real iOS applications
+
+Added an opt-in Windows x64 iNT host that recognizes a three-block A64 method lookup pattern by instruction and branch relationships. Emit the guarded tail in TCG, charge the original block and instruction budgets, keep ordinary guest loads and exits, and track the tail as a code invalidation dependency. The separate build leaves the normal Unicorn host and shared VM settings unchanged.
+
+The [IPA study](docs/ios-x1-ipa.md) and [36 timed runs](docs/ios-x1-ipa.csv) use the same 307b0f3 base and frozen UIKit runtime for patched Unicorn, X1 and the JIT-auth WSM fork with an isolated 37-bit table. Six orders per app gave Calculator medians of 12.082, 11.619 and 11.893 seconds and FileManager medians of 20.627, 20.322 and 18.322 seconds in that order. Every final RGB frame matched. Saved-state writes failed across all three hosts and Settings also showed a font fallback. Separate diagnostics recorded 217,983 and 660,356 fused traversals. The small X1 differences against Unicorn need replication before changing the default.
+
+Verified the standalone build, 192 differential cases, tail invalidation, two eligibility guards, 18 existing Unicorn fixtures, 11 WSM Rust tests and the three-host TapLamp check. Recomputed the report values from the archived samples and checked both sets of reference pixels. All application runs used offline Application Mode.

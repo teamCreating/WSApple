@@ -1,0 +1,93 @@
+--- a/qemu/include/exec/exec-all.h
++++ b/qemu/include/exec/exec-all.h
+@@ -304,6 +304,7 @@
+     uint8_t iuwp_input, iuwp_skip, iuwp_output[2];
+     uint8_t iuwp_resume; /* offset immediately after the entry guard */
+     uint8_t iuwp_indirect;
++    uint16_t lookup_span; /* extra same-page code dependency, never charged at entry */
+     target_ulong pc;   /* simulated PC corresponding to this block (EIP + CS base) */
+     target_ulong cs_base; /* CS base for this block */
+     uint32_t flags; /* flags defining in which context the code was generated */
+--- a/qemu/include/tcg/tcg.h
++++ b/qemu/include/tcg/tcg.h
+@@ -659,6 +659,8 @@
+     uint32_t native_words[16];
+     unsigned ram_loop_mmu;
+     uint64_t ram_loop_steps;
++    uint64_t lookup_counts[3];
++    bool lookup_profile;
+     unsigned native_count, native_end;
+     bool native_relative;
+
+--- a/qemu/accel/tcg/translator.c
++++ b/qemu/accel/tcg/translator.c
+@@ -71,6 +71,7 @@
+     /* Initialize DisasContext */
+     db->tb = tb;
+     db->pc_first = tb->pc;
++    tb->lookup_span = 0;
+     db->pc_next = db->pc_first;
+     db->is_jmp = DISAS_NEXT;
+     db->num_insns = 0;
+--- a/qemu/accel/tcg/translate-all.c
++++ b/qemu/accel/tcg/translate-all.c
+@@ -1655,7 +1655,7 @@
+             /* NOTE: tb_end may be after the end of the page, but
+                it is not a problem */
+             tb_start = tb->pc & ~TARGET_PAGE_MASK;
+-            tb_end = tb_start + tb->size;
++            tb_end = tb_start + MAX(tb->size, tb->lookup_span);
+             if (tb_end > TARGET_PAGE_SIZE) {
+                 tb_end = TARGET_PAGE_SIZE;
+              }
+@@ -1943,7 +1943,7 @@
+     /* Undoes tlb_set_dirty in notdirty_write. */
+     if (!uc_mem_hook_installed(cpu->uc, tb->pc)) {
+         tlb_reset_dirty_by_vaddr(cpu, pc & TARGET_PAGE_MASK,
+-                                (pc & ~TARGET_PAGE_MASK) + tb->size);
++                                (pc & ~TARGET_PAGE_MASK) + MAX(tb->size, tb->lookup_span));
+     }
+
+     /*
+@@ -2006,7 +2006,7 @@
+             /* NOTE: tb_end may be after the end of the page, but
+                it is not a problem */
+             tb_start = tb->page_addr[0] + (tb->pc & ~TARGET_PAGE_MASK);
+-            tb_end = tb_start + tb->size;
++            tb_end = tb_start + MAX(tb->size, tb->lookup_span);
+         } else {
+             tb_start = tb->page_addr[1];
+             tb_end = tb_start + ((tb->pc + tb->size) & ~TARGET_PAGE_MASK);
+--- a/qemu/target/arm/translate-a64.c
++++ b/qemu/target/arm/translate-a64.c
+@@ -1436,6 +1436,8 @@
+     gen_set_label(tcg_ctx, label_match);
+     gen_goto_tb(s, 1, addr);
+ }
++
++#include "lookup.inc"
+
+ /* Conditional branch (immediate)
+  *  31           25  24  23                  5   4  3    0
+@@ -1499,7 +1501,9 @@
+         }
+         gen_goto_tb(s, 0, s->base.pc_next);
+         gen_set_label(tcg_ctx, label_match);
+-        gen_goto_tb(s, 1, addr);
++        if (cond != 1 || !lookup_region_emit(s, addr)) {
++            gen_goto_tb(s, 1, addr);
++        }
+     } else {
+         /* 0xe and 0xf are both "always" conditions */
+         gen_goto_tb(s, 0, addr);
+--- a/uc.c
++++ b/uc.c
+@@ -504,5 +504,8 @@
+         return UC_ERR_OK;
+     }
+
++    extern void iuwp_region_report(uc_engine *);
++    iuwp_region_report(uc);
++
+     // Flush all translation buffers or we leak memory allocated by MMU
+     uc->tb_flush(uc);

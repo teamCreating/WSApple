@@ -1,4 +1,25 @@
-# X1 / X2 · 三个真实短块的区域编译与跨进程复用
+# X1 in iNT Application Mode
+
+The opt-in Windows x64 host compiles a three-block A64 lookup region while
+running an IPA. The decoder and TCG emitter live in [lookup.inc](lookup.inc).
+The [patch](lookup.patch) adds the frontend hook and tracks the extra
+instruction bytes for cache invalidation. No firmware address list is needed.
+
+From the repository root, prepare the standard iNT x64 host, runtime and
+sysroot as described in the [iNT guide](../../../README.md), then run
+
+```powershell
+pwsh -NoProfile -File iNT/tools/experiments/region/build.ps1
+```
+
+This runs [check.c](check.c) and writes a separate host to
+`iNT/build/x1-region/iuwp.exe`. Use it with `ipa.py run --host`.
+Set `IUWP_REGION_STATS=1` for a diagnostic process and remove it before
+timing. [benchmark.py](benchmark.py) controls that switch for its children.
+See the [real IPA comparison](../../../../docs/ios-x1-ipa.md) for inputs,
+reproduction commands and limits.
+
+## Earlier standalone X1 / X2 experiments
 
 在 Windows x64 仓库根目录运行。需先用项目构建脚本准备 Zig 0.14.1 和
 `build/x64/unicorn.a`，并自行提供 iOS 27.3 24C69 的完整系统目录。
