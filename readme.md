@@ -4,6 +4,9 @@
 
 <img align="right" src="docs/images/wsuap-logo.png" width="100" alt="WSUAP logo">
 
+---
+# IMPORTANT: This project is currently in the alpha stage of development. Expect bugs, incomplete features, and breaking changes. It is not yet ready for production use.
+
 WSUAP (Windows Subsystem for Universal Apple Platforms) is an experimental compatibility layer for Windows x64. It translates ARM64 instructions and provides Darwin system calls, file access and Mach IPC inside Windows processes.
 
 You can open a supported iOS app in its own window, boot SpringBoard or run macOS command-line tools. [Check the test results](docs/compatibility.md) before preparing firmware.
