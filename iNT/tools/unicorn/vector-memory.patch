@@ -1,0 +1,297 @@
+--- a/qemu/include/tcg/tcg.h
++++ b/qemu/include/tcg/tcg.h
+@@ -615,4 +615,21 @@
+ };
+
++/* Full Q transfers. The low fields select an arbitrary register pair or
++ * the first register in a wrapping LD1/ST1 list. A structure load commits
++ * each lane separately, unlike LDP which commits each complete Q. */
++enum {
++    IUWP_Q_COUNT_SHIFT = 10,
++    IUWP_Q_STORE = 1u << 13,
++    IUWP_Q_LIST = 1u << 14,
++};
++static inline unsigned iuwp_q_count(unsigned desc)
++{
++    return (desc >> IUWP_Q_COUNT_SHIFT) & 7;
++}
++static inline unsigned iuwp_q_reg(unsigned desc, unsigned i)
++{
++    return ((desc & IUWP_Q_LIST) ? desc + i : desc >> (5 * i)) & 31;
++}
++
+ struct TCGContext {
+     uint8_t *pool_cur, *pool_end;
+--- a/qemu/include/tcg/tcg-opc.h
++++ b/qemu/include/tcg/tcg-opc.h
+@@ -234,4 +234,6 @@
+     TCG_OPF_CALL_CLOBBER | TCG_OPF_SIDE_EFFECTS | TCG_OPF_64BIT)
+ #ifdef HOST_I386
++DEF(iuwp_qmem, 0, 1, 2,
++    TCG_OPF_CALL_CLOBBER | TCG_OPF_SIDE_EFFECTS | TCG_OPF_64BIT)
+ DEF(iuwp_stp_le, 0, 3, 2,
+     TCG_OPF_CALL_CLOBBER | TCG_OPF_SIDE_EFFECTS | TCG_OPF_64BIT)
+--- a/qemu/include/tcg/tcg-op.h
++++ b/qemu/include/tcg/tcg-op.h
+@@ -946,4 +946,5 @@
+ void tcg_gen_qemu_ld_i32(TCGContext *tcg_ctx, TCGv_i32, TCGv, TCGArg, MemOp);
+ void tcg_gen_qemu_st_i32(TCGContext *tcg_ctx, TCGv_i32, TCGv, TCGArg, MemOp);
++void tcg_gen_iuwp_qmem(TCGContext *, TCGv_i64, TCGArg, unsigned);
+ void tcg_gen_iuwp_stp(TCGContext *, TCGv_i64, TCGv_i64, TCGv_i64, TCGArg, unsigned);
+ void tcg_gen_iuwp_ldp(TCGContext *, TCGv_i64, TCGv_i64, TCGv_i64, TCGArg);
+--- a/qemu/tcg/tcg-op.c
++++ b/qemu/tcg/tcg-op.c
+@@ -2970,4 +2970,15 @@
+
+     check_exit_request(tcg_ctx);
++}
++
++void tcg_gen_iuwp_qmem(TCGContext *s, TCGv_i64 addr, TCGArg idx, unsigned desc)
++{
++    if (desc & IUWP_Q_STORE) {
++        tcg_gen_req_mo(s, TCG_MO_LD_ST | TCG_MO_ST_ST);
++    } else {
++        tcg_gen_req_mo(s, TCG_MO_LD_LD | TCG_MO_ST_LD);
++    }
++    tcg_gen_op3(s, INDEX_op_iuwp_qmem, tcgv_i64_arg(s, addr),
++                make_memop_idx(MO_LEQ, idx), desc);
+ }
+
+--- a/qemu/tcg/tcg.c
++++ b/qemu/tcg/tcg.c
+@@ -1208,4 +1208,5 @@
+     case INDEX_op_qemu_ld_i64:
+ #ifdef HOST_I386
++    case INDEX_op_iuwp_qmem:
+     case INDEX_op_iuwp_stp_le:
+     case INDEX_op_iuwp_ldp_le:
+@@ -1844,4 +1845,5 @@
+             case INDEX_op_qemu_ld_i64:
+ #ifdef HOST_I386
++            case INDEX_op_iuwp_qmem:
+             case INDEX_op_iuwp_stp_le:
+             case INDEX_op_iuwp_ldp_le:
+--- a/qemu/tcg/optimize.c
++++ b/qemu/tcg/optimize.c
+@@ -1533,4 +1533,5 @@
+             case INDEX_op_qemu_st_i32:
+ #ifdef HOST_I386
++            case INDEX_op_iuwp_qmem:
+             case INDEX_op_iuwp_stp_le:
+             case INDEX_op_iuwp_ldp_le:
+--- a/qemu/target/arm/translate-a64.c
++++ b/qemu/target/arm/translate-a64.c
+@@ -3002,5 +3002,11 @@
+     clean_addr = clean_data_tbi(s, dirty_addr);
+
+-    if (is_vector) {
++    /* Keep writeback in the common path. Wider SVE configurations
++     * also have upper lanes to clear before a possible second fault. */
++    if (is_vector && size == 4 && vec_full_reg_size(s) == 16 && iuwp_pair_q(s)) {
++        unsigned desc = rt | (rt2 << 5) | (2u << IUWP_Q_COUNT_SHIFT);
++        tcg_gen_iuwp_qmem(tcg_ctx, clean_addr, get_mem_index(s),
++                           desc | (is_load ? 0 : IUWP_Q_STORE));
++    } else if (is_vector) {
+         if (is_load) {
+             do_fp_ld(s, rt, clean_addr, size);
+@@ -3767,4 +3773,10 @@
+     tcg_rn = cpu_reg_sp(s, rn);
+     clean_addr = clean_data_tbi(s, tcg_rn);
++    if (is_q && selem == 1 && iuwp_pair_q(s)) {
++        unsigned desc = rt | (rpt << IUWP_Q_COUNT_SHIFT) | IUWP_Q_LIST;
++        tcg_gen_iuwp_qmem(tcg_ctx, clean_addr, get_mem_index(s),
++                           desc | (is_store ? IUWP_Q_STORE : 0));
++        goto finish_list;
++    }
+     tcg_ebytes = tcg_const_i64(tcg_ctx, ebytes);
+
+@@ -3786,4 +3798,5 @@
+     tcg_temp_free_i64(tcg_ctx, tcg_ebytes);
+
++finish_list:
+     if (!is_store) {
+         /* For non-quad operations, setting a slice of the low
+--- a/qemu/accel/tcg/tcg-runtime.c
++++ b/qemu/accel/tcg/tcg-runtime.c
+@@ -297,4 +297,31 @@
+     iuwp_stq_le_mmu(env, addr + 8, hi, oi, retaddr);
+ }
++
++/* Preserve scalar access order on misses, including a fault after a
++ * partial transfer, an MMIO callback or a request to stop execution. */
++void iuwp_qmem_mmu(CPUArchState *env, target_ulong addr, TCGMemOpIdx oi,
++                   uintptr_t retaddr, unsigned desc)
++{
++    for (unsigned i = 0; i < iuwp_q_count(desc); ++i, addr += 16) {
++        uint64_t *q = aa64_vfp_qreg(env, iuwp_q_reg(desc, i));
++        if (desc & IUWP_Q_STORE) {
++            iuwp_stq_le_mmu(env, addr, q[0], oi, retaddr);
++            iuwp_stq_le_mmu(env, addr + 8, q[1], oi, retaddr);
++        } else if (desc & IUWP_Q_LIST) {
++            for (unsigned lane = 0; lane < 2; ++lane) {
++                uint64_t word = helper_le_ldq_mmu(env, addr + 8 * lane, oi, retaddr);
++                if (cpu_loop_exit_requested(env_cpu(env))) {
++                    finish_exit_request(env->uc, retaddr);
++                }
++                q[lane] = word;
++            }
++        } else {
++            uint64_t hi;
++            uint64_t lo = iuwp_ldp_le_mmu(env, addr, oi, retaddr, &hi);
++            q[0] = lo;
++            q[1] = hi;
++        }
++    }
++}
+ #endif
+
+--- a/qemu/tcg/tcg-ldst.inc.c
++++ b/qemu/tcg/tcg-ldst.inc.c
+@@ -27,4 +27,5 @@
+     bool iuwp_check_load_exit;
+     bool iuwp_pair;
++    uint16_t iuwp_qmem;
+     uint8_t iuwp_store_rt2;
+ #endif
+--- a/qemu/tcg/i386/tcg-target.inc.c
++++ b/qemu/tcg/i386/tcg-target.inc.c
+@@ -1672,4 +1672,5 @@
+  *                                     uintxx_t val, int mmu_idx, uintptr_t ra)
+  */
++void iuwp_qmem_mmu(CPUArchState *, target_ulong, TCGMemOpIdx, uintptr_t, unsigned);
+ uint64_t iuwp_ldp_le_mmu(CPUArchState *, target_ulong, TCGMemOpIdx, uintptr_t, uint64_t *);
+ void iuwp_load_exit(CPUArchState *env, uintptr_t retaddr);
+@@ -1712,5 +1713,5 @@
+ static inline void tcg_out_tlb_load(TCGContext *s, TCGReg addrlo, TCGReg addrhi,
+                                     int mem_index, MemOp opc,
+-                                    bool pair, tcg_insn_unit **label_ptr, int which)
++                                    unsigned span, tcg_insn_unit **label_ptr, int which)
+ {
+ #ifdef TARGET_ARM
+@@ -1723,7 +1724,7 @@
+     int trexw = 0, hrexw = 0, tlbrexw = 0;
+     unsigned a_bits = get_alignment_bits(opc);
+-    unsigned s_bits = pair ? 4 : (opc & MO_SIZE);
++    unsigned s_bits = opc & MO_SIZE;
+     unsigned a_mask = (1 << a_bits) - 1;
+-    unsigned s_mask = (1 << s_bits) - 1;
++    unsigned s_mask = span ? span - 1 : (1u << s_bits) - 1;
+     target_ulong tlb_mask;
+
+@@ -1757,5 +1758,5 @@
+        copy the address and mask.  For lesser alignments, check that we don't
+        cross pages for the complete access.  */
+-    if (a_bits >= s_bits) {
++    if (a_mask >= s_mask) {
+         tcg_out_mov(s, ttype, r1, addrlo);
+     } else {
+@@ -1814,4 +1815,5 @@
+     label->iuwp_check_store_exit = check_store_exit;
+     label->iuwp_check_load_exit = false;
++    label->iuwp_qmem = 0;
+     label->iuwp_pair = false;
+     label->oi = oi;
+@@ -1872,4 +1874,13 @@
+     }
+
++    if (l->iuwp_qmem) {
++        /* Both directions use the four load arguments and a descriptor.
++         * Vector state is in the CPU environment at every helper call. */
++        tcg_out_sti(s, TCG_TYPE_I32, l->iuwp_qmem, TCG_REG_ESP,
++                    TCG_TARGET_CALL_STACK_OFFSET);
++        tcg_out_call(s, (tcg_insn_unit *)iuwp_qmem_mmu);
++        tcg_out_jmp(s, l->raddr);
++        return true;
++    }
+     if (l->iuwp_pair) {
+         /* Win64 outgoing call area: shadow space, fifth argument, then
+@@ -2149,5 +2160,5 @@
+     mem_index = get_mmuidx(oi);
+
+-    tcg_out_tlb_load(s, addrlo, addrhi, mem_index, opc, false,
++    tcg_out_tlb_load(s, addrlo, addrhi, mem_index, opc, 0,
+                      label_ptr, offsetof(CPUTLBEntry, addr_read));
+
+@@ -2167,5 +2178,5 @@
+     /* Compare the last byte against the entry selected by the first.
+      * Both loads remain 8-byte accesses and use the original slow MemOp. */
+-    tcg_out_tlb_load(s, addr, 0, get_mmuidx(oi), MO_LEQ, true,
++    tcg_out_tlb_load(s, addr, 0, get_mmuidx(oi), MO_LEQ, 16,
+                      labels, offsetof(CPUTLBEntry, addr_read));
+     tcg_out_qemu_ld_direct(s, lo, 0, TCG_REG_L1, addr, 0, 0, true, MO_LEQ);
+@@ -2275,5 +2286,5 @@
+     mem_index = get_mmuidx(oi);
+
+-    tcg_out_tlb_load(s, addrlo, addrhi, mem_index, opc, false,
++    tcg_out_tlb_load(s, addrlo, addrhi, mem_index, opc, 0,
+                      label_ptr, offsetof(CPUTLBEntry, addr_write));
+
+@@ -2286,4 +2297,44 @@
+ }
+
++/* The op is call-clobbering. XMM0 is volatile on Win64. Use an
++ * unaligned move on each side, including on baseline SSE2 hosts. */
++static void iuwp_move_q(TCGContext *s, int opc, int base, int index, int ofs)
++{
++    if (have_avx1) {
++        tcg_out_vex_modrm_sib_offset(s, opc, TCG_REG_XMM0, 0, base, index, 0, ofs);
++    } else {
++        tcg_out_modrm_sib_offset(s, opc, TCG_REG_XMM0, base, index, 0, ofs);
++    }
++}
++
++static void tcg_out_iuwp_qmem(TCGContext *s, const TCGArg *args)
++{
++    TCGReg addr = args[0];
++    TCGMemOpIdx oi = args[1];
++    unsigned desc = args[2], count = iuwp_q_count(desc);
++    bool store = desc & IUWP_Q_STORE;
++    tcg_insn_unit *labels[2];
++
++    /* Compare the complete tag using the final byte of the entire
++     * transfer. Any page crossing or dirty/MMIO flag takes the helper. */
++    tcg_out_tlb_load(s, addr, 0, get_mmuidx(oi), MO_LEQ, count * 16, labels,
++                     store ? offsetof(CPUTLBEntry, addr_write)
++                           : offsetof(CPUTLBEntry, addr_read));
++    for (unsigned i = 0; i < count; ++i) {
++        unsigned reg = iuwp_q_reg(desc, i);
++        int off = offsetof(CPUARMState, vfp.zregs[reg].d[0]);
++        if (store) {
++            iuwp_move_q(s, OPC_MOVDQU_VxWx, TCG_AREG0, -1, off);
++            iuwp_move_q(s, OPC_MOVDQU_WxVx, TCG_REG_L1, addr, i * 16);
++        } else {
++            iuwp_move_q(s, OPC_MOVDQU_VxWx, TCG_REG_L1, addr, i * 16);
++            iuwp_move_q(s, OPC_MOVDQU_WxVx, TCG_AREG0, -1, off);
++        }
++    }
++    TCGLabelQemuLdst *l = add_qemu_ldst_label(s, true, true, false, oi,
++                                               0, 0, addr, 0, s->code_ptr, labels);
++    l->iuwp_qmem = desc;
++}
++
+ static void tcg_out_iuwp_stp(TCGContext *s, const TCGArg *args)
+ {
+@@ -2294,5 +2345,5 @@
+     /* Compare the complete write tag. MMIO, clean and invalid entries
+      * fail this check, as does any pair spanning two pages. */
+-    tcg_out_tlb_load(s, addr, 0, get_mmuidx(oi), MO_LEQ, true,
++    tcg_out_tlb_load(s, addr, 0, get_mmuidx(oi), MO_LEQ, 16,
+                      labels, offsetof(CPUTLBEntry, addr_write));
+     tcg_out_qemu_st_direct(s, lo, 0, TCG_REG_L1, addr, 0, 0, MO_LEQ);
+@@ -2591,4 +2642,7 @@
+     case INDEX_op_qemu_st_i64:
+         tcg_out_qemu_st(s, args, 1, false);
++        break;
++    case INDEX_op_iuwp_qmem:
++        tcg_out_iuwp_qmem(s, args);
+         break;
+     case INDEX_op_iuwp_stp_le:
+@@ -3257,4 +3311,8 @@
+                 : TARGET_LONG_BITS <= TCG_TARGET_REG_BITS ? &r_r_L
+                 : &r_r_L_L);
++    case INDEX_op_iuwp_qmem: {
++        static const TCGTargetOpDef qmem = { .args_ct_str = { "L" } };
++        return &qmem;
++    }
+     case INDEX_op_iuwp_stp_le:
+         return &L_L_L;

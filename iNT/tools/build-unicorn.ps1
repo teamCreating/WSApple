@@ -75,6 +75,8 @@ if ($Architecture -eq 'x64') {
     if ($PairedStores) {
         $pairStore = "$PSScriptRoot/unicorn/paired-stores.patch"
         $key += " paired-stores $((Get-FileHash -LiteralPath $pairStore).Hash)"
+        $vectorMemory = "$PSScriptRoot/unicorn/vector-memory.patch"
+        $key += " $((Get-FileHash -LiteralPath $vectorMemory).Hash)"
     }
     $regions = "$PSScriptRoot/unicorn/cache-regions.patch"
     $key += " $((Get-FileHash -LiteralPath $regions).Hash)"
@@ -228,6 +230,11 @@ try {
             (Get-Content -LiteralPath $forward -Raw).Replace("`r`n", "`n") |
                 git -C $repo apply --cached --whitespace=error -
             if ($LASTEXITCODE) { throw 'Cannot apply x64 register forwarding' }
+        }
+        if ($PairedStores) {
+            (Get-Content -LiteralPath $vectorMemory -Raw).Replace("`r`n", "`n") |
+                git -C $repo apply --cached --whitespace=error -
+            if ($LASTEXITCODE) { throw 'Cannot lower contiguous A64 vector transfers' }
         }
     }
     if ($Architecture -eq 'arm64') {

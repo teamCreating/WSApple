@@ -196,7 +196,64 @@ static void widening(void) {
     OK(uc_close(uc));
 }
 
+static void contiguous(unsigned page) {
+    // LDP/STP Q31,Q7 and wrapping LD1/ST1 lists, all post-indexed on X2.
+    const uint32_t code[] = {
+        0xacc11c5f, 0xac811c5f, 0x4cdf705f, 0x4c9f705f, 0x4cdfa05f,
+        0x4c9fa05f, 0x4cdf605f, 0x4c9f605f, 0x4cdf205f, 0x4c9f205f,
+    };
+    uc_engine *uc = open_engine(page, code, sizeof(code));
+    const uint64_t words[] = {101, 102, 103, 104, 105, 106, 107, 108};
+    const uint64_t end = DATA + page;
+    for (unsigned form = 0; form <= 4; ++form) {
+        const unsigned count = form ? form : 2;
+        const unsigned bytes = 16 * count;
+        const uint64_t pc = CODE + form * 8;
+        // Exercise the first miss, hits at unaligned addresses and the
+        // last legal start address. Guard both sides of the destination.
+        for (unsigned i = 0; i <= 16; ++i) {
+            uint64_t address = end - bytes - i;
+            OK(uc_mem_write(uc, address, words, bytes));
+            put(uc, R2, address);
+            execute(uc, form * 2);
+            REQUIRE(get(uc, R2) == address + bytes);
+            for (unsigned j = 0; j < count; ++j) {
+                int reg = !form && j ? 7 : (31 + j) % 32;
+                uint64_t q[2];
+                OK(uc_reg_read(uc, UC_ARM64_REG_Q0 + reg, q));
+                REQUIRE(!memcmp(q, words + 2 * j, sizeof(q)));
+            }
+            unsigned char dst[66] = {0};
+            OK(uc_mem_write(uc, DATA + i, dst, bytes + 2));
+            put(uc, R2, DATA + i + 1);
+            execute(uc, form * 2 + 1);
+            REQUIRE(get(uc, R2) == DATA + i + 1 + bytes);
+            OK(uc_mem_read(uc, DATA + i, dst, bytes + 2));
+            REQUIRE(!dst[0] && !dst[bytes + 1] && !memcmp(dst + 1, words, bytes));
+        }
+        // Fault on the last lane. LD1 commits each lane, LDP each Q.
+        const uint64_t address = end - bytes + 8;
+        const int last = form ? (30 + form) % 32 : 7;
+        OK(uc_reg_write(uc, UC_ARM64_REG_Q0 + last, pair));
+        OK(uc_mem_write(uc, address, words, bytes - 8));
+        put(uc, R2, address);
+        REQUIRE(uc_emu_start(uc, pc, pc + 4, 0, 0) == UC_ERR_READ_UNMAPPED);
+        REQUIRE(get(uc, R2) == address && get(uc, UC_ARM64_REG_PC) == pc);
+        uint64_t q[2];
+        OK(uc_reg_read(uc, UC_ARM64_REG_Q0 + last, q));
+        REQUIRE(q[0] == (form ? words[2 * count - 2] : pair[0]) && q[1] == pair[1]);
+        OK(uc_reg_write(uc, UC_ARM64_REG_Q0 + last, pair));
+        REQUIRE(uc_emu_start(uc, pc + 4, pc + 8, 0, 0) == UC_ERR_WRITE_UNMAPPED);
+        REQUIRE(get(uc, R2) == address && get(uc, UC_ARM64_REG_PC) == pc + 4);
+        OK(uc_mem_read(uc, end - 8, q, 8));
+        REQUIRE(q[0] == pair[0]);
+    }
+    OK(uc_close(uc));
+}
+
 int main(void) {
+    contiguous(4096);
+    contiguous(16384);
     widening();
     arithmetic(false);
     tables(false);
