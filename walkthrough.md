@@ -6312,3 +6312,9 @@ Rebuilt the UIKit bridge. Isolated modal sheet and full-screen presentation and 
 The generic unmap path translated the data address as an instruction and cleared two jump-cache groups per guest page. On 16 KiB pages that can discard 8,192 slots for each page of a bitmap or heap allocation. The existing whole-allocation guard already removes all data TLB aliases before unmapping. Under that guard, retire any translated blocks by the live RAM block's physical offset without refilling a fetch entry or clearing unrelated branches. Keep the original unmap for executable memory, splits, cache mappings, snapshots and other engines.
 
 A new indirect-return check failed on the parent when unrelated heap data shared a cache group with code. The same check now records a second direct hit. RAM, alias and protection, LSE, load/store pair, indirect invalidation, SVC and vector checks passed. Rebuilt and installed the next-launch x64 runtime.
+
+## 2027-01-02 16:19:05 +08:00 — Use x64 condition codes for ARM carry and overflow
+
+Generate a pair of carry and overflow outputs from the processor flags after a width-specific compare or add. Subtraction reads the no-borrow condition. Addition preserves the carry flag for immediate increments. Keep the ordinary TCG result and N/Z expressions so propagation and dead-result elimination still apply. Retain the original implementation outside the budgeted x64 path.
+
+The regular x64 build now runs 14,000 CMP and conditional branch checks plus 2,000 ADDS, SUBS, CCMN and CCMP cases with aliased inputs, immediate increments, NZCV reads, ADC and conditional flag consumers. These and eight memory, branch, vector and syscall fixtures passed. Isolated input wake, modal sheet and full-screen transitions, retained windows and keyboard entry passed with the rebuilt runtime. No app timing comparison.

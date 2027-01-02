@@ -19,6 +19,60 @@ static const uint64_t inputs[] = {
     0x7fffffffffffffff, 0x8000000000000000ull, UINT64_MAX
 };
 
+static unsigned arithmetic(uc_engine *uc) {
+    const uint32_t forms[] = {
+        0x2b010000, // adds w0,w0,w1
+        0x2b010001, // adds w1,w0,w1
+        0x2b000002, // adds w2,w0,w0
+        0x31000402, // adds w2,w0,#1
+        0x3a410005, // ccmn w0,w1,#5,eq
+    };
+    unsigned cases = 0;
+    uint64_t pc = CODE + 0xa00;
+    for (unsigned sf = 0; sf < 2; ++sf) {
+        const uint64_t mask = sf ? UINT64_MAX : UINT32_MAX;
+        const uint64_t sign = (mask >> 1) + 1;
+        for (unsigned sub = 0; sub < 2; ++sub) {
+            for (size_t f = 0; f < sizeof forms / sizeof *forms; ++f, pc += 16) {
+                const uint32_t code[] = {
+                    forms[f] | (sf << 31) | (sub << 30),
+                    0x9a1f03e3, // adc x3,xzr,xzr
+                    0x1a9f77e4, // cset w4,vs
+                };
+                check(uc_mem_write(uc, pc, code, sizeof code));
+                for (size_t i = 0; i < sizeof inputs / sizeof *inputs; ++i) {
+                    for (size_t j = 0; j < sizeof inputs / sizeof *inputs; ++j) {
+                        uint64_t x = inputs[i], y = inputs[j];
+                        const uint64_t a = x & mask, b = f == 2 ? a : f == 3 ? 1 : y & mask;
+                        const uint64_t out = (sub ? a - b : a + b) & mask;
+                        const bool carry = sub ? a >= b : out < a;
+                        const bool overflow = (sub ? a ^ b : ~(a ^ b)) & (a ^ out) & sign;
+                        unsigned flags = (!!(out & sign) << 3) | ((!out) << 2) | (carry << 1) | overflow;
+                        uint64_t nzcv = (j & 1) ? 0 : UINT64_C(1) << 30;
+                        if (f == 4 && !nzcv) flags = 5;
+                        check(uc_reg_write(uc, UC_ARM64_REG_NZCV, &nzcv));
+                        check(uc_reg_write(uc, UC_ARM64_REG_X0, &x));
+                        check(uc_reg_write(uc, UC_ARM64_REG_X1, &y));
+                        check(uc_emu_start(uc, pc, pc + sizeof code, 0, 0));
+                        uint64_t result, c, v;
+                        check(uc_reg_read(uc, UC_ARM64_REG_X0 + (f < 4 ? (forms[f] & 31) : 0), &result));
+                        check(uc_reg_read(uc, UC_ARM64_REG_X3, &c));
+                        check(uc_reg_read(uc, UC_ARM64_REG_X4, &v));
+                        check(uc_reg_read(uc, UC_ARM64_REG_NZCV, &nzcv));
+                        if (result != (f == 4 ? x : out) || (nzcv >> 28) != flags ||
+                            c != ((flags >> 1) & 1) || v != (flags & 1)) {
+                            fprintf(stderr, "arithmetic sf=%u sub=%u form=%zu i=%zu j=%zu\n", sf, sub, f, i, j);
+                            exit(3);
+                        }
+                        ++cases;
+                    }
+                }
+            }
+        }
+    }
+    return cases;
+}
+
 int main(void) {
     uc_engine *uc;
     check(uc_open(UC_ARCH_ARM64, UC_MODE_ARM, &uc));
@@ -70,6 +124,7 @@ int main(void) {
             }
         }
     }
+    printf("ADDS, SUBS, CCMN, CCMP and flag consumers: %u cases\n", arithmetic(uc));
     check(uc_close(uc));
     printf("CMP/B.cond and NZCV: %u cases\n", cases);
     return 0;

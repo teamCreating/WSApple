@@ -87,6 +87,8 @@ if ($Architecture -eq 'x64') {
         $key += " $((Get-FileHash -LiteralPath $lseRam).Hash)"
         $stableTlb = "$PSScriptRoot/unicorn/stable-tlb.patch"
         $key += " $((Get-FileHash -LiteralPath $stableTlb).Hash)"
+        $arithFlags = "$PSScriptRoot/unicorn/arithmetic-flags.patch"
+        $key += " $((Get-FileHash -LiteralPath $arithFlags).Hash)"
     }
     $regions = "$PSScriptRoot/unicorn/cache-regions.patch"
     $key += " $((Get-FileHash -LiteralPath $regions).Hash)"
@@ -262,6 +264,9 @@ try {
             (Get-Content -LiteralPath $stableTlb -Raw).Replace("`r`n", "`n") |
                 git -C $repo apply --cached --whitespace=error -
             if ($LASTEXITCODE) { throw 'Cannot specialize busy x64 TLB lookups' }
+            (Get-Content -LiteralPath $arithFlags -Raw).Replace("`r`n", "`n") |
+                git -C $repo apply --cached --whitespace=error -
+            if ($LASTEXITCODE) { throw 'Cannot lower ARM64 carry and overflow flags' }
         }
         (Get-Content -LiteralPath $inlineNeon -Raw).Replace("`r`n", "`n") |
             git -C $repo apply --cached --whitespace=error -

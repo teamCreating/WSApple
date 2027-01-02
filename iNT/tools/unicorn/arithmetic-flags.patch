@@ -1,0 +1,123 @@
+--- a/qemu/include/tcg/tcg-opc.h
++++ b/qemu/include/tcg/tcg-opc.h
+@@ -233,6 +233,8 @@
+ DEF(qemu_st_i64, 0, TLADDR_ARGS + DATA64_ARGS, 1,
+     TCG_OPF_CALL_CLOBBER | TCG_OPF_SIDE_EFFECTS | TCG_OPF_64BIT)
+ #ifdef HOST_I386
++DEF(iuwp_add_cv, 2, 2, 1, TCG_OPF_64BIT)
++DEF(iuwp_sub_cv, 2, 2, 1, TCG_OPF_64BIT)
+ DEF(iuwp_cas, 1, 3, 1,
+     TCG_OPF_CALL_CLOBBER | TCG_OPF_SIDE_EFFECTS | TCG_OPF_64BIT)
+ DEF(iuwp_ldadd, 1, 2, 1,
+--- a/qemu/tcg/tcg.c
++++ b/qemu/tcg/tcg.c
+@@ -1207,6 +1207,8 @@
+     case INDEX_op_qemu_st_i32:
+     case INDEX_op_qemu_ld_i64:
+ #ifdef HOST_I386
++    case INDEX_op_iuwp_add_cv:
++    case INDEX_op_iuwp_sub_cv:
+     case INDEX_op_iuwp_cas:
+     case INDEX_op_iuwp_ldadd:
+     case INDEX_op_iuwp_qmem:
+--- a/qemu/target/arm/translate-a64.c
++++ b/qemu/target/arm/translate-a64.c
+@@ -706,9 +706,40 @@
+     tcg_gen_movi_i32(tcg_ctx, tcg_ctx->cpu_VF, 0);
+ }
+
++#ifdef HOST_I386
++/* Leave the arithmetic result and N/Z in ordinary TCG so dead results,
++ * copies and immediate operands can still be optimized independently.
++ * A single host flags producer supplies C and V, including for CCMP. */
++static void iuwp_arith_cc(TCGContext *s, bool wide, bool sub, TCGv_i64 dest,
++                          TCGv_i64 a, TCGv_i64 b)
++{
++    if (sub) {
++        tcg_gen_sub_i64(s, dest, a, b);
++    } else {
++        tcg_gen_add_i64(s, dest, a, b);
++    }
++    if (wide) {
++        gen_set_NZ64(s, dest);
++    } else {
++        tcg_gen_extrl_i64_i32(s, s->cpu_NF, dest);
++        tcg_gen_mov_i32(s, s->cpu_ZF, s->cpu_NF);
++        tcg_gen_ext32u_i64(s, dest, dest);
++    }
++    tcg_gen_op5(s, sub ? INDEX_op_iuwp_sub_cv : INDEX_op_iuwp_add_cv,
++                tcgv_i32_arg(s, s->cpu_CF), tcgv_i32_arg(s, s->cpu_VF),
++                tcgv_i64_arg(s, a), tcgv_i64_arg(s, b), wide);
++}
++#endif
++
+ /* dest = T0 + T1; compute C, N, V and Z flags */
+ static void gen_add_CC(TCGContext *tcg_ctx, int sf, TCGv_i64 dest, TCGv_i64 t0, TCGv_i64 t1)
+ {
++#ifdef HOST_I386
++    if (tcg_ctx->uc->iuwp_budget) {
++        iuwp_arith_cc(tcg_ctx, sf, false, dest, t0, t1);
++        return;
++    }
++#endif
+     if (sf) {
+         TCGv_i64 result, flag, tmp;
+         result = tcg_temp_new_i64(tcg_ctx);
+@@ -756,6 +787,12 @@
+ /* dest = T0 - T1; compute C, N, V and Z flags */
+ static void gen_sub_CC(TCGContext *tcg_ctx, int sf, TCGv_i64 dest, TCGv_i64 t0, TCGv_i64 t1)
+ {
++#ifdef HOST_I386
++    if (tcg_ctx->uc->iuwp_budget) {
++        iuwp_arith_cc(tcg_ctx, sf, true, dest, t0, t1);
++        return;
++    }
++#endif
+     if (sf) {
+         /* 64 bit arithmetic */
+         TCGv_i64 result, flag, tmp;
+--- a/qemu/tcg/i386/tcg-target.inc.c
++++ b/qemu/tcg/i386/tcg-target.inc.c
+@@ -2727,6 +2727,26 @@
+     case INDEX_op_qemu_st_i64:
+         tcg_out_qemu_st(s, args, 1, false);
+         break;
++    case INDEX_op_iuwp_add_cv:
++    case INDEX_op_iuwp_sub_cv: {
++        bool sub = opc == INDEX_op_iuwp_sub_cv;
++        int width = args[4] ? P_REXW : 0;
++        if (sub) {
++            tcg_out_cmp(s, a2, args[3], const_args[3], width);
++        } else if (const_args[3]) {
++            /* Need CF even for +/-1, so do not substitute INC/DEC. */
++            tgen_arithi(s, ARITH_ADD + width, a2, args[3], 1);
++        } else {
++            tgen_arithr(s, ARITH_ADD + width, a2, args[3]);
++        }
++        /* ARM subtraction sets C on no borrow. Read both flags before
++         * shifting V into the sign bit consumed by the ARM frontend. */
++        tcg_out_modrm(s, OPC_SETCC | (sub ? JCC_JAE : JCC_JB), 0, a0);
++        tcg_out_modrm(s, OPC_SETCC | JCC_JO, 0, a1);
++        tcg_out_ext8u(s, a0, a0);
++        tcg_out_shifti(s, SHIFT_SHL, a1, 31);
++        break;
++    }
+     case INDEX_op_iuwp_cas:
+     case INDEX_op_iuwp_ldadd:
+         tcg_out_iuwp_lse(s, args, opc == INDEX_op_iuwp_cas);
+@@ -3405,6 +3425,15 @@
+         return (TCG_TARGET_REG_BITS == 64 ? &r_L
+                 : TARGET_LONG_BITS <= TCG_TARGET_REG_BITS ? &r_r_L
+                 : &r_r_L_L);
++    case INDEX_op_iuwp_sub_cv: {
++        static const TCGTargetOpDef cmp = { .args_ct_str = { "r", "r", "r", "re" } };
++        return &cmp;
++    }
++    case INDEX_op_iuwp_add_cv: {
++        /* The V output doubles as the destructive ADD destination. */
++        static const TCGTargetOpDef add = { .args_ct_str = { "r", "r", "1", "re" } };
++        return &add;
++    }
+     case INDEX_op_iuwp_cas: {
+         static const TCGTargetOpDef cas = { .args_ct_str = { "a", "L", "0", "L" } };
+         return &cas;
