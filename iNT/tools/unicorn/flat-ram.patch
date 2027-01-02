@@ -1,0 +1,94 @@
+--- a/qemu/softmmu/memory.c
++++ b/qemu/softmmu/memory.c
+@@ -859,6 +859,75 @@
+ }
+
+ /* Render a memory topology into a list of disjoint absolute ranges. */
++/* Ordinary iOS RAM mappings are independent leaves. During a scoped
++ * commit mapped_blocks is still the sorted list BEFORE this change.
++ * Insert the new head in address order, or omit the detached block.
++ * Only use it inside an explicit live RAM update: during teardown the
++ * mapped_blocks array can still contain already destroyed regions. */
++static bool iuwp_flat_ram(struct uc_struct *uc, MemoryRegion *root, FlatView *view)
++{
++    MemoryRegion *child, *insert = NULL;
++    unsigned count = 0, used = 0;
++    Int128 end = int128_zero();
++
++    if (!uc->iuwp_scoped_ram_update || !uc->iuwp_identity_ram ||
++        uc->snapshot_level || !root || root != uc->system_memory ||
++        !root->enabled || root->terminates || root->addr) {
++        return false;
++    }
++    QTAILQ_FOREACH(child, &root->subregions, subregions_link) {
++        ++count;
++    }
++    if (count == uc->mapped_block_count + 1) {
++        insert = QTAILQ_FIRST(&root->subregions);
++    } else if (!count || count + 1 != uc->mapped_block_count) {
++        return false;
++    }
++
++    FlatRange *ranges = g_try_new(FlatRange, count);
++    if (!ranges) {
++        return false;
++    }
++    for (size_t i = 0; i < uc->mapped_block_count || insert;) {
++        MemoryRegion *mr;
++        if (insert && (i == uc->mapped_block_count ||
++                       insert->addr < uc->mapped_blocks[i]->addr)) {
++            mr = insert;
++            insert = NULL;
++        } else {
++            mr = uc->mapped_blocks[i++];
++            if (!mr->container) {
++                continue;
++            }
++        }
++        Int128 start = int128_make64(mr->addr);
++        if (used >= count || mr->container != root || !mr->enabled ||
++            !mr->ram || !mr->terminates || !QTAILQ_EMPTY(&mr->subregions) ||
++            !int128_nz(mr->size) || int128_lt(start, end)) {
++            goto fallback;
++        }
++        end = int128_add(start, mr->size);
++        if (int128_lt(root->size, end)) {
++            goto fallback;
++        }
++        ranges[used++] = (FlatRange) {
++            .mr = mr, .addr = addrrange_make(start, mr->size),
++            .readonly = root->readonly || mr->readonly,
++        };
++    }
++    if (used != count) {
++        goto fallback;
++    }
++    /* Distinct, disjoint leaves cannot be merged by flatview_simplify. */
++    view->ranges = ranges;
++    view->nr = view->nr_allocated = used;
++    return true;
++
++fallback:
++    g_free(ranges);
++    return false;
++}
++
+ static FlatView *generate_memory_topology(struct uc_struct *uc, MemoryRegion *mr)
+ {
+     int i;
+@@ -866,12 +935,12 @@
+
+     view = flatview_new(mr);
+
+-    if (mr) {
++    if (mr && !iuwp_flat_ram(uc, mr, view)) {
+         render_memory_region(view, mr, int128_zero(),
+                              addrrange_make(int128_zero(), int128_2_64()),
+                              false);
+-    }
+-    flatview_simplify(view);
++        flatview_simplify(view);
++    }
+
+     view->dispatch = address_space_dispatch_new(uc, view);
+     for (i = 0; i < view->nr; i++) {

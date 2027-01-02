@@ -48,6 +48,8 @@ if ($Architecture -eq 'x64') {
     $key += " $((Get-FileHash -LiteralPath $sharedTlb).Hash)"
     $identityTlb = "$PSScriptRoot/unicorn/identity-tlb.patch"
     $key += " $((Get-FileHash -LiteralPath $identityTlb).Hash)"
+    $flatRam = "$PSScriptRoot/unicorn/flat-ram.patch"
+    $key += " $((Get-FileHash -LiteralPath $flatRam).Hash)"
     $ramNeighbors = "$PSScriptRoot/unicorn/ram-neighbors.patch"
     $key += " $((Get-FileHash -LiteralPath $ramNeighbors).Hash)"
     $compareRegister = "$PSScriptRoot/unicorn/compare-register.patch"
@@ -193,6 +195,9 @@ try {
         (Get-Content -LiteralPath $identityTlb -Raw).Replace("`r`n", "`n") |
             git -C $repo apply --cached --whitespace=error -
         if ($LASTEXITCODE) { throw 'Cannot adapt Unicorn identity RAM invalidation' }
+        (Get-Content -LiteralPath $flatRam -Raw).Replace("`r`n", "`n") |
+            git -C $repo apply --cached --whitespace=error -
+        if ($LASTEXITCODE) { throw 'Cannot build sorted iOS RAM views' }
         (Get-Content -LiteralPath $compareRegister -Raw).Replace("`r`n", "`n") |
             git -C $repo apply --cached --whitespace=error -
         if ($LASTEXITCODE) { throw 'Cannot adapt Unicorn A64 register comparisons' }
