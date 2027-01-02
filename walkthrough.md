@@ -6422,3 +6422,9 @@ Added an independent per-profile JIT preference for new Application and System M
 Added iNT/tools/build-jit.ps1, CI builds and runtime packaging of both hosts, the WSM bridge and the Dynarmic license. Built the optional engines and passed the X1 differential and cache tests and WSM Rust and fixture checks. All 28 Python launcher tests passed. The isolated WinUI suite selected each backend and verified the actual TapLamp renderer process. The extracted package ran the ARM64 hello fixture on all three. The two 12-second System Mode probes confirmed serviceProfile idroid and stopped at the budget limit before Home Screen acceptance.
 
 The running launcher and Musiver held the standard output directory open. Staged and tested the new build in build/Launcher-JIT without closing those sessions. The local host builds included concurrent desktop CPU changes, which remain separate from this commit.
+
+## 2027-01-02 19:45:33 UTC+08:00 — WSUAP v0.1.6 for Windows x64
+
+Published https://github.com/teamCreating/WSUAP/releases/tag/v0.1.6 from b7c1878. Built the native launcher, iOS bridge and all three iOS hosts from a detached checkout using local dependencies. Kept concurrent desktop and CPU experiments outside the release. Used the established rolling snapshot policy for Latest.
+
+The previous CI vnode failure did not reproduce in 40 local runtime tests or five extra runs of the data operations group. Native launcher checks, extracted runtime tests and the isolated WinUI suite passed, including TapLamp on Unicorn, WSM Dynarmic and X1. Verified both archives against the tested hosts, the MSIX signature and the v0.1.5 publisher fingerprint. Confirmed all four GitHub asset digests before publication and verified the public release tag.
