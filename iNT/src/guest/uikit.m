@@ -9,6 +9,8 @@
 extern _Bool iuwp_capture_edges;
 extern unsigned iuwp_idle_skip_limit;
 extern _Bool iuwp_cache_model, iuwp_reuse_followup, iuwp_reused_model;
+extern _Bool iuwp_model_changed(void);
+extern _Bool iuwp_defer_layout;
 extern _Bool iuwp_update_number_pad(void *window);
 extern _Bool iuwp_wheel(void *window, const IuwpInput *event, _Bool refill);
 extern _Bool iuwp_composed_pan(void *window, uint32_t frame);
@@ -252,10 +254,11 @@ static void tick(CFRunLoopTimerRef timer, void *context) {
     static UIWindow *contact;
     static unsigned moves;
     static IuwpInput event;
-    static _Bool pending, yieldedInput, slowPaint;
+    static _Bool pending, yieldedInput, slowPaint, tapLayout;
     static unsigned idleLimit;
     static _Bool deliveringKey;
     static double lastPaintStart, nextRefresh, holdUntil, motionUntil, panUntil, panLimit;
+    static double nextModelCheck;
     static double actionTime;
     // A synchronous UIKit call can run a nested loop. Do not consume the
     // next key or expire a clipboard action while the first is in progress.
@@ -307,6 +310,8 @@ static void tick(CFRunLoopTimerRef timer, void *context) {
         int status = window ? (pending ? 1 : iuwp_poll_input(&event)) : 0;
         if (status > 0) {
             actionTime = 0;
+            nextModelCheck = 0;
+            tapLayout = 0;
             if (iuwp_frame_marker) frameMarker("input");
             pending = 0;
         }
@@ -444,6 +449,7 @@ static void tick(CFRunLoopTimerRef timer, void *context) {
                 if (candidate) iuwp_focus_selection(window, candidate);
                 if (interactive && event.pointer.phase == IUWP_POINTER_UP) {
                     actionTime = releaseStart;
+                    tapLayout = !moves;
                     TRACE("pointer up");
                     if (iuwp_frame_marker) frameMarker("released");
                     followups = 2;
@@ -485,7 +491,16 @@ static void tick(CFRunLoopTimerRef timer, void *context) {
                 // Coalesce active pulses. Once quiet, present the settled
                 // graph without waiting for the slow idle refresh deadline.
                 double updated = graphUpdatedAt;
-                if (updated <= lastPaintStart || start < updated + .1) {
+                _Bool changed = 0;
+                if (nextModelCheck && start >= nextModelCheck && updated <= lastPaintStart) {
+                    // A navigation action may finish on a later run-loop turn
+                    // without another SwiftUI display-link pulse. Inspect the
+                    // last accepted model on the normal focus-check cadence.
+                    nextModelCheck = start + .1;
+                    changed = iuwp_model_changed();
+                    if (changed && iuwp_frame_marker) frameMarker("post-input-commit");
+                }
+                if (!changed && (updated <= lastPaintStart || start < updated + .1)) {
                     // The Mach source can advance this deadline at any
                     // point. Retain periodic scene and focus inspection
                     // even if the source disappears or a message is lost.
@@ -536,11 +551,18 @@ static void tick(CFRunLoopTimerRef timer, void *context) {
         iuwp_cache_model = interactive && !activationFrame && !contact;
         iuwp_reuse_followup = quiet && followups && (slowPaint || followups == 1);
         iuwp_reused_model = 0;
+        // A tap handler can occupy the main loop past the transition
+        // deadline. Give its first layout one turn to publish the new tree
+        // before paying for a slow full-size capture of the outgoing page.
+        iuwp_defer_layout = late && slowPaint && tapLayout;
+        tapLayout = 0;
         int result = iuwp_compose_windows(sample && !wheel ? &motion : 0, preview, yieldToWheel);
+        iuwp_defer_layout = 0;
         iuwp_cache_model = iuwp_reuse_followup = 0;
         iuwp_idle_skip_limit = 0;
         iuwp_capture_edges = 0;
         if (result == IUWP_IDLE_UNCHANGED) {
+            nextModelCheck = 0;
             nextRefresh = CACurrentMediaTime() + .5;
             if (iuwp_frame_marker) frameMarker("idle-unchanged");
             return;
@@ -588,6 +610,10 @@ static void tick(CFRunLoopTimerRef timer, void *context) {
         // toward its half-second interval instead of adding idle backoff.
         double delay = (wheel || followups == 2) ? .1 : followups ? .35 : .5 + 4 * cost;
         if (!interactive) delay = cost < .5 ? .5 - cost : 0;
+        // Allow one early redraw after a slow interaction. Do not turn
+        // recurring background commits into a continuous paint loop.
+        nextModelCheck = interactive && wasFollowing && !followups && !contact &&
+                         !preview && !motion && slowPaint ? finish + .1 : 0;
         // A sampled frame never consumes a final refresh. Always allow a
         // model frame after the animation settles or sampling times out.
         // The first layout includes cold font and scene setup. Do not use

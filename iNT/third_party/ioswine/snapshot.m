@@ -232,6 +232,7 @@ typedef void (*PaintWindow)(void *window, void *context);
 // Optional observer installed by the injected bridge. Standalone snapshots
 // do not need to link a clock, logger or any additional frameworks.
 _Bool iuwp_capture_edges;
+_Bool iuwp_defer_layout;
 unsigned iuwp_idle_skip_limit;
 _Bool iuwp_cache_model, iuwp_reuse_followup, iuwp_reused_model;
 IuwpList (*iuwp_list_hint)(void *, double, unsigned, void **);
@@ -374,6 +375,10 @@ static int render(Entry *entries, unsigned count, UIScreen *screen, double scale
     MARK("layout");
     [objc_getClass("CATransaction") flush];
     for (unsigned i = 0; i < count; ++i) [entries[i].view layoutIfNeeded];
+    if (screen && iuwp_defer_layout) {
+        MARK("defer-layout");
+        return 1;
+    }
     MARK("sample");
     CGRect bounds = screen ? [screen bounds] : [entries[0].view bounds];
     double w = bounds.size.width * scale + 0.5, h = bounds.size.height * scale + 0.5;
@@ -650,23 +655,50 @@ static _Bool windowUsesFullMetal(UIView *view) {
     return layerHasOpaqueMetal([window layer], [window bounds], metalClass, 0);
 }
 
+static unsigned windowStack(Entry *entries, UIScreen **display) {
+    UIApplication *app = [UIApplication sharedApplication];
+    if (!app) return 0;
+    NSArray *scenes = [[app connectedScenes] allObjects];
+    UIScreen *screen = sceneScreen(scenes);
+    if (!screen) screen = [UIScreen mainScreen]; // Legacy application windows.
+    if (!screen) return 0;
+    *display = screen;
+    unsigned count = 0;
+    unsigned long total = [scenes count];
+    for (unsigned long i = 0; i < total && count < maxWindows; ++i) {
+        UIWindowScene *scene = [scenes objectAtIndex:i];
+        count = collect(sceneWindows(scene), screen, entries, count);
+    }
+    return collect([app windows], screen, entries, count);
+}
+
+// Check only committed changes while a slow post-input bitmap is backing
+// off. Never force layout, open a bitmap, or advance the idle skip counter.
+_Bool iuwp_model_changed(void) {
+    if (!lastCount || !pthread_main_np()) return 0;
+    Entry entries[maxWindows];
+    UIScreen *screen;
+    unsigned count = windowStack(entries, &screen);
+    if (!count) return 0;
+    if (count != lastCount || [screen scale] != lastScale) return 1;
+    CGRect bounds = [screen bounds];
+    double width = bounds.size.width * lastScale + .5;
+    double height = bounds.size.height * lastScale + .5;
+    if (bounds.origin.x != lastOrigin.x || bounds.origin.y != lastOrigin.y ||
+        !(width >= lastWidth && width < lastWidth + 1 &&
+          height >= lastHeight && height < lastHeight + 1)) return 1;
+    for (unsigned i = 0; i < count; ++i)
+        if (!sameWindow(modelStamp(entries[i].view), lastModel[i])) return 1;
+    return 0;
+}
+
 int iuwp_paint_windows(SampleWindow sample, PaintWindow paint, _Bool *motion, _Bool deferFirst, _Bool preview, _Bool yieldToWheel) {
     if (!pthread_main_np()) return -1;
     @autoreleasepool {
-        UIApplication *app = [UIApplication sharedApplication];
-        if (!app) return -1;
-        NSArray *scenes = [[app connectedScenes] allObjects];
-        UIScreen *screen = sceneScreen(scenes);
-        if (!screen) screen = [UIScreen mainScreen]; // Legacy application windows.
-        if (!screen) return -1;
         Entry entries[maxWindows];
-        unsigned count = 0;
-        unsigned long total = [scenes count];
-        for (unsigned long i = 0; i < total && count < maxWindows; ++i) {
-            UIWindowScene *scene = [scenes objectAtIndex:i];
-            count = collect(sceneWindows(scene), screen, entries, count);
-        }
-        count = collect([app windows], screen, entries, count);
+        UIScreen *screen;
+        unsigned count = windowStack(entries, &screen);
+        if (!count) return -1;
         // CoreGraphics renderInContext cannot rasterize CAMetalLayer contents.
         // Skip full-screen Metal windows without modal overlays so blank UIKit
         // snapshots do not flash over active Metal output or break touch state.
