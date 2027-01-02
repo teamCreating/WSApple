@@ -1,7 +1,9 @@
 # X1 in iNT Application Mode
 
-The opt-in Windows x64 host compiles A64 method lookup and dispatch while
-running an IPA. [The decoder](lookup.inc) verifies the graph and exits.
+The opt-in Windows x64 host compiles A64 method lookup, dispatch,
+compare-and-swap updates and field-mask walks while running an IPA.
+[The lookup decoder](lookup.inc) and [field decoder](x1-fields.inc)
+verify the graphs and exits.
 The [x64 emitter](x1-x64.inc) keeps live operands in registers, defers flag
 publication and emits a relocatable native body. The [patch](lookup.patch)
 integrates it at a Win64 call boundary and tracks all dependent code bytes.
@@ -35,6 +37,14 @@ The [P0 study](../../../../docs/ios-x1-phases.md) uses [profile_runs.py](profile
 and [phase_report.py](phase_report.py) to separate translation, composition
 and engine time across a first action and a repeat. SwiftUI, SwiftUICore
 and AttributeGraph are tracked separately from Swift runtime samples.
+
+The [SwiftUI follow-up](../../../../docs/ios-x1-swift.md) tests the new
+regions, [two indirect destinations](links.patch) and [writable RAM
+translations](writable.patch) against an earlier X1, Unicorn and WSM.
+Use `--baseline-region` on the runner and `--with-baseline` on the reporter
+for the four-host comparison. Use `--memory-only` and `--memory-pair`
+respectively for the separate two-host control. With `--markers-only`
+both comparisons also report guest input and composition intervals.
 
 ## Earlier standalone X1 / X2 experiments
 

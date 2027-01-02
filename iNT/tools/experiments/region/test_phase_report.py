@@ -1,9 +1,11 @@
 # SPDX-License-Identifier: GPL-3.0-only
 """Synthetic marker tests for overlap, input windows and log validation."""
 from collections import Counter
+from pathlib import Path
+import tempfile
 import unittest
 
-from phase_report import Marker, intervals, parse
+from phase_report import Marker, intervals, parse, summarize
 from profile_runs import orders
 
 
@@ -62,6 +64,9 @@ class PhaseReport(unittest.TestCase):
         marks, _, _ = parse(text, markers_only=True)
         self.assertEqual(dict(intervals(self.case, marks, markers_only=True)),
                          {"first": "7.000", "repeat": "7.000"})
+        detail = dict(intervals(self.case, marks, markers_only=True, guest_detail=True))
+        self.assertEqual(detail["first_input_to_compose"], "2.000")
+        self.assertEqual(detail["repeat_compose"], "5.000")
         for invalid in (text.replace("2000 compose", "20 compose", 1),
                         "iNTPhaseSample SwiftUI 3\n" + text, "iNTPhase loaded 1 1 0 0 0\n" + text):
             with self.assertRaises(ValueError):
@@ -73,6 +78,44 @@ class PhaseReport(unittest.TestCase):
         for mode in (False, True):
             for position in zip(*orders(mode)):
                 self.assertCountEqual(position, "URW")
+            schedule = orders(mode, True)
+            for position in zip(*schedule):
+                self.assertCountEqual(position, "URWB")
+            self.assertEqual(len({(a, b) for row in schedule for a, b in zip(row, row[1:])}), 12)
+
+    def test_memory_control(self):
+        rows = orders(True, memory_pair=True)
+        for position in zip(*rows):
+            self.assertCountEqual(position, "MMRR")
+        for markers, baseline in [(False, False), (True, True)]:
+            with self.assertRaises(ValueError):
+                orders(markers, baseline, memory_pair=True)
+
+    def test_guest_series(self):
+        case = dict(self.case, name="fixture", rgb="expected")
+        markers = "".join(f"iUWPFrame {m.ns // 1000} {m.phase}\n" for m in trace())
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            manifest = root / "runs.csv"
+            for baseline, pair in ((False, False), (True, False), (False, True)):
+                lines = ["case,round,position,host,elapsed_ns,submits,rgb_sha256\n"]
+                for group, seq in enumerate(orders(True, baseline, pair), 1):
+                    for pos, key in enumerate(seq, 1):
+                        lines.append(f"fixture,{group},{pos},{key},40000000,4,expected\n")
+                        (root / f"0-{group}-{key}.log").write_text(markers, encoding="utf-8")
+                manifest.write_text("".join(lines), encoding="utf-8")
+                rows = list(summarize(root, [case], True, baseline, pair))
+                self.assertEqual(len(rows), len(lines) - 1)
+                self.assertEqual(rows[0]["repeat_ms"], "7.000")
+                if baseline or pair:
+                    self.assertEqual(rows[0]["loaded_through_first_ms"], "15.000")
+                    self.assertEqual(rows[0]["first_compose_ms"], "5.000")
+                else:
+                    self.assertNotIn("loaded_through_first_ms", rows[0])
+                for broken in (lines[:-1], lines + lines[1:2]):
+                    manifest.write_text("".join(broken), encoding="utf-8")
+                    with self.assertRaises(ValueError):
+                        list(summarize(root, [case], True, baseline, pair))
 
     def test_incomplete_or_overlapping(self):
         marks = trace()

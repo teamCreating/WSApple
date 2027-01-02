@@ -1,0 +1,5 @@
+case,variant,cas,changed,read,memory_exit,second_link,writable,compiled,taken,fused,dispatch,empty,slow,generated,reused,loaded,saved,rejected,refund
+Calculator,fields+links,0,0,143689,1021369,12261,,70,335976,300134,503295,33282,4433,10,60,0,0,0,0
+Calculator,full,938527,0,125221,1552,12210,20752,70,334175,298429,500530,33252,4493,10,60,0,0,0,0
+FileManager,fields+links,0,0,989313,703924,17469,,82,968168,872372,1952317,88408,15069,10,72,0,0,0,0
+FileManager,full,698786,0,990481,2495,17473,35278,82,968505,872729,1952688,88440,15022,10,72,0,0,0,0

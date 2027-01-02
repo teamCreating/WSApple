@@ -103,7 +103,8 @@ static const X1Block *x1_compile(X1Context *ctx, const X1Key *key, const LookupR
     block->key = *key;
     block->length = x1_read(key, block->bytes, ctx->counts);
     if (!block->length) {
-        block->length = x1_generate(block->bytes, key, r);
+        block->length = key->kind == X1_LOOKUP ? x1_generate(block->bytes, key, r)
+                                               : x1_generate_field(block->bytes, key);
         if (!block->length) return NULL;
         ctx->counts[X1_GENERATED]++;
         x1_write(key, block->bytes, block->length, ctx->counts);
@@ -157,11 +158,9 @@ static void x1_dispatch(DisasContext *s, const LookupRegion *r)
     s->base.is_jmp = DISAS_NORETURN;
 }
 
-static bool lookup_region_emit(DisasContext *s, uint64_t tail)
+static X1Key x1_key(DisasContext *s)
 {
-    TCGContext *tcg = s->uc->tcg_ctx;
-    X1Context *ctx = &tcg->lookup;
-    LookupRegion r;
+    X1Context *ctx = &s->uc->tcg_ctx->lookup;
     X1Key k = {
         .flags = s->base.tb->flags, .regs = offsetof(CPUARMState, xregs),
         .nf = offsetof(CPUARMState, NF), .zf = offsetof(CPUARMState, ZF),
@@ -169,24 +168,17 @@ static bool lookup_region_emit(DisasContext *s, uint64_t tail)
         .budget = (uint32_t)(offsetof(ArchCPU, neg.iuwp_budget) - offsetof(ArchCPU, env)),
         .stop = (uint32_t)(offsetof(ArchCPU, neg.icount_decr.u16.high) - offsetof(ArchCPU, env))
     };
-    if (!lookup_region_decode(s, tail, &r, &k)) return false;
-    if (!ctx->counts[X1_SITES]) {
+    if (!ctx->configured) {
+        ctx->configured = true;
         const char *stats = getenv("IUWP_REGION_STATS");
         ctx->profile = stats && !strcmp(stats, "1");
     }
     k.profile = ctx->profile;
-    ctx->current = x1_compile(ctx, &k, &r);
-    if (!ctx->current) return false;
-    ctx->counts[X1_SITES]++;
-    s->base.tb->lookup_span = tail + 12 - s->base.tb->pc;
+    return k;
+}
 
-    /* The native leaf owns the CMP. Mark its earlier pure flag definitions
-     * dead before the global sync so TCG can eliminate the eager writes. */
-    tcg_gen_discard_i32(tcg, tcg->cpu_NF);
-    tcg_gen_discard_i32(tcg, tcg->cpu_ZF);
-    tcg_gen_discard_i32(tcg, tcg->cpu_CF);
-    tcg_gen_discard_i32(tcg, tcg->cpu_VF);
-
+static TCGv_i32 x1_issue(TCGContext *tcg, X1Context *ctx)
+{
     TCGv_i32 result = tcg_temp_local_new_i32(tcg);
     TCGv_ptr counts = ctx->profile ? tcg_const_ptr(tcg, ctx->counts) : NULL;
     /* The call allocator syncs guest state, sets up RCX[/RDX] and assigns
@@ -200,7 +192,31 @@ static bool lookup_region_emit(DisasContext *s, uint64_t tail)
     op->args[1 + TCGOP_CALLI(op)] = (TCGArg)ctx;
     op->args[2 + TCGOP_CALLI(op)] = 0; /* may read and write globals */
     if (ctx->profile) tcg_temp_free_ptr(tcg, counts);
+    return result;
+}
 
+#include "x1-fields.inc"
+
+static bool lookup_region_emit(DisasContext *s, uint64_t tail)
+{
+    TCGContext *tcg = s->uc->tcg_ctx;
+    X1Context *ctx = &tcg->lookup;
+    LookupRegion r;
+    X1Key k = x1_key(s);
+    if (!lookup_region_decode(s, tail, &r, &k)) return false;
+    ctx->current = x1_compile(ctx, &k, &r);
+    if (!ctx->current) return false;
+    ctx->counts[X1_SITES]++;
+    s->base.tb->lookup_span = tail + 12 - s->base.tb->pc;
+
+    /* The native leaf owns the CMP. Mark its earlier pure flag definitions
+     * dead before the global sync so TCG can eliminate the eager writes. */
+    tcg_gen_discard_i32(tcg, tcg->cpu_NF);
+    tcg_gen_discard_i32(tcg, tcg->cpu_ZF);
+    tcg_gen_discard_i32(tcg, tcg->cpu_CF);
+    tcg_gen_discard_i32(tcg, tcg->cpu_VF);
+
+    TCGv_i32 result = x1_issue(tcg, ctx);
     TCGLabel *hit = gen_new_label(tcg), *wrap = gen_new_label(tcg);
     TCGLabel *retry = gen_new_label(tcg), *miss = gen_new_label(tcg);
     TCGLabel *next = gen_new_label(tcg);
@@ -240,6 +256,10 @@ void iuwp_region_report(uc_engine *uc)
 {
     if (!uc->tcg_ctx || !uc->tcg_ctx->lookup.profile) return;
     uint64_t *c = uc->tcg_ctx->lookup.counts;
+    fprintf(stderr, "iNTField cas=%" PRIu64 " changed=%" PRIu64 " read=%" PRIu64
+            " memory_exit=%" PRIu64 " second_link=%" PRIu64 " writable=%" PRIu64 "\n",
+            c[X1_CAS], c[X1_COLLISION], c[X1_FIELD_READ], c[X1_MEMORY_EXIT],
+            c[X1_SECOND_LINK], c[X1_WRITABLE]);
     fprintf(stderr, "iNTRegion compiled=%" PRIu64 " taken=%" PRIu64 " fused=%" PRIu64
             " dispatch=%" PRIu64 " empty=%" PRIu64 " slow=%" PRIu64
             " generated=%" PRIu64 " reused=%" PRIu64 " loaded=%" PRIu64

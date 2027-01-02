@@ -1,0 +1,30 @@
+--- a/qemu/accel/tcg/cputlb.c
++++ b/qemu/accel/tcg/cputlb.c
+@@ -1410,6 +1410,27 @@
+         page_collection_unlock(pages);
+     }
+
++    /* iNT has a fault handler even for builds without valid-access
++     * observers. It needs unmapped and protection faults, but never a
++     * callback for a successful store. Only promote the current slot
++     * after the ordinary first write has passed the slow path's checks.
++     * Do not change the read, fetch, victim or aliased entries. */
++    target_ulong page = mem_vaddr & TARGET_PAGE_MASK;
++    if (uc->iuwp_identity_ram && uc->iuwp_local_stop && TARGET_PAGE_BITS == 14 &&
++        uc->iuwp_cache_end > uc->iuwp_cache_base && !uc->snapshot_level &&
++        (page < uc->iuwp_cache_base || page >= uc->iuwp_cache_end) &&
++        page < (UINT64_C(1) << 55) && tlbe->paddr == page &&
++        tlbe->addr_code == (target_ulong)-1 &&
++        tlbe->addr_write == (page | TLB_NOTDIRTY) &&
++        mr && mr->ram && !mr->readonly && !mr->subpage &&
++        mr->addr <= page && mr->end >= page + TARGET_PAGE_SIZE &&
++        (mr->perms & (UC_PROT_WRITE | UC_PROT_EXEC)) == UC_PROT_WRITE &&
++        !tcg_uc_has_hookmem(uc->tcg_ctx) && !HOOK_EXISTS(uc, UC_HOOK_MEM_FETCH)) {
++        tlb_set_dirty1_locked(tlbe, page);
++        ++uc->tcg_ctx->lookup.counts[X1_WRITABLE];
++        return;
++    }
++
+     /* For exec pages, this is cleared in tb_gen_code. */
+     // If we:
+     // - have memory hooks installed

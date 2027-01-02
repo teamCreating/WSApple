@@ -1,0 +1,141 @@
+--- a/qemu/include/exec/exec-all.h
++++ b/qemu/include/exec/exec-all.h
+@@ -347,12 +347,10 @@
+      */
+     uint16_t jmp_reset_offset[2]; /* offset of original jump target */
+ #define TB_JMP_RESET_OFFSET_INVALID 0xffff /* indicates no jump generated */
+-    union {
+-        uintptr_t jmp_target_arg[2];  /* target address or offset */
+-        /* A guarded indirect site has one outgoing link. The otherwise
+-         * unused second slot holds a guest PC, never a code pointer. */
+-        struct { uintptr_t iuwp_jump_arg, iuwp_target; };
+-    };
++    uintptr_t jmp_target_arg[2];
++    /* Both native displacements have their own incoming invalidation
++     * lists. The keys are guest PCs and never overlap those slots. */
++    target_ulong iuwp_target[2];
+
+     /*
+      * Each TB has a NULL-terminated list (jmp_list_head) of incoming jumps.
+--- a/qemu/accel/tcg/cpu-exec.c
++++ b/qemu/accel/tcg/cpu-exec.c
+@@ -227,7 +227,7 @@
+     return iuwp_site_links;
+ }
+
+-static inline void tb_add_jump(TranslationBlock *tb, int n,
++static inline void tb_add_jump(uc_engine *uc, TranslationBlock *tb, int n,
+                                TranslationBlock *tb_next)
+ {
+     uintptr_t old;
+@@ -249,8 +249,12 @@
+     }
+
+     if (tb->iuwp_indirect) {
+-        tb->iuwp_target = tb_next->pc;
+-        ++iuwp_site_links;
++        tb->iuwp_target[n] = tb_next->pc;
++        if (!n) {
++            ++iuwp_site_links; /* Count trained sites, not additional ways. */
++        } else {
++            ++uc->tcg_ctx->lookup.counts[X1_SECOND_LINK];
++        }
+     }
+
+     /* patch the native jump address */
+@@ -315,7 +319,7 @@
+         }
+     }
+     if (last_tb && last_tb->iuwp_indirect) {
+-        /* Learn one stable destination at this branch site. Keep the same
++        /* Learn at most two stable destinations per site. Keep the same
+          * two address domains as use_goto_tb. A target spanning two pages
+          * or an ineligible first target leaves the normal lookup in charge. */
+         bool from_cache = last_tb->pc >= uc->iuwp_cache_base &&
+@@ -324,8 +328,8 @@
+         if (from_cache != to_cache || !pc || (pc & 3) ||
+             tb->page_addr[1] != -1 ||
+             (tb->cflags & (CF_NOCACHE | CF_INVALID | CF_LAST_IO | CF_USE_ICOUNT)) ||
+-            (last_tb->iuwp_target && last_tb->iuwp_target != pc)) {
+-            last_tb->iuwp_target = UINT64_MAX;
++            (last_tb->iuwp_target[tb_exit] && last_tb->iuwp_target[tb_exit] != pc)) {
++            last_tb->iuwp_target[tb_exit] = UINT64_MAX;
+             last_tb = NULL;
+         }
+     }
+@@ -342,7 +346,7 @@
+             dispatch[14]++;
+         }
+         tb_exec_unlock(cpu->uc);
+-        tb_add_jump(last_tb, tb_exit, tb);
++        tb_add_jump(uc, last_tb, tb_exit, tb);
+         tb_exec_lock(cpu->uc);
+     }
+
+--- a/qemu/target/arm/translate-a64.c
++++ b/qemu/target/arm/translate-a64.c
+@@ -15113,7 +15113,7 @@
+     }
+
+     tb->iuwp_indirect = 1;
+-    tb->iuwp_target = 0;
++    tb->iuwp_target[0] = tb->iuwp_target[1] = 0;
+     tcg_gen_op2(s, INDEX_op_iuwp_indirect, tcgv_i64_arg(s, s->cpu_pc_arm64),
+                 (TCGArg)tb);
+ }
+--- a/qemu/tcg/i386/tcg-target.inc.c
++++ b/qemu/tcg/i386/tcg-target.inc.c
+@@ -2496,31 +2496,28 @@
+  * can reach the ordinary aligned, resettable jump. */
+ static void iuwp_emit_indirect(TCGContext *s, TCGReg pc, TranslationBlock *tb)
+ {
+-    intptr_t key = (intptr_t)&tb->iuwp_target;
+-    tcg_insn_unit *miss, *unlinked;
+-
+-    tcg_out_modrm_offset(s, OPC_CMP_GvEv | P_REXW, pc, -1, key);
+-    tcg_out8(s, OPC_JCC_short + JCC_JNE);
+-    miss = s->code_ptr;
+-    tcg_out8(s, 0);
+-    iuwp_emit_jump_slot(s, 0);
+-    set_jmp_reset_offset(s, 0);
+-
+-    /* As for exit_tb(tb, 0), let tb_find resolve and link the first
+-     * destination or relink it after code invalidation. */
+-    unlinked = s->code_ptr;
+-    tcg_out_movi(s, TCG_TYPE_PTR, TCG_REG_EAX, (uintptr_t)tb);
+-    tcg_out_jmp(s, s->tb_ret_addr);
+-    if (s->code_ptr - miss - 1 > 127) tcg_abort();
+-    *miss = s->code_ptr - miss - 1;
+-
+-    /* A zero key is an untrained site. Other mismatches fall through to
+-     * the normal two-way indirect lookup. The immediate follows the disp32. */
+-    tcg_out_modrm_offset(s, OPC_ARITH_EvIb | P_REXW, ARITH_CMP, ~1, key);
+-    tcg_out8(s, 0);
+-    tcg_out8(s, OPC_JCC_short + JCC_JE);
+-    if (s->code_ptr + 1 - unlinked > 128) tcg_abort();
+-    tcg_out8(s, unlinked - (s->code_ptr + 1));
++    for (unsigned way = 0; way < 2; ++way) {
++        intptr_t key = (intptr_t)&tb->iuwp_target[way];
++        tcg_out_modrm_offset(s, OPC_CMP_GvEv | P_REXW, pc, -1, key);
++        tcg_out8(s, OPC_JCC_short + JCC_JNE);
++        tcg_insn_unit *miss = s->code_ptr;
++        tcg_out8(s, 0);
++        iuwp_emit_jump_slot(s, way);
++        set_jmp_reset_offset(s, way);
++
++        /* A reset or an empty slot returns its own index to tb_find.
++         * Once both keys are occupied, other targets use the full lookup. */
++        tcg_insn_unit *unlinked = s->code_ptr;
++        tcg_out_movi(s, TCG_TYPE_PTR, TCG_REG_EAX, (uintptr_t)tb | way);
++        tcg_out_jmp(s, s->tb_ret_addr);
++        if (s->code_ptr - miss - 1 > 127) tcg_abort();
++        *miss = s->code_ptr - miss - 1;
++        tcg_out_modrm_offset(s, OPC_ARITH_EvIb | P_REXW, ARITH_CMP, ~1, key);
++        tcg_out8(s, 0);
++        tcg_out8(s, OPC_JCC_short + JCC_JE);
++        if (s->code_ptr + 1 - unlinked > 128) tcg_abort();
++        tcg_out8(s, unlinked - (s->code_ptr + 1));
++    }
+ }
+
+ static inline void tcg_out_op(TCGContext *s, TCGOpcode opc,

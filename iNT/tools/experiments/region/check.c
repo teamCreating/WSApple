@@ -311,6 +311,8 @@ static void dispatch(unsigned kind, unsigned seed, unsigned klass, bool invalida
     REQUIRE(!memcmp(results, results + 1, sizeof(Result)));
 }
 
+#include "check-fields.inc"
+
 int main(int argc, char **argv) {
     if (argc == 2) {
         REQUIRE(!strcmp(argv[1], "dispatch") || !strcmp(argv[1], "alternate"));
@@ -321,7 +323,7 @@ int main(int argc, char **argv) {
         return 0;
     }
     const unsigned seeds[] = {0, 0x7ffc, 0x7ffb, 0x7ffa, 0x7ff9, 0x7ffe0000, 0x7ffd0000, 0x7ffc0000};
-    unsigned total = 0;
+    unsigned total = check_fields();
     for (unsigned variant = 0; variant < 2; ++variant)
         for (unsigned depth = 1; depth <= 16; depth *= 4)
             for (unsigned outcome = 1; outcome <= 4; ++outcome)

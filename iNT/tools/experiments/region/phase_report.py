@@ -116,7 +116,7 @@ def metrics(begin, end, frames):
             "ui_samples": ui_samples.total(), "graph_in_compose": sum(ui_samples[n] for n in graph)}
 
 
-def intervals(case, markers, markers_only=False):
+def intervals(case, markers, markers_only=False, guest_detail=False):
     frame_keys = ["compose", "layout", "sample", "paint", "painted", "submit"]
     actions, reset = len(case["action"]), len(case["reset"])
     if not actions or not reset:
@@ -136,8 +136,13 @@ def intervals(case, markers, markers_only=False):
     repeat = (inputs[actions + reset], frames[-1]["submit"], frames[-actions:])
     if markers_only:
         # The guest clock starts at "loaded", later than host startup.
-        for tag, (start, end, _) in (("first", first), ("repeat", repeat)):
+        for tag, (start, end, window) in (("first", first), ("repeat", repeat)):
             yield tag, f"{(end.ns - start.ns) / 1e6:.3f}"
+            if guest_detail:
+                before = sum(f["compose"].ns - f["down"].ns for f in window)
+                render = sum(f["submit"].ns - f["compose"].ns for f in window)
+                yield tag + "_input_to_compose", f"{before / 1e6:.3f}"
+                yield tag + "_compose", f"{render / 1e6:.3f}"
         return
     zero = Marker("start", 0, 0, 0, 0, 0, Counter())
     yield "launch", metrics(zero, frames[0]["submit"], frames[:1])
@@ -146,8 +151,9 @@ def intervals(case, markers, markers_only=False):
     yield "repeat", metrics(*repeat)
 
 
-def summarize(root, cases, markers_only=False):
-    expected = {(c["name"], group, pos, key): (i, c) for group, order in enumerate(orders(markers_only), 1)
+def summarize(root, cases, markers_only=False, baseline=False, memory_pair=False):
+    schedule = orders(markers_only, baseline, memory_pair)
+    expected = {(c["name"], group, pos, key): (i, c) for group, order in enumerate(schedule, 1)
                 for i, c in enumerate(cases) for pos, key in enumerate(order, 1)}
     with (root / "runs.csv").open(encoding="utf-8") as stream:
         runs = list(csv.DictReader(stream))
@@ -164,9 +170,17 @@ def summarize(root, cases, markers_only=False):
             if int(run["submits"]) != sum(m.phase == "submit" for m in marks):
                 raise ValueError("Inconsistent frame count")
             if markers_only:
-                actions = dict(intervals(case, marks, markers_only=True))
-                yield dict(run, state_warnings=state, font_warnings=font,
-                           first_ms=actions["first"], repeat_ms=actions["repeat"])
+                detail = baseline or memory_pair
+                timing = dict(run, state_warnings=state, font_warnings=font)
+                if detail:
+                    submissions = [m for m in marks if m.phase == "submit"]
+                    if len(submissions) <= len(case["action"]):
+                        raise ValueError("Missing first action submission")
+                    first_end = submissions[len(case["action"])]
+                    timing["loaded_through_first_ms"] = f"{(first_end.ns - marks[0].ns) / 1e6:.3f}"
+                for tag, value in intervals(case, marks, markers_only=True, guest_detail=detail):
+                    timing[tag + "_ms"] = value
+                yield timing
                 continue
             for tag, data in intervals(case, marks):
                 yield dict(case=name, round=group, position=pos, host=key, phase=tag,
@@ -182,11 +196,13 @@ def main():
     parser.add_argument("directory", type=Path)
     parser.add_argument("--cases", type=Path, default=HERE / "phase_cases.json")
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--with-baseline", action="store_true", help="validate the four-host schedule")
+    parser.add_argument("--memory-pair", action="store_true", help="validate the two-host memory control")
     parser.add_argument("--markers-only", action="store_true",
                         help="extract first and repeat timings from the guest clock control")
     args = parser.parse_args()
     cases = json.loads(args.cases.read_text(encoding="utf-8"))
-    rows = list(summarize(args.directory, cases, args.markers_only))
+    rows = list(summarize(args.directory, cases, args.markers_only, args.with_baseline, args.memory_pair))
     with args.output.open("w", newline="", encoding="utf-8") as stream:
         writer = csv.DictWriter(stream, fieldnames=list(rows[0]), lineterminator="\n")
         writer.writeheader()

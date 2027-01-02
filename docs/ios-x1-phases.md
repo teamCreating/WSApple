@@ -1,5 +1,7 @@
 # P0 · Where does the time go in X1, Unicorn and WSM?
 
+The [SwiftUI follow-up](ios-x1-swift.md) reruns both release IPAs with new native regions, writable memory handling and branch links. The measurements below describe the earlier X1.
+
 **Optimize execution between input and composition first.** In the second Settings navigation, X1 spent a median 2,415 ms from touch down to composition and 134 ms composing the frame. Across that entire action it spent just 1.69 ms translating. Even eliminating all the measured composition work would leave most of the gap to WSM. The same pattern appears in the SwiftUI calculator. The current X1 optimization covers a family of Objective-C dispatch paths, leaving most of the guest instruction stream with the standard translator.
 
 ## First use and repeat on the same process

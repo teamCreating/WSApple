@@ -17,10 +17,14 @@ LAUNCHER = Path(__file__).resolve().parents[2] / "ipa.py"
 ORDERS = ("URW", "RWU", "WUR", "WRU", "UWR", "RUW")
 # Williams design. N is the exact same region host as R without disk reuse.
 CACHE_ORDERS = ("UNWR", "NRUW", "RWNU", "WURN")
-FIELDS = ("compiled", "taken", "fused", "dispatch", "empty", "slow",
+LOOKUP = ("compiled", "taken", "fused", "dispatch", "empty", "slow",
           "generated", "reused", "loaded", "saved", "rejected", "refund")
+MEMORY = ("cas", "changed", "read", "memory_exit", "second_link", "writable")
+FIELDS = LOOKUP + MEMORY
 COUNTERS = re.compile(rb"^iNTRegion " + b" ".join(
-    name.encode() + rb"=(\d+)" for name in FIELDS) + rb"\r?$", re.M)
+    name.encode() + rb"=(\d+)" for name in LOOKUP) + rb"\r?$", re.M)
+FIELD_COUNTERS = re.compile(rb"^iNTField " + b" ".join(
+    name.encode() + rb"=(\d+)" for name in MEMORY) + rb"\r?$", re.M)
 
 
 def run(args, host, key):
@@ -48,14 +52,17 @@ def run(args, host, key):
         if p.returncode or p.stdout:
             raise RuntimeError(f"{key} exit={p.returncode} stdout={p.stdout[:200]!r} stderr={p.stderr[-500:]!r}")
         counts = COUNTERS.findall(p.stderr)
+        memory = FIELD_COUNTERS.findall(p.stderr)
         if args.diagnostic and key == "R":
-            if not counts or not sum(int(c[2]) for c in counts):
+            fused = sum(int(c[LOOKUP.index("fused")]) for c in counts)
+            fields = sum(int(c[MEMORY.index("cas")]) + int(c[MEMORY.index("read")]) for c in memory)
+            if not counts or not (fused or fields):
                 raise ValueError("No executed region in this guest")
-        elif counts:
+        elif counts or memory:
             raise ValueError("Unexpected diagnostics on a timed host")
         # Surface the two guest warnings observed on all three hosts. Keep
         # other messages visible and fail the run if they change.
-        warnings = COUNTERS.sub(b"", p.stderr).strip()
+        warnings = FIELD_COUNTERS.sub(b"", COUNTERS.sub(b"", p.stderr)).strip()
         scene = re.compile(rb"[^\n]*Error writing archived restorable state: [^\n]*\n"
                            rb" +Folder\r?\n\), NSFilePath=/Data/Library/Saved Application State/[^\n]*"
                            rb"Permission denied[^\n]*")
@@ -68,7 +75,8 @@ def run(args, host, key):
         digest = hashlib.sha256(rgb.tobytes()).hexdigest()
         if rgb.size != tuple(map(int, args.display.split("x"))) or digest != args.rgb:
             raise ValueError(f"{key} unexpected RGB {rgb.size}, {digest}")
-        counters = [sum(map(int, col)) for col in zip(*counts)] if counts else [""] * len(FIELDS)
+        counters = [sum(map(int, col)) for col in zip(*counts)] if counts else [""] * len(LOOKUP)
+        counters += [sum(map(int, col)) for col in zip(*memory)] if memory else [""] * len(MEMORY)
         return [bundle, "" if args.diagnostic else f"{ms:.6f}", digest, state, font, *counters]
 
 

@@ -5,7 +5,7 @@
  * the exit number. No nonvolatile register is touched.
  */
 enum X1Label {
-    L_HIT, L_HIT_STOP, L_ZERO, L_SLOW, L_CMP, L_FLAGS, L_DONE, L_COUNT
+    L_HIT, L_HIT_STOP, L_ZERO, L_SLOW, L_CMP, L_FLAGS, L_DONE, L_MEMORY, L_COUNT
 };
 typedef struct {
     uint8_t *bytes;
@@ -43,7 +43,11 @@ static void x1_jump(X1Emitter *b, unsigned cond, enum X1Label target)
 static void x1_count(X1Emitter *b, enum X1Count index)
 {
     if (b->profile) {
-        X1_OP(0x48, 0xff, 0x42, index * 8); /* inc qword [rdx+disp8] */
+        if (index < 16) {
+            X1_OP(0x48, 0xff, 0x42, index * 8); /* inc qword [rdx+disp8] */
+        } else {
+            X1_OP(0x48, 0xff, 0x82); x1_u32(b, index * 8);
+        }
     }
 }
 
@@ -75,6 +79,9 @@ static void x1_charge(X1Emitter *b, const X1Key *k, unsigned blocks,
     x1_jump(b, 0x85, slow);                          /* jne */
     X1_OP(0x89, 0x81); x1_u32(b, k->budget);
 }
+
+static void x1_sub_flags(X1Emitter *b, const X1Key *k);
+static unsigned x1_finish(X1Emitter *b);
 
 static unsigned x1_generate(uint8_t *out, const X1Key *k, const LookupRegion *r)
 {
@@ -127,6 +134,12 @@ static unsigned x1_generate(uint8_t *out, const X1Key *k, const LookupRegion *r)
     b->label[L_CMP] = b->size;
     X1_OP(0x4d, 0x29, 0xc8);                         /* sub r8,r9 */
     b->label[L_FLAGS] = b->size;
+    x1_sub_flags(b, k);
+    return x1_finish(b);
+}
+
+static void x1_sub_flags(X1Emitter *b, const X1Key *k)
+{
     /* ARM uses no-borrow for C. QEMU tests bit 31 of NF and VF, and
      * tests the whole ZF word for zero. Capture both x86 flags first. */
     X1_OP(0x41, 0x0f, 0x93, 0xc2,                    /* setae r10b */
@@ -140,12 +153,81 @@ static unsigned x1_generate(uint8_t *out, const X1Key *k, const LookupRegion *r)
     X1_OP(0x44, 0x89, 0x99); x1_u32(b, k->nf);
     X1_OP(0x45, 0x09, 0xc3);                         /* or r11d,r8d */
     X1_OP(0x44, 0x89, 0x99); x1_u32(b, k->zf);
+}
+
+static unsigned x1_finish(X1Emitter *b)
+{
     if (b->failed) return 0;
     for (unsigned i = 0; i < b->refs; ++i) {
         unsigned pos = b->fix[i].pos, dst = b->label[b->fix[i].label];
         if (!dst || pos + 4 > b->size) return 0;
-        stl_le_p(out + pos, dst - (pos + 4));
+        stl_le_p(b->bytes + pos, dst - (pos + 4));
     }
     return b->size;
+}
+
+/* R8 starts as the guest address, R9 selects the live per-CPU TLB
+ * entry. A tag mismatch includes MMIO, dirty tracking, watched pages and
+ * permission failures. Aligned eight-byte accesses cannot span pages. */
+static void x1_translate_field(X1Emitter *b, const X1Key *k, bool write)
+{
+    X1_OP(0x4d, 0x89, 0xc1, 0x49, 0xc1, 0xe9, 14 - CPU_TLB_ENTRY_BITS);
+    X1_OP(0x4c, 0x23, 0x89); x1_u32(b, k->tlb + offsetof(CPUTLBDescFast, mask));
+    X1_OP(0x4c, 0x03, 0x89); x1_u32(b, k->tlb + offsetof(CPUTLBDescFast, table));
+    X1_OP(0x4d, 0x89, 0xc2, 0x49, 0x81, 0xe2);     /* r10 = page | low bits */
+    x1_u32(b, ~((1u << 14) - 1) | 7u);
+    X1_OP(0x4d, 0x3b, 0x51, offsetof(CPUTLBEntry, addr_read));
+    x1_jump(b, 0x85, L_MEMORY);
+    if (write) {
+        X1_OP(0x4d, 0x3b, 0x51, offsetof(CPUTLBEntry, addr_write));
+        x1_jump(b, 0x85, L_MEMORY);
+    }
+    X1_OP(0x4d, 0x03, 0x41, offsetof(CPUTLBEntry, addend));
+}
+
+static unsigned x1_generate_field(uint8_t *out, const X1Key *k)
+{
+    X1Emitter code = { .bytes = out, .profile = k->profile };
+    X1Emitter *b = &code;
+    uint32_t first = k->words[0], second = k->words[1];
+    if (k->kind == X1_COMPARE_EXCHANGE) {
+        unsigned old = (first >> 16) & 31, tmp = first & 31;
+        x1_gpr(b, 0x8b, X1_LEFT, (second >> 5) & 31);
+        x1_translate_field(b, k, true);
+        x1_charge(b, k, 1, 4, L_SLOW);
+        x1_gpr(b, 0x8b, X1_RIGHT, old);
+        x1_gpr(b, 0x8b, X1_TMP, second & 31);
+        X1_OP(0x4c, 0x89, 0xc8,                      /* rax = saved value */
+              0xf0, 0x4d, 0x0f, 0xb1, 0x10,          /* lock cmpxchg [r8],r10 */
+              0x49, 0x89, 0xc0);                     /* r8 = observed */
+        x1_gpr(b, 0x89, X1_LEFT, tmp);
+        x1_count(b, X1_CAS);
+        X1_OP(0x4d, 0x29, 0xc8);                     /* cmp observed,saved */
+        x1_sub_flags(b, k);
+        /* x1_sub_flags ends in OR of the two halves of the difference. */
+        x1_jump(b, 0x84, L_HIT);
+        x1_count(b, X1_COLLISION);
+    } else {
+        x1_gpr(b, 0x8b, X1_LEFT, (first >> 5) & 31);
+        X1_OP(0x49, 0x81, 0xc0); x1_u32(b, ((first >> 10) & 4095) * 8);
+        x1_translate_field(b, k, false);
+        x1_charge(b, k, 1, 2, L_SLOW);
+        X1_OP(0x4d, 0x8b, 0x00);                     /* mov r8,[r8] */
+        x1_gpr(b, 0x89, X1_LEFT, first & 31);
+        x1_count(b, X1_FIELD_READ);
+        X1_OP(0x4d, 0x85, 0xc0);                     /* test r8,r8 */
+        x1_jump(b, 0x85, L_HIT);
+    }
+    x1_exit_id(b, X1_MISS);
+    x1_jump(b, 0, L_DONE);
+    b->label[L_HIT] = b->size;
+    x1_exit_id(b, X1_HIT);
+    x1_jump(b, 0, L_DONE);
+    b->label[L_MEMORY] = b->size;
+    x1_count(b, X1_MEMORY_EXIT);
+    b->label[L_SLOW] = b->size;
+    x1_exit_id(b, X1_RETRY);
+    b->label[L_DONE] = b->size;
+    return x1_finish(b);
 }
 #undef X1_OP

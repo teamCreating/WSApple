@@ -75,7 +75,7 @@
   *  31           25  24  23                  5   4  3    0
 @@ -1461,4 +1463,7 @@
      reset_btype(s);
-+    if (cond == 1 && lookup_region_emit(s, addr)) {
++    if ((cond == 1 && lookup_region_emit(s, addr)) || x1_field_region(s, cond, addr)) {
 +        return;
 +    }
      if (cond < 0x0e) {
