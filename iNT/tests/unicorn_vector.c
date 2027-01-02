@@ -2,6 +2,7 @@
 #include "unicorn_pair_fixture.h"
 
 extern bool iuwp_have_ssse3, iuwp_have_fma;
+extern bool have_avx1_aarch64, have_avx2_aarch64;
 
 static void execute(uc_engine *uc, unsigned slot) {
     uint64_t pc = CODE + 4 * slot;
@@ -161,7 +162,7 @@ static void mmio(void) {
     OK(uc_close(uc));
 }
 
-static void widening(void) {
+static void widening(bool fallback) {
     uint32_t code[14] = {0x2f08a400, 0x6f08a400}; // UXTL, UXTL2 V0, V0
     unsigned count = 2;
     for (unsigned op = 8; op <= 12; op += 2)
@@ -169,6 +170,8 @@ static void widening(void) {
             for (unsigned high = 0; high < 2; ++high)
                 code[count++] = 0x0e610000 | op << 12 | u << 29 | high << 30;
     uc_engine *uc = open_engine(4096, code, sizeof(code));
+    bool avx1 = have_avx1_aarch64, avx2 = have_avx2_aarch64;
+    if (fallback) have_avx1_aarch64 = have_avx2_aarch64 = false;
     const uint16_t a[] = {0xffff, 0, 0x8000, 42, 1, 0xfefe, 0x7fff, 0x8080};
     const uint16_t b[] = {0x8001, 5, 0x8000, 0xffff, 0xfffa, 0xffff, 0x7fff, 33};
     for (unsigned i = 0; i < count; ++i) {
@@ -193,6 +196,28 @@ static void widening(void) {
             }
         }
     }
+    have_avx1_aarch64 = avx1;
+    have_avx2_aarch64 = avx2;
+    OK(uc_close(uc));
+}
+
+static void extraction(void) {
+    // EXT V0,V1,V2,#8, rotate V0 in place, then alias the second input.
+    const uint32_t code[] = {0x6e024020, 0x6e004000, 0x6e014001};
+    uc_engine *uc = open_engine(4096, code, sizeof(code));
+    const uint64_t a[] = {1, 2}, b[] = {3, 4};
+    uint64_t result[2];
+    OK(uc_reg_write(uc, UC_ARM64_REG_Q1, a));
+    OK(uc_reg_write(uc, UC_ARM64_REG_Q2, b));
+    execute(uc, 0);
+    OK(uc_reg_read(uc, UC_ARM64_REG_Q0, result));
+    REQUIRE(result[0] == 2 && result[1] == 3);
+    execute(uc, 1);
+    OK(uc_reg_read(uc, UC_ARM64_REG_Q0, result));
+    REQUIRE(result[0] == 3 && result[1] == 2);
+    execute(uc, 2);
+    OK(uc_reg_read(uc, UC_ARM64_REG_Q1, result));
+    REQUIRE(result[0] == 2 && result[1] == 1);
     OK(uc_close(uc));
 }
 
@@ -254,7 +279,9 @@ static void contiguous(unsigned page) {
 int main(void) {
     contiguous(4096);
     contiguous(16384);
-    widening();
+    extraction();
+    widening(false);
+    widening(true);
     arithmetic(false);
     tables(false);
     printf("Host SSSE3=%d FMA=%d\n", iuwp_have_ssse3, iuwp_have_fma);

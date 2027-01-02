@@ -53,6 +53,8 @@ if ($Architecture -eq 'x64') {
     $entryPoll = "$PSScriptRoot/unicorn/x64-entry-poll.patch"
     $neonF32 = "$PSScriptRoot/unicorn/neon-f32.patch"
     $neonVector = "$PSScriptRoot/unicorn/neon-vector.patch"
+    $inlineNeon = "$PSScriptRoot/unicorn/inline-neon.patch"
+    $key += " $((Get-FileHash -LiteralPath $inlineNeon).Hash)"
     $key += " $((Get-FileHash -LiteralPath $neonVector).Hash)"
     $key += " $((Get-FileHash -LiteralPath $neonF32).Hash)"
     $key += " $((Get-FileHash -LiteralPath $entryPoll).Hash)"
@@ -241,6 +243,9 @@ try {
                 git -C $repo apply --cached --whitespace=error -
             if ($LASTEXITCODE) { throw 'Cannot lower contiguous A64 vector transfers' }
         }
+        (Get-Content -LiteralPath $inlineNeon -Raw).Replace("`r`n", "`n") |
+            git -C $repo apply --cached --whitespace=error -
+        if ($LASTEXITCODE) { throw 'Cannot inline x64 NEON widening and extraction' }
     }
     if ($Architecture -eq 'arm64') {
         # Only modify the temporary index. Upstream emits x86 instructions
