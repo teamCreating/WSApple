@@ -1,0 +1,173 @@
+--- a/include/qemu.h
++++ b/include/qemu.h
+@@ -29,6 +29,8 @@
+     uint32_t flags;
+     /* RCU-enabled, writes protected by the ramlist lock */
+     QLIST_ENTRY(RAMBlock) next;
++    /* Independent of the size-sorted traversal used for host lookups. */
++    RAMBlock *lower, *higher;
+     size_t page_size;
+ };
+
+@@ -43,6 +45,7 @@
+ typedef struct RAMList {
+     bool freed;
+     RAMBlock *mru_block;
++    RAMBlock *highest;
+     RAMBlock *last_block;
+     QLIST_HEAD(, RAMBlock) blocks;
+ } RAMList;
+--- a/qemu/exec.c
++++ b/qemu/exec.c
+@@ -955,72 +955,54 @@
+     register_subpage(uc, fv, &remain);
+ }
+
+-static ram_addr_t find_ram_offset_last(struct uc_struct *uc, ram_addr_t size)
+-{
+-    ram_addr_t result = 0;
+-    RAMBlock *block = uc->ram_list.last_block;
+-
+-    result = block->offset + block->max_length;
+-
+-    if (result + size > RAM_ADDR_MAX) {
+-        abort();
+-    }
+-    return result;
+-}
+-
+-/* Allocate space within the ram_addr_t space that governs the
+- * dirty bitmaps.
+- * Called with the ramlist lock held.
+- */
+-static ram_addr_t find_ram_offset(struct uc_struct *uc, ram_addr_t size)
+-{
+-    RAMBlock *block, *next_block;
++/* The size list is optimized for host address lookups, not for finding
++ * holes. Keep adjacent RAM offsets linked so every gap costs one check.
++ * Do not link a candidate until the host allocation succeeds. */
++static ram_addr_t find_ram_offset(struct uc_struct *uc, ram_addr_t size,
++                                  RAMBlock **lower)
++{
++    RAMBlock *block;
+     ram_addr_t offset = RAM_ADDR_MAX, mingap = RAM_ADDR_MAX;
+-
+-    assert(size != 0); /* it would hand out same offset multiple times */
+-
+-    if (QLIST_EMPTY_RCU(&uc->ram_list.blocks)) {
++    const ram_addr_t align = (ram_addr_t)BITS_PER_LONG << TARGET_PAGE_BITS;
++
++    assert(size != 0);
++    *lower = uc->ram_list.highest;
++    if (!*lower) {
+         return 0;
+     }
+-
+     if (!uc->ram_list.freed) {
+-        return find_ram_offset_last(uc, size);
+-    }
+-
++        offset = (*lower)->offset + (*lower)->max_length;
++        if (size > RAM_ADDR_MAX - offset) {
++            abort();
++        }
++        return offset;
++    }
++
++    /* Preserve the allocation order for equally sized holes. A tightly
++     * packed initial block may end before the next bitmap boundary. Do
++     * not skip past its successor and allocate on top of a live block. */
+     RAMBLOCK_FOREACH(block) {
+-        ram_addr_t candidate, next = RAM_ADDR_MAX;
+-
+-        /* Align blocks to start on a 'long' in the bitmap
+-         * which makes the bitmap sync'ing take the fast path.
+-         */
+-        candidate = block->offset + block->max_length;
+-        candidate = ROUND_UP(candidate, BITS_PER_LONG << TARGET_PAGE_BITS);
+-
+-        /* Search for the closest following block
+-         * and find the gap.
+-         */
+-        RAMBLOCK_FOREACH(next_block) {
+-            if (next_block->offset >= candidate) {
+-                next = MIN(next, next_block->offset);
++        ram_addr_t end = block->offset + block->max_length;
++        ram_addr_t next = block->higher ? block->higher->offset : RAM_ADDR_MAX;
++        ram_addr_t candidate = ROUND_UP(end, align);
++        if (candidate < end || candidate >= next) {
++            continue;
++        }
++        ram_addr_t gap = next - candidate;
++        if (gap >= size && gap < mingap) {
++            *lower = block;
++            offset = candidate;
++            mingap = gap;
++            if (gap == size) {
++                break;
+             }
+         }
+-
+-        /* If it fits remember our place and remember the size
+-         * of gap, but keep going so that we might find a smaller
+-         * gap to fill so avoiding fragmentation.
+-         */
+-        if (next - candidate >= size && next - candidate < mingap) {
+-            offset = candidate;
+-            mingap = next - candidate;
+-        }
+-    }
+-
++    }
+     if (offset == RAM_ADDR_MAX) {
+         fprintf(stderr, "Failed to find gap of requested size: %" PRIu64 "\n",
+                 (uint64_t)size);
+         abort();
+     }
+-
+     return offset;
+ }
+
+@@ -1054,7 +1036,8 @@
+     RAMBlock *block;
+     RAMBlock *last_block = NULL;
+
+-    new_block->offset = find_ram_offset(uc, new_block->max_length);
++    RAMBlock *lower;
++    new_block->offset = find_ram_offset(uc, new_block->max_length, &lower);
+
+     if (!new_block->host) {
+         new_block->host = phys_mem_alloc(uc, new_block->max_length,
+@@ -1068,6 +1051,17 @@
+             return;
+         }
+         // memory_try_enable_merging(new_block->host, new_block->max_length);
++    }
++
++    new_block->lower = lower;
++    if (lower) {
++        new_block->higher = lower->higher;
++        lower->higher = new_block;
++    }
++    if (new_block->higher) {
++        new_block->higher->lower = new_block;
++    } else {
++        uc->ram_list.highest = new_block;
+     }
+
+     /* Keep the list sorted from biggest to smallest block.  Unlike QTAILQ,
+@@ -1169,6 +1163,14 @@
+     //    ram_block_notify_remove(block->host, block->max_length);
+     //}
+
++    if (block->lower) {
++        block->lower->higher = block->higher;
++    }
++    if (block->higher) {
++        block->higher->lower = block->lower;
++    } else {
++        uc->ram_list.highest = block->lower;
++    }
+     QLIST_REMOVE_RCU(block, next);
+     uc->ram_list.mru_block = NULL;
+     uc->ram_list.freed = true;

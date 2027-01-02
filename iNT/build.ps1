@@ -133,6 +133,9 @@ try {
                 $tlbTest = "build/$architecture/unicorn_shared_tlb.exe"
                 Invoke-BuildTool $zig cc -target $target -O2 -Wall -Wextra "-Ibuild/$architecture/include" tests/unicorn_shared_tlb.c "build/$architecture/unicorn.a" -o $tlbTest
                 Invoke-BuildTool "./$tlbTest"
+                $ramTest = "build/$architecture/unicorn_ram.exe"
+                Invoke-BuildTool $zig cc -target $target -O2 -Wall -Wextra "-Ibuild/$architecture/include" tests/unicorn_ram.c "build/$architecture/unicorn.a" -o $ramTest
+                Invoke-BuildTool "./$ramTest"
                 $lseTest = "build/$architecture/unicorn_lse.exe"
                 Invoke-BuildTool $zig cc -target $target -O2 -Wall -Wextra "-Ibuild/$architecture/include" tests/unicorn_lse.c "build/$architecture/unicorn.a" -o $lseTest
                 Invoke-BuildTool "./$lseTest"

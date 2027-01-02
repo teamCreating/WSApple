@@ -48,6 +48,8 @@ if ($Architecture -eq 'x64') {
     $key += " $((Get-FileHash -LiteralPath $sharedTlb).Hash)"
     $identityTlb = "$PSScriptRoot/unicorn/identity-tlb.patch"
     $key += " $((Get-FileHash -LiteralPath $identityTlb).Hash)"
+    $ramNeighbors = "$PSScriptRoot/unicorn/ram-neighbors.patch"
+    $key += " $((Get-FileHash -LiteralPath $ramNeighbors).Hash)"
     $compareRegister = "$PSScriptRoot/unicorn/compare-register.patch"
     $key += " $((Get-FileHash -LiteralPath $compareRegister).Hash)"
     $entryPoll = "$PSScriptRoot/unicorn/x64-entry-poll.patch"
@@ -179,6 +181,9 @@ try {
         git -C $repo apply --cached --whitespace=error -
     if ($LASTEXITCODE) { throw 'Cannot adapt Unicorn local store exit check' }
     if ($Architecture -eq 'x64') {
+        (Get-Content -LiteralPath $ramNeighbors -Raw).Replace("`r`n", "`n") |
+            git -C $repo apply --cached --whitespace=error -
+        if ($LASTEXITCODE) { throw 'Cannot index Unicorn RAM offsets' }
         (Get-Content -LiteralPath $localLoadExit -Raw).Replace("`r`n", "`n") |
             git -C $repo apply --cached --whitespace=error -
         if ($LASTEXITCODE) { throw 'Cannot adapt Unicorn local load exit check' }
