@@ -802,8 +802,10 @@ class Lifecycle(unittest.TestCase):
                     observe()
                     app.click(.5, target)
                     app.marker(b"pointer up")
-                    app.marker(b"idle frame submitted after input", observe)
-                    app.marker(b"idle frame submitted after input")
+                    # A slow preview or late model can consume a follow-up.
+                    # Observe the entire transition until the compositor
+                    # reports settlement, including its last full-scale paint.
+                    app.marker(b"input settled", observe)
                     observe()
                     print(f"ModalProbe {style} {direction} y={edges}")
                     closed, opened = (edges[0], edges[-1]) if direction == "present" else (edges[-1], edges[0])

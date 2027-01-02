@@ -6338,3 +6338,9 @@ Built the x64 host on e4e3075 with the existing imeCaret warnings. Fourteen stan
 The AVX translation of 128-bit EXT handled only a half-register shuffle. Keep that form and use the SSSE3-capable VPALIGNR path to extract any other byte window from the two source vectors. Skip the duplicate load for a rotation. Hosts without the required features retain the original lowering.
 
 Checked all 16 offsets with five register overlap patterns in both native and forced fallback configurations. The NEON and bounded RAM loop fixtures passed. A separate isolated modal lifecycle run observed one idle follow-up and an input-settled event while the harness was waiting for a second follow-up. Investigating that event contract separately. No user application benchmarks.
+
+## 2027-01-02 16:32:38 +08:00 — Wait for the actual end of modal transitions
+
+The interactive compositor can deliver a single final model frame after a costly preview. The modal fixture waited for two idle submissions even after the transition finished. Observe through the existing input-settled signal so slow and fast paths both inspect the final paint. Keep the intermediate-position checks, endpoint checks, button colors and completion callback assertions for both directions and both styles.
+
+Rebuilt the production x64 host on main. Vector, loop, scheduler and native body fixtures passed. The isolated input wake, modal, retained-window and typing lifecycle checks passed together. No existing application window was changed.
