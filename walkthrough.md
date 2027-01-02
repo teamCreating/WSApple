@@ -6344,3 +6344,9 @@ Checked all 16 offsets with five register overlap patterns in both native and fo
 The interactive compositor can deliver a single final model frame after a costly preview. The modal fixture waited for two idle submissions even after the transition finished. Observe through the existing input-settled signal so slow and fast paths both inspect the final paint. Keep the intermediate-position checks, endpoint checks, button colors and completion callback assertions for both directions and both styles.
 
 Rebuilt the production x64 host on main. Vector, loop, scheduler and native body fixtures passed. The isolated input wake, modal, retained-window and typing lifecycle checks passed together. No existing application window was changed.
+
+## 2027-01-02 16:43:58 +08:00 — Link recurrent ARM64 indirect destinations in the x64 application runtime
+
+Earlier Application Mode samples showed frequent register branches and returns inside Swift and Objective-C before the first page paint. Compare the fully decoded guest PC against a per-site destination directly in x64. Reuse the unused second jump slot as the guest address guard and the standard incoming link list for the native branch. Other targets continue through the existing two-way lookup. Respect address domains, execute revocation, code invalidation, polling, profiling and single stepping. Keep native publication and replay independent.
+
+Built the production x64 host. The new fixture checks that a link is installed even for the first translated block, exercises alternating BR, BLR and RET targets, changes code and permissions, unmaps and replaces memory, and verifies BLR X30 aliasing, a linked stop at the destination, cross-domain fallback and instrumentation. Eight CPU fixtures and four isolated input, animation, retained-window and typing checks passed. No user application was restarted or benchmarked.

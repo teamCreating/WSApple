@@ -98,6 +98,8 @@ if ($Architecture -eq 'x64') {
         $key += " forward $((Get-FileHash -LiteralPath $forward).Hash)"
         $sharedPoll = "$PSScriptRoot/unicorn/shared-poll.patch"
         $key += " $((Get-FileHash -LiteralPath $sharedPoll).Hash)"
+        $indirectLink = "$PSScriptRoot/unicorn/indirect-link.patch"
+        $key += " $((Get-FileHash -LiteralPath $indirectLink).Hash)"
         if ($PairedStores) {
             $ramLoop = "$PSScriptRoot/unicorn/ram-loop.patch"
             $key += " $((Get-FileHash -LiteralPath $ramLoop).Hash)"
@@ -279,6 +281,11 @@ try {
             (Get-Content -LiteralPath $ramLoop -Raw).Replace("`r`n", "`n") |
                 git -C $repo apply --cached --whitespace=error -
             if ($LASTEXITCODE) { throw 'Cannot coalesce ARM64 RAM loops' }
+        }
+        if ($ForwardRegisters) {
+            (Get-Content -LiteralPath $indirectLink -Raw).Replace("`r`n", "`n") |
+                git -C $repo apply --cached --whitespace=error -
+            if ($LASTEXITCODE) { throw 'Cannot guard recurring ARM64 branch destinations' }
         }
     }
     if ($Architecture -eq 'arm64') {
