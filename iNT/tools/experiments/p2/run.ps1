@@ -20,6 +20,11 @@ foreach ($name in 'baseline', 'candidate') {
     if ($LASTEXITCODE) { throw "Cannot compile $name" }
     & "$folder/$name.exe"
     if ($LASTEXITCODE) { throw "$name failed" }
+    & $zig cc -target x86_64-windows-gnu -O2 -Wall -Wextra "-I$folder/$name/include" `
+        "$PSScriptRoot/shared.c" $lib -o "$folder/$name-shared.exe"
+    if ($LASTEXITCODE) { throw "Cannot compile $name shared tests" }
+    & "$folder/$name-shared.exe"
+    if ($LASTEXITCODE) { throw "$name shared tests failed" }
 }
 if ($Cores) {
     if ($Cores.Count -ne 2) { throw 'Specify exactly two logical CPUs.' }

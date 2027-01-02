@@ -39,3 +39,26 @@ Two 12-group runs per CPU pair. The second run also included the shared-page che
 | Mixed | 4, 8 | 6.43% | 5.09% | 23/24 | 1.91× | 1.90× |
 
 The mixed chains consistently consumed fewer cycles. The short chains generally moved in the opposite direction, within local A/A variation. The mixed serial wall time reductions (6.39% and 7.01%) were also within A/A variation (8.97% and 7.69%). Keep the patch experimental until broader dependency patterns and real edge coverage justify changing the default.
+
+## Shared page and execution boundaries
+
+The shared test maps the same 4 KiB host allocation into two engines. A reader lock keeps the code image stable while a slice runs. Only a small set of register operations and local direct branches can bypass the memory lock. Each change of stop PC retires translations on the fixture's single code page. Without this step a previously translated block at the new stop PC could run past the checked range. Code updates take the writer lock and invalidate both engines.
+
+All other slices run under one memory lock. Guest stores advance a page generation. An engine clears stale exclusive state before its next locked slice, including when a peer restored the original value. This deliberately permits false retries across unrelated addresses. The fixture uses known terminating programs and no external writers. It does not cover live mappings, arbitrary guest control flow, callbacks that mutate memory, IPC or scheduler preemption.
+
+The untimed checks cover 256 contested updates per width (32 and 64 bits), restored values, CLREX, unmapped reads, concurrent reader progress while code publication is excluded, and 32 alternating code images. To repeat only the shared measurements after building, run the following from the repository root.
+
+```powershell
+./iNT/.venv/Scripts/python.exe ./iNT/tools/experiments/p2/compare.py ./iNT/build/p2 --shared-only --cores 2 6 --groups 12
+```
+
+Each pair compares forced serialization with gated execution in the same binary. Both workers run an ADD/SUBS/branch loop followed by a serialized shared load. Sparse samples run 3,000,000 iterations once. Frequent samples sum 64 intervals of 10,000 iterations. Timings include worker dispatch, translation retirement, retranslation and shared access. Register setup and verification are outside the timed interval. Each group randomly orders A/A and A/B processes. Each process alternates order for eight pairs, discards the first two and takes the median paired wall time reduction. A/A uses serialization on both sides.
+
+| Archive | CPUs | Sparse reduction | Sparse A/A absolute P90 | Frequent reduction | Frequent A/A absolute P90 |
+|---|---|---:|---:|---:|---:|
+| Baseline | 2, 6 | 49.22% | 6.74% | 46.69% | 13.37% |
+| Forwarding | 2, 6 | 48.67% | 4.50% | 49.29% | 12.70% |
+| Baseline | 4, 8 | 45.78% | 3.82% | 42.63% | 15.60% |
+| Forwarding | 4, 8 | 48.63% | 5.46% | 47.19% | 13.39% |
+
+All 12 groups per cell favored gated execution. Both workloads are compute-heavy. The controls show substantial variation with frequent boundaries, and the experiment does not establish an incremental gain from forwarding or predict game FPS.
