@@ -7,7 +7,7 @@
 #include "runloop.h"
 
 extern _Bool iuwp_capture_edges;
-extern _Bool iuwp_probe_idle;
+extern unsigned iuwp_idle_skip_limit;
 extern _Bool iuwp_update_number_pad(void *window);
 extern _Bool iuwp_wheel(void *window, const IuwpInput *event, _Bool refill);
 extern _Bool iuwp_composed_pan(void *window, uint32_t frame);
@@ -251,7 +251,8 @@ static void tick(CFRunLoopTimerRef timer, void *context) {
     static UIWindow *contact;
     static unsigned moves;
     static IuwpInput event;
-    static _Bool pending, yieldedInput, slowPaint, checkIdle;
+    static _Bool pending, yieldedInput, slowPaint;
+    static unsigned idleLimit;
     static _Bool deliveringKey;
     static double lastPaintStart, nextRefresh, holdUntil, motionUntil, panUntil, panLimit;
     static double actionTime;
@@ -525,10 +526,10 @@ static void tick(CFRunLoopTimerRef timer, void *context) {
         _Bool preview = interactive && slowPaint && !late && !contact && !wheel && followups == 2;
         // A static window can take several seconds to rasterize. Only
         // coalesce idle work, never a pending input or SwiftUI update.
-        iuwp_probe_idle = interactive && checkIdle && !needsFrame && !followups &&
-                          !contact && !status && !activationFrame && graphUpdatedAt <= lastPaintStart;
+        iuwp_idle_skip_limit = interactive && !needsFrame && !followups && !contact && !status &&
+                               !activationFrame && graphUpdatedAt <= lastPaintStart ? idleLimit : 0;
         int result = iuwp_compose_windows(sample && !wheel ? &motion : 0, preview, yieldToWheel);
-        iuwp_probe_idle = 0;
+        iuwp_idle_skip_limit = 0;
         iuwp_capture_edges = 0;
         if (result == IUWP_IDLE_UNCHANGED) {
             nextRefresh = CACurrentMediaTime() + .5;
@@ -569,7 +570,9 @@ static void tick(CFRunLoopTimerRef timer, void *context) {
         if (!preview && !motion) slowPaint = cost > .1;
         // Never skip the second frame after activation. The first scene
         // transaction can still be populating UIKit's window hierarchy.
-        checkIdle = !activationFrame && !preview && !motion && cost > .5;
+        // At the half-second idle cadence even a 100 ms paint can block
+        // the next tap. Recheck moderate-cost surfaces after four probes.
+        idleLimit = activationFrame || preview || motion ? 0 : cost > .5 ? 60 : slowPaint ? 4 : 0;
         // A scripted capture has a finite frame budget. Count render time
         // toward its half-second interval instead of adding idle backoff.
         double delay = (wheel || followups == 2) ? .1 : followups ? .35 : .5 + 4 * cost;

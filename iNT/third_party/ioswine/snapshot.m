@@ -230,26 +230,28 @@ typedef void (*PaintWindow)(void *window, void *context);
 // Optional observer installed by the injected bridge. Standalone snapshots
 // do not need to link a clock, logger or any additional frameworks.
 _Bool iuwp_capture_edges;
-_Bool iuwp_probe_idle;
+unsigned iuwp_idle_skip_limit;
 IuwpList (*iuwp_list_hint)(void *, double, unsigned, void **);
 _Bool (*iuwp_ime_caret_hint)(void *, double[4]);
 void (*iuwp_frame_marker)(const char *);
 #define MARK(phase) do { if (iuwp_frame_marker) iuwp_frame_marker(phase); } while (0)
 
-// Remember the last full model only. A missing counter, an uncommitted
-// context or multiple windows always take the normal snapshot path.
+// Remember only an accepted, full-size model. Every visible window must
+// participate in this check, in the same back-to-front order.
 typedef struct {
     uintptr_t window, context;
-    unsigned commit, width, height;
+    unsigned commit;
 } ModelStamp;
-static ModelStamp lastModel;
-static unsigned idleSkips;
-static ModelStamp modelStamp(UIView *view, unsigned width, unsigned height) {
+static ModelStamp lastModel[maxWindows];
+static unsigned lastCount, lastWidth, lastHeight, idleSkips;
+static double lastScale;
+static CGPoint lastOrigin;
+static ModelStamp modelStamp(UIView *view) {
     CALayer *layer = [view layer];
     if (![layer respondsToSelector:@selector(context)]) return (ModelStamp){0};
     id context = [layer context];
     if (![context respondsToSelector:@selector(commitId)]) return (ModelStamp){0};
-    return (ModelStamp){(uintptr_t)view, (uintptr_t)context, [context commitId], width, height};
+    return (ModelStamp){(uintptr_t)view, (uintptr_t)context, [context commitId]};
 }
 // Render a full-width slice of the list layer, independent of window chrome.
 // The layer's bounds origin follows the scroll offset, unlike the window.
@@ -393,18 +395,25 @@ static int render(Entry *entries, unsigned count, UIScreen *screen, double scale
         MARK(iuwp_capture_edges ? "skip-input" : "skip-wheel");
         return IUWP_DEFER_INPUT;
     }
-    ModelStamp stamp = {0};
-    if (screen && count == 1 && !preview && iuwp_list_hint)
-        stamp = modelStamp(entries[0].view, width, height);
+    ModelStamp stamps[maxWindows];
+    _Bool tracked = screen && !preview && iuwp_list_hint;
+    _Bool same = count == lastCount && width == lastWidth && height == lastHeight &&
+                 scale == lastScale && bounds.origin.x == lastOrigin.x && bounds.origin.y == lastOrigin.y;
+    for (unsigned i = 0; tracked && i < count; ++i) {
+        stamps[i] = modelStamp(entries[i].view);
+        tracked = stamps[i].commit != 0;
+        same = same && stamps[i].window == lastModel[i].window &&
+               stamps[i].context == lastModel[i].context && stamps[i].commit == lastModel[i].commit;
+    }
     // Retain a periodic repaint for in-place changes to externally backed
     // surfaces. Input and explicit graph updates bypass this check entirely.
-    if (iuwp_probe_idle && stamp.commit && stamp.window == lastModel.window &&
-        stamp.context == lastModel.context && stamp.commit == lastModel.commit &&
-        stamp.width == lastModel.width && stamp.height == lastModel.height && idleSkips < 60) {
+    unsigned limit = iuwp_idle_skip_limit;
+    if (count > 1 && limit > 4) limit = 4;
+    if (tracked && same && idleSkips < limit) {
         ++idleSkips;
         return IUWP_IDLE_UNCHANGED;
     }
-    if (iuwp_probe_idle) MARK(stamp.commit ? "idle-commit" : "idle-untracked");
+    if (limit) MARK(tracked ? "idle-commit" : "idle-untracked");
     // Live drag previews and transitions can share the same reduced surface.
     if (preview && width >= 320 && height >= 320 && !((width | height) & 1)) {
         width /= 2;
@@ -467,11 +476,14 @@ retry:
         unsigned char *edges = 0;
         _Bool retain = screen && width <= IW_SCENE_MAX_DIM && height <= IW_SCENE_MAX_DIM && retainWindows();
         _Bool subtree = 0;
-        if (iuwp_capture_edges && layer && extra && extra <= maxFrameBytes - count * bytes) {
+        if (layer && extra && extra <= maxFrameBytes - count * bytes) {
             // The displayable pixels are ready. Don't make a queued input
             // wait for two offscreen renders. Older hosts keep the old path.
-            if (iuwp_input_waiting() == 1) {
-                MARK("skip-edges");
+            if (!iuwp_capture_edges || iuwp_input_waiting() == 1) {
+                // A matching window commit cannot replace a missing scroll
+                // texture. Let the first quiet turn populate its edges.
+                tracked = 0;
+                if (iuwp_capture_edges) MARK("skip-edges");
             } else {
                 MARK("edges");
                 if (retain && !preview && layerServer() && list.top < list.bottom && list.bottom <= height) {
@@ -532,7 +544,12 @@ retry:
     free(pixels);
     if (split && status) { split = 0; goto retry; }
     if (!status) {
-        lastModel = stamp;
+        lastCount = tracked ? count : 0;
+        for (unsigned i = 0; i < lastCount; ++i) lastModel[i] = stamps[i];
+        lastWidth = width;
+        lastHeight = height;
+        lastScale = scale;
+        lastOrigin = bounds.origin;
         idleSkips = 0;
     }
     return status;

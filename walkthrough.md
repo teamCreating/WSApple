@@ -6300,3 +6300,9 @@ Added a deterministic ARM64 fixture for mixed sizes, changing insertion order, h
 When an iOS data allocation is added or released, the generic topology renderer inserts each live region into a growing array and searches for overlapping ranges. Reuse the pre-commit sorted mapping index during scoped identity-RAM updates. Merge the new region or omit the detached one, validate the live count, ownership, order, bounds and disjoint leaf properties and emit a single array. Keep the original priority renderer on mismatches, nested or non-RAM mappings, snapshots and teardown. Physical dispatch rebuilds and listener notifications still use the normal code.
 
 The mixed-order allocation, tagged TLB, LSE, load/store pair, branch invalidation, SVC and vector fixtures passed. The rebuilt launcher host passed isolated scene input and keyboard delivery. Installed it for new sessions with the current Musiver window left running. No application benchmark was run.
+
+## 2027-01-02 16:10:18 +08:00 — Coalesce unchanged interactive UIKit window stacks
+
+Several existing frame traces contain repeated paints costing 100–500 ms. Include these frames in the idle commit check, with up to four skipped half-second probes. Track every visible window in paint order along with its context, commit, dimensions, scale and screen origin. Multi-window stacks use the shorter bound. Keep the existing bound for very expensive single windows. Activation, input follow-ups, motion, graph updates, missing commits and uncollected list edges still require actual work. Keep scripted snapshots unchanged.
+
+Rebuilt the UIKit bridge. Isolated modal sheet and full-screen presentation and dismissal produced intermediate frames. Input wake, retained-window and typing probes passed. After the scroll-edge guard, the input wake, retained window, live drag and DirectComposition texture scrolling probes passed. These are functional checks, not app performance measurements.
