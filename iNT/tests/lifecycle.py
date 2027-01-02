@@ -708,31 +708,45 @@ class Lifecycle(unittest.TestCase):
             app.click(.2, .4)
             app.marker(b"pointer up")
             app.marker(b"frame submitted")
-            for _ in range(2):
-                app.marker(b"idle frame submitted after input")
+            # A slow dispatch can go straight to the final model.
+            app.marker(b"input settled")
             # Adjacent WM_CHAR messages may be combined into a single edit.
             # Flush the word before testing the UTF-16 pair and backspace.
             for letter in "Mango":
                 app.post(0x102, ord(letter), 1)
             app.marker(b"frame submitted")
-            app.marker(b"idle frame submitted after input")
+            app.marker(b"input settled")
             for unit in (0xd83d, 0xde42, 8):
                 app.post(0x102, unit, 1)
             app.marker(b"frame submitted")
-            app.marker(b"idle frame submitted after input")
+            app.marker(b"input settled")
             # Move in the real window, delete the last letter forward, and
             # insert it again. The field must recover the exact fixture.
             app.post(0x100, 0x25, 1)  # WM_KEYDOWN, VK_LEFT
             app.post(0x100, 0x2E, 1)  # VK_DELETE
             app.post(0x102, ord("o"), 1)
             app.marker(b"frame submitted")
-            app.marker(b"idle frame submitted after input")
+            app.marker(b"input settled")
+            # Cross the repeat batch boundary. Each backspace is a separate
+            # UIKit edit and the following character must not be dropped.
+            for letter in "123456789":
+                app.post(0x102, ord(letter), 1)
+            app.marker(b"frame submitted")
+            app.marker(b"input settled")
+            for _ in range(10):
+                app.post(0x102, 8, 1)  # WM_CHAR, as for the following letter
+            app.post(0x102, ord("o"), 1)
+            app.marker(b"frame submitted")
+            app.marker(b"input settled")
             output = app.close()
         edits = [line.split("textLength=")[1] for line in output.splitlines()
                  if line.startswith("EditProbe: edit field=destination ")]
-        self.assertEqual(edits[-5:], ["5 matchesFixture=1", "7 matchesFixture=0",
-                                     "5 matchesFixture=1", "4 matchesFixture=0",
-                                     "5 matchesFixture=1"], output)
+        expected = [f"{n} matchesFixture={int(n == 5)}" for n in range(13, 3, -1)]
+        self.assertEqual(edits[-11:], expected + ["5 matchesFixture=1"], output)
+        first = edits.index("5 matchesFixture=1")
+        self.assertEqual(edits[first:first + 5],
+                         ["5 matchesFixture=1", "7 matchesFixture=0", "5 matchesFixture=1",
+                          "4 matchesFixture=0", "5 matchesFixture=1"], output)
 
     def test_modal_motion(self):
         root, _, cmd = self.installed("ModalProbe", "360x780")

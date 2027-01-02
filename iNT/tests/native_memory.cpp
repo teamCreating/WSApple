@@ -4669,7 +4669,46 @@ static void checkTccExtensions() {
     require(client.release(first + 1) && client.accept(grant) > first + 256);
 }
 
+static void checkWindowHome() {
+    namespace fs = std::filesystem;
+    using namespace idroid::darwin;
+    const auto root = fs::temp_directory_path() / ("iuwp-window-home-" + std::to_string(GetCurrentProcessId()) +
+                                                   "-" + std::to_string(GetTickCount64()));
+    require(fs::create_directory(root));
+    Mounts paths;
+    paths.interactive = true;
+    paths.home = root / "home";
+    require(fs::create_directories(paths.home / "nested"));
+    Files files;
+    files.mount(paths);
+    auto probe = [&] {
+        auto fd = files.open("/Data/nested/file", O_RDONLY_, true);
+        if (!fd.error) require(!files.close(fd.value).error);
+        return fd;
+    };
+    require(probe().value == ENOENT_);
+    require(bool(std::ofstream(paths.home / "nested/file") << "one"));
+    require(!probe().error);
+    // Only the mount root remains pinned. Directory moves and new leaves
+    // inside it must be visible, including a formerly missing name.
+    fs::rename(paths.home / "nested", paths.home / "moved");
+    require(probe().value == ENOENT_);
+    require(fs::create_directory(paths.home / "nested"));
+    require(bool(std::ofstream(paths.home / "nested/file") << "two"));
+    require(!probe().error);
+    std::error_code ec;
+    fs::rename(paths.home, root / "other", ec);
+    require(bool(ec));
+    files.mount(Mounts{});
+    fs::rename(paths.home, root / "other");
+    fs::remove_all(root);
+}
+
 int main(int argc, char** argv) {
+    if (argc == 2 && std::string_view(argv[1]) == "--window-home") {
+        checkWindowHome();
+        return 0;
+    }
     if (argc == 2 && std::string_view(argv[1]) == "--reservations") {
         checkImmutableRanges();
         return 0;
@@ -4693,6 +4732,7 @@ int main(int argc, char** argv) {
         return 0;
     }
     checkTccExtensions();
+    if (argc == 1) checkWindowHome();
     if (argc == 2 && (std::string_view(argv[1]) == "--bench-advice" ||
                       std::string_view(argv[1]) == "--bench-protect" ||
                       std::string_view(argv[1]) == "--bench-copies")) {

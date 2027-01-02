@@ -252,6 +252,7 @@ static void tick(CFRunLoopTimerRef timer, void *context) {
     static _Bool pending, yieldedWheel, slowPaint;
     static _Bool deliveringKey;
     static double lastPaintStart, nextRefresh, holdUntil, motionUntil, panUntil, panLimit;
+    static double actionTime;
     // A synchronous UIKit call can run a nested loop. Do not consume the
     // next key or expire a clipboard action while the first is in progress.
     if (deliveringKey) return;
@@ -287,9 +288,10 @@ static void tick(CFRunLoopTimerRef timer, void *context) {
         }
         // A visible scene can draw before any window becomes key. Leave
         // input queued until the scene has a target for it.
-        // Keep DOWN, UP and keyboard events on separate run-loop turns.
+        // Keep DOWN, UP and distinct keyboard actions on separate turns.
         int status = window ? (pending ? 1 : iuwp_poll_input(&event)) : 0;
         if (status > 0) {
+            actionTime = 0;
             if (iuwp_frame_marker) frameMarker("input");
             pending = 0;
         }
@@ -324,12 +326,31 @@ static void tick(CFRunLoopTimerRef timer, void *context) {
         } else if (status > 0) {
             if (event.key) {
                 deliveringKey = 1;
+                double keyStart = interactive ? CACurrentMediaTime() : 0;
                 _Bool handled = event.key == IUWP_INPUT_DOCUMENT_DROP ?
                     iuwp_open_dropped_documents(iuwp_key_window()) :
                     iuwp_deliver_key(contact ? iuwp_key_window() : window, &event);
+                // Repeated backspace still goes through UIKit once per key.
+                // Bound the batch and leave the next distinct event for its
+                // own run-loop turn, including clipboard and pointer input.
+                if (interactive && handled && !contact && event.key == IUWP_KEY_DELETE) {
+                    for (unsigned i = 1; i < 8 && !background; ++i) {
+                        if (iuwp_key_window() != window || iuwp_poll_input(&event) <= 0) break;
+                        if (event.key != IUWP_KEY_DELETE) {
+                            pending = 1;
+                            break;
+                        }
+                        if (iuwp_frame_marker) frameMarker("input");
+                        if (!iuwp_deliver_key(window, &event)) break;
+                    }
+                }
                 deliveringKey = 0;
                 if (!handled) TRACE("input ignored");
-                else if (interactive) followups = 2;
+                else if (interactive) {
+                    followups = 2;
+                    actionTime = keyStart;
+                    CFRunLoopTimerSetNextFireDate(timer, CFAbsoluteTimeGetCurrent());
+                }
                 needsFrame = 1;
                 return;
             }
@@ -389,6 +410,8 @@ static void tick(CFRunLoopTimerRef timer, void *context) {
                     event.pointer.id != finger) return;
                 pending = 0;
             }
+            double releaseStart = interactive && event.pointer.phase == IUWP_POINTER_UP ?
+                                  CACurrentMediaTime() : 0;
             void *hit = !moves && event.pointer.phase == IUWP_POINTER_UP ? iuwp_touched_view() : 0;
             IuwpPointer delivery = event.pointer;
             if (hit && iuwp_web_tap(window, hit, delivery.x, delivery.y)) {
@@ -405,6 +428,7 @@ static void tick(CFRunLoopTimerRef timer, void *context) {
             } else if (event.pointer.phase == IUWP_POINTER_UP || event.pointer.phase == IUWP_POINTER_CANCEL) {
                 if (candidate) iuwp_focus_selection(window, candidate);
                 if (interactive && event.pointer.phase == IUWP_POINTER_UP) {
+                    actionTime = releaseStart;
                     TRACE("pointer up");
                     if (iuwp_frame_marker) frameMarker("released");
                     followups = 2;
@@ -452,9 +476,14 @@ static void tick(CFRunLoopTimerRef timer, void *context) {
             if (start < scrollQuietAt && start < nextRefresh + .5) return;
         }
         scrollQuietAt = 0;
-        // Host input starts a short sampling interval. A blinking caret or a
-        // repeating animation must not keep the software renderer busy forever.
-        if (needsFrame && followups && !contact) motionUntil = start + 1.25;
+        const double motionBudget = 1.25;
+        // Count time spent dispatching the action and laying out the new
+        // page. Starting a fresh animation budget here on a slow run loop
+        // would repeat the same settled page at reduced resolution.
+        if (needsFrame && followups && !contact)
+            motionUntil = (actionTime ? actionTime : start) + motionBudget;
+        _Bool late = interactive && needsFrame && followups == 2 && !contact &&
+                     actionTime && start >= motionUntil;
         _Bool motion = 0;
         _Bool sample = interactive && followups && !contact && start < motionUntil;
         // Retry next turn while the scene attaches or a transition starts.
@@ -469,7 +498,7 @@ static void tick(CFRunLoopTimerRef timer, void *context) {
         _Bool yieldToWheel = !yieldedWheel && !refilled && (wheel || iuwp_capture_edges);
         // On a slow software renderer, use the drag preview surface for
         // immediate feedback. The final follow-up always paints at full scale.
-        _Bool preview = interactive && slowPaint && !contact && !wheel && followups == 2;
+        _Bool preview = interactive && slowPaint && !late && !contact && !wheel && followups == 2;
         int result = iuwp_compose_windows(sample && !wheel ? &motion : 0, preview, yieldToWheel);
         if (result == IUWP_DEFER_WHEEL) yieldedWheel = 1;
         else if (!result) yieldedWheel = 0;
@@ -477,18 +506,29 @@ static void tick(CFRunLoopTimerRef timer, void *context) {
         if (iuwp_frame_marker) frameMarker(result ? "deferred" : "submitted");
         if (result) return;
         lastPaintStart = start;
+        actionTime = 0;
+        _Bool wasFollowing = followups != 0;
         if (needsFrame) TRACE("frame submitted");
         else if (motion) TRACE("animation frame submitted");
         else if (followups) {
             TRACE("idle frame submitted after input");
             --followups;
-            if (!followups && iuwp_frame_marker) frameMarker("settled");
         } else TRACE("idle frame submitted");
         needsFrame = 0;
         // Like ioswine's snapshot.c, sample briefly after a user action.
         // Bound that tail by frame count even on slow hosts.
         double finish = interactive ? CACurrentMediaTime() : CFAbsoluteTimeGetCurrent();
         double cost = finish - start;
+        if (late) {
+            // A late full model needs no immediate duplicate when painting
+            // alone exceeded the budget. Graph changes still wake idle views.
+            followups = cost < motionBudget ? 1 : 0;
+            if (iuwp_frame_marker) frameMarker("late-model");
+        }
+        if (wasFollowing && !followups) {
+            TRACE("input settled");
+            if (iuwp_frame_marker) frameMarker("settled");
+        }
         // When a preview alone consumed the motion budget, the next turn
         // should resolve the final model instead of repeating the preview.
         if (preview && followups == 2 && finish >= motionUntil) followups = 1;

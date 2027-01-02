@@ -1413,8 +1413,12 @@ public:
             mutations::Path item(hasSystemData() && !readOnlyMount && within(name, dataRoot()));
             // Only the host prefix and fixed firmware roots are pinned.
             // Reopen and inspect the final handle on every stat/open.
+            // A window owns its application container for the session. Reuse
+            // the checked chain up to /Data, never any mutable path inside it.
             const bool fixedRoot = readOnlyMount ? base == mounts.bundle || base == mounts.runtime ||
-                                                   base == mounts.sysroot : item.systemData && base == mounts.systemData;
+                                                   base == mounts.sysroot :
+                (item.systemData && base == mounts.systemData) ||
+                (!systemMode() && mounts.interactive && base == mounts.home);
             auto roots = fixedRoot ? &mountRoots : nullptr;
             GroupAcl inherited;
             auto check = item.systemData ? directoryCheck(flags & O_CREAT_ ? GroupAcl::addFile : 0u,

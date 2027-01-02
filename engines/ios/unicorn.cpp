@@ -179,6 +179,7 @@ class Engine final : public Memory {
         }
     };
     std::unique_ptr<FrameProfile> frames;
+    bool profileAllFrames = false;
 
     void profileFrame(Frame& frame) {
         auto& p = *frames;
@@ -239,7 +240,7 @@ class Engine final : public Memory {
             };
         }
         paths.present = [this, call = std::move(paths.present)](Frame frame) {
-            if (frame.metalDrawable) profileFrame(frame);
+            if (frame.metalDrawable || profileAllFrames) profileFrame(frame);
             call(std::move(frame));
         };
         process.load(image, file, args, paths, 0, startup);
@@ -1051,7 +1052,9 @@ public:
         const auto dispatchSetting = std::getenv("IUWP_PROFILE_DISPATCH");
         cpuTiming.profileDispatch = dispatchSetting && std::string_view(dispatchSetting) == "1";
         const auto frameSetting = std::getenv("IUWP_PROFILE_FRAMES");
-        const bool frameTiming = paths.present && frameSetting && std::string_view(frameSetting) == "1";
+        profileAllFrames = frameSetting && std::string_view(frameSetting) == "all";
+        const bool frameTiming = paths.present && frameSetting &&
+                                 (profileAllFrames || std::string_view(frameSetting) == "1");
         const bool timed = frameTiming || cpuTiming.profileDispatch || (timeSetting && std::string_view(timeSetting) == "1");
         if (timed) cpuTiming.start = ns();
         const bool metrics = (paths.init || paths.systemPid) && system_process::bootMetrics();

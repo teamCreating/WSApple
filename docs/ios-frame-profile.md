@@ -6,6 +6,12 @@ and ordinary startup benchmarks clear it. No guest modification or full
 syscall trace is required. Use one app run per log. Keep diagnostic logs
 local because the app can write private content to stderr.
 
+For Application Mode software windows, use `IUWP_PROFILE_FRAMES=all` to
+include bitmap submissions alongside Metal drawables. Combine this with
+`--guest-env IUWP_FRAME_TIMING=1` to separate the delay between release
+and composition from actual painting. A submitted bitmap can still be a
+loading screen. Verify the target page visually before reporting latency.
+
 ```powershell
 $env:IUWP_PROFILE_FRAMES = '1'
 # Run the usual iOS Metal window command with 2> frames.log
@@ -26,7 +32,7 @@ times, the top sampled pages and separate slow-frame distributions.
 ## Measurement boundaries
 
 * `iNTFrame` records cumulative monotonic nanoseconds and counters at
-  entry to a Metal submission. Frame N measures N−1 to N, including any
+  entry to each profiled submission. Frame N measures N−1 to N, including any
   previous blocking submission. The first frame has no preceding interval.
   A missing record breaks the series. The tool skips the gap.
 * Execution is emulator wall time less translation and traps. Scheduler
