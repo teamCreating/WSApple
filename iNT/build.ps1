@@ -133,6 +133,9 @@ try {
                 $tlbTest = "build/$architecture/unicorn_shared_tlb.exe"
                 Invoke-BuildTool $zig cc -target $target -O2 -Wall -Wextra "-Ibuild/$architecture/include" tests/unicorn_shared_tlb.c "build/$architecture/unicorn.a" -o $tlbTest
                 Invoke-BuildTool "./$tlbTest"
+                $lseTest = "build/$architecture/unicorn_lse.exe"
+                Invoke-BuildTool $zig cc -target $target -O2 -Wall -Wextra "-Ibuild/$architecture/include" tests/unicorn_lse.c "build/$architecture/unicorn.a" -o $lseTest
+                Invoke-BuildTool "./$lseTest"
                 foreach ($operation in 'load', 'store') {
                     $pairTest = "build/$architecture/unicorn_pair_$operation.exe"
                     Invoke-BuildTool $zig cc -target $target -O2 -Wall -Wextra "-Ibuild/$architecture/include" "tests/unicorn_pair_$operation.c" "build/$architecture/unicorn.a" -o $pairTest

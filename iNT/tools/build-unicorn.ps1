@@ -79,6 +79,8 @@ if ($Architecture -eq 'x64') {
         $key += " paired-stores $((Get-FileHash -LiteralPath $pairStore).Hash)"
         $vectorMemory = "$PSScriptRoot/unicorn/vector-memory.patch"
         $key += " $((Get-FileHash -LiteralPath $vectorMemory).Hash)"
+        $lseRam = "$PSScriptRoot/unicorn/lse-ram.patch"
+        $key += " $((Get-FileHash -LiteralPath $lseRam).Hash)"
     }
     $regions = "$PSScriptRoot/unicorn/cache-regions.patch"
     $key += " $((Get-FileHash -LiteralPath $regions).Hash)"
@@ -242,6 +244,9 @@ try {
             (Get-Content -LiteralPath $vectorMemory -Raw).Replace("`r`n", "`n") |
                 git -C $repo apply --cached --whitespace=error -
             if ($LASTEXITCODE) { throw 'Cannot lower contiguous A64 vector transfers' }
+            (Get-Content -LiteralPath $lseRam -Raw).Replace("`r`n", "`n") |
+                git -C $repo apply --cached --whitespace=error -
+            if ($LASTEXITCODE) { throw 'Cannot lower aligned A64 read-modify-write operations' }
         }
         (Get-Content -LiteralPath $inlineNeon -Raw).Replace("`r`n", "`n") |
             git -C $repo apply --cached --whitespace=error -

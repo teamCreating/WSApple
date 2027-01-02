@@ -1,0 +1,237 @@
+--- a/qemu/include/tcg/tcg-opc.h
++++ b/qemu/include/tcg/tcg-opc.h
+@@ -234,4 +234,8 @@
+     TCG_OPF_CALL_CLOBBER | TCG_OPF_SIDE_EFFECTS | TCG_OPF_64BIT)
+ #ifdef HOST_I386
++DEF(iuwp_cas, 1, 3, 1,
++    TCG_OPF_CALL_CLOBBER | TCG_OPF_SIDE_EFFECTS | TCG_OPF_64BIT)
++DEF(iuwp_ldadd, 1, 2, 1,
++    TCG_OPF_CALL_CLOBBER | TCG_OPF_SIDE_EFFECTS | TCG_OPF_64BIT)
+ DEF(iuwp_qmem, 0, 1, 2,
+     TCG_OPF_CALL_CLOBBER | TCG_OPF_SIDE_EFFECTS | TCG_OPF_64BIT)
+--- a/qemu/tcg/tcg.c
++++ b/qemu/tcg/tcg.c
+@@ -1208,4 +1208,6 @@
+     case INDEX_op_qemu_ld_i64:
+ #ifdef HOST_I386
++    case INDEX_op_iuwp_cas:
++    case INDEX_op_iuwp_ldadd:
+     case INDEX_op_iuwp_qmem:
+     case INDEX_op_iuwp_stp_le:
+@@ -1845,4 +1847,6 @@
+             case INDEX_op_qemu_ld_i64:
+ #ifdef HOST_I386
++            case INDEX_op_iuwp_cas:
++            case INDEX_op_iuwp_ldadd:
+             case INDEX_op_iuwp_qmem:
+             case INDEX_op_iuwp_stp_le:
+--- a/qemu/tcg/optimize.c
++++ b/qemu/tcg/optimize.c
+@@ -1533,4 +1533,6 @@
+             case INDEX_op_qemu_st_i32:
+ #ifdef HOST_I386
++            case INDEX_op_iuwp_cas:
++            case INDEX_op_iuwp_ldadd:
+             case INDEX_op_iuwp_qmem:
+             case INDEX_op_iuwp_stp_le:
+--- a/qemu/target/arm/translate-a64.c
++++ b/qemu/target/arm/translate-a64.c
+@@ -2574,4 +2574,13 @@
+ }
+
++/* Fuse only the non-parallel little-endian LSE expansion. Preserve the
++ * existing translation for memory hooks, byte and halfword operations,
++ * and all other atomic families including exclusive reservations. */
++static bool iuwp_direct_lse(DisasContext *s, int size)
++{
++    return (size == 2 || size == 3) && iuwp_pair_q(s) &&
++           !(s->uc->tcg_ctx->tb_cflags & CF_PARALLEL);
++}
++
+ static void gen_compare_and_swap(DisasContext *s, int rs, int rt,
+                                  int rn, int size)
+@@ -2587,4 +2596,9 @@
+     }
+     clean_addr = clean_data_tbi(s, cpu_reg_sp(s, rn));
++    if (iuwp_direct_lse(s, size)) {
++        tcg_gen_op5i_i64(tcg_ctx, INDEX_op_iuwp_cas, tcg_rs, clean_addr,
++                         tcg_rs, tcg_rt, make_memop_idx(size | MO_ALIGN, memidx));
++        return;
++    }
+     tcg_gen_atomic_cmpxchg_i64(tcg_ctx, tcg_rs, clean_addr, tcg_rs, tcg_rt, memidx,
+                                size | MO_ALIGN | s->be_data);
+@@ -3465,4 +3479,10 @@
+
+     tcg_rs = read_cpu_reg(s, rs, true);
++
++    if (o3_opc == 0 && iuwp_direct_lse(s, size)) {
++        tcg_gen_op4i_i64(tcg_ctx, INDEX_op_iuwp_ldadd, cpu_reg(s, rt), clean_addr,
++                         tcg_rs, make_memop_idx(size | MO_ALIGN, get_mem_index(s)));
++        return;
++    }
+
+     if (o3_opc == 1) { /* LDCLR */
+--- a/qemu/accel/tcg/tcg-runtime.c
++++ b/qemu/accel/tcg/tcg-runtime.c
+@@ -318,4 +318,41 @@
+ }
+
++/* Reproduce the normal serialized load / modify / store sequence on
++ * misses. Do not publish the old value when either access stops or
++ * faults. Even a mismatching CAS must check the write permission. */
++static uint64_t iuwp_lse_mmu(CPUArchState *env, target_ulong addr, TCGMemOpIdx oi,
++                             uintptr_t ra, uint64_t input, uint64_t value, bool cas)
++{
++    bool wide = (get_memop(oi) & MO_SIZE) == MO_64;
++    uint64_t old = wide ? helper_le_ldq_mmu(env, addr, oi, ra)
++                        : helper_le_ldul_mmu(env, addr, oi, ra);
++    if (cpu_loop_exit_requested(env_cpu(env))) {
++        finish_exit_request(env->uc, ra);
++    }
++    if (!wide) input = (uint32_t)input;
++    uint64_t next = cas ? (old == input ? value : old) : old + input;
++    if (wide) {
++        helper_le_stq_mmu(env, addr, next, oi, ra);
++    } else {
++        helper_le_stl_mmu(env, addr, (uint32_t)next, oi, ra);
++    }
++    if (cpu_loop_exit_requested(env_cpu(env))) {
++        finish_exit_request(env->uc, ra);
++    }
++    return old;
++}
++
++uint64_t iuwp_cas_mmu(CPUArchState *env, target_ulong addr, TCGMemOpIdx oi,
++                       uintptr_t ra, uint64_t expected, uint64_t desired)
++{
++    return iuwp_lse_mmu(env, addr, oi, ra, expected, desired, true);
++}
++
++uint64_t iuwp_ldadd_mmu(CPUArchState *env, target_ulong addr, TCGMemOpIdx oi,
++                         uintptr_t ra, uint64_t delta)
++{
++    return iuwp_lse_mmu(env, addr, oi, ra, delta, 0, false);
++}
++
+ /* Preserve scalar access order on misses, including a fault after a
+  * partial transfer, an MMIO callback or a request to stop execution. */
+--- a/qemu/tcg/tcg-ldst.inc.c
++++ b/qemu/tcg/tcg-ldst.inc.c
+@@ -27,4 +27,5 @@
+     bool iuwp_check_load_exit;
+     bool iuwp_pair;
++    bool iuwp_lse, iuwp_cas;
+     uint16_t iuwp_qmem;
+     uint8_t iuwp_store_rt2;
+--- a/qemu/tcg/i386/tcg-target.inc.c
++++ b/qemu/tcg/i386/tcg-target.inc.c
+@@ -1674,4 +1674,7 @@
+  *                                     uintxx_t val, int mmu_idx, uintptr_t ra)
+  */
++uint64_t iuwp_cas_mmu(CPUArchState *, target_ulong, TCGMemOpIdx, uintptr_t,
++                       uint64_t, uint64_t);
++uint64_t iuwp_ldadd_mmu(CPUArchState *, target_ulong, TCGMemOpIdx, uintptr_t, uint64_t);
+ void iuwp_qmem_mmu(CPUArchState *, target_ulong, TCGMemOpIdx, uintptr_t, unsigned);
+ uint64_t iuwp_ldp_le_mmu(CPUArchState *, target_ulong, TCGMemOpIdx, uintptr_t, uint64_t *);
+@@ -1768,4 +1771,15 @@
+     tgen_arithi(s, ARITH_AND + trexw, r1, tlb_mask, 0);
+
++    /* Read-modify-write needs BOTH complete tags from the same slot.
++     * MO_ALIGN includes the natural alignment bits in the comparison. */
++    if (which == -1) {
++        tcg_out_modrm_offset(s, OPC_CMP_GvEv + trexw, r1, r0,
++                             offsetof(CPUTLBEntry, addr_read));
++        tcg_out_opc(s, OPC_JCC_long + JCC_JNE, 0, 0, 0);
++        label_ptr[1] = s->code_ptr;
++        s->code_ptr += 4;
++        which = offsetof(CPUTLBEntry, addr_write);
++    }
++
+     /* cmp 0(r0), r1 */
+     tcg_out_modrm_offset(s, OPC_CMP_GvEv + trexw, r1, r0, which);
+@@ -1817,4 +1831,5 @@
+     label->iuwp_check_store_exit = check_store_exit;
+     label->iuwp_check_load_exit = false;
++    label->iuwp_lse = label->iuwp_cas = false;
+     label->iuwp_qmem = 0;
+     label->iuwp_pair = false;
+@@ -1843,4 +1858,25 @@
+     tcg_insn_unit **label_ptr = &l->label_ptr[0];
+     int rexw = (l->type == TCG_TYPE_I64 ? P_REXW : 0);
++
++    if (l->iuwp_lse) {
++        tcg_patch32(label_ptr[1], s->code_ptr - label_ptr[1] - 4);
++        tcg_patch32(label_ptr[0], s->code_ptr - label_ptr[0] - 4);
++        /* Save both operands before Win64 argument setup can overwrite
++         * an input register. The helper returns the prior value in RAX. */
++        QEMU_BUILD_BUG_ON(TCG_TARGET_CALL_STACK_OFFSET != 32);
++        QEMU_BUILD_BUG_ON(TCG_STATIC_CALL_ARGS_SIZE < 48);
++        tcg_out_st(s, TCG_TYPE_I64, TCG_REG_RAX, TCG_REG_ESP, 32);
++        if (l->iuwp_cas) {
++            tcg_out_st(s, TCG_TYPE_I64, l->datahi_reg, TCG_REG_ESP, 40);
++        }
++        tcg_out_mov(s, TCG_TYPE_PTR, tcg_target_call_iarg_regs[0], TCG_AREG0);
++        tcg_out_mov(s, TCG_TYPE_I64, TCG_REG_L1, l->addrlo_reg);
++        tcg_out_movi(s, TCG_TYPE_I32, tcg_target_call_iarg_regs[2], oi);
++        tcg_out_movi(s, TCG_TYPE_PTR, tcg_target_call_iarg_regs[3], (uintptr_t)l->raddr);
++        tcg_out_call(s, l->iuwp_cas ? (tcg_insn_unit *)iuwp_cas_mmu
++                                    : (tcg_insn_unit *)iuwp_ldadd_mmu);
++        tcg_out_jmp(s, l->raddr);
++        return true;
++    }
+
+     /* resolve label address */
+@@ -2308,4 +2344,31 @@
+         tcg_out_modrm_sib_offset(s, opc, TCG_REG_XMM0, base, index, 0, ofs);
+     }
++}
++
++static void tcg_out_iuwp_lse(TCGContext *s, const TCGArg *args, bool cas)
++{
++    TCGReg addr = args[1];
++    TCGReg value = cas ? args[3] : TCG_REG_RAX;
++    TCGMemOpIdx oi = args[cas ? 4 : 3];
++    MemOp op = get_memop(oi);
++    bool wide = (op & MO_SIZE) == MO_64;
++    tcg_insn_unit *labels[2];
++    tcg_debug_assert(args[0] == TCG_REG_RAX && args[2] == TCG_REG_RAX);
++    tcg_out_tlb_load(s, addr, 0, get_mmuidx(oi), op, 0, labels, -1);
++    /* LOCK CMPXCHG or LOCK XADD. The matched page is ordinary writable
++     * RAM. The input and the old memory value share the accumulator. */
++    tcg_out8(s, 0xf0);
++    tcg_out_modrm_sib_offset(s, P_EXT | (wide ? P_REXW : 0) | (cas ? 0xb1 : 0xc1),
++                             value, TCG_REG_L1, addr, 0, 0);
++    if (cas && !wide) {
++        /* A successful word comparison can leave the accumulator intact. */
++        tcg_out_modrm(s, OPC_MOVL_GvEv, TCG_REG_EAX, TCG_REG_EAX);
++    }
++    TCGLabelQemuLdst *l = add_qemu_ldst_label(s, true, true, false, oi,
++                                               TCG_REG_RAX, value, addr, 0,
++                                               s->code_ptr, labels);
++    l->iuwp_lse = true;
++    l->iuwp_cas = cas;
++    l->label_ptr[1] = labels[1];
+ }
+
+@@ -2644,4 +2707,8 @@
+     case INDEX_op_qemu_st_i64:
+         tcg_out_qemu_st(s, args, 1, false);
++        break;
++    case INDEX_op_iuwp_cas:
++    case INDEX_op_iuwp_ldadd:
++        tcg_out_iuwp_lse(s, args, opc == INDEX_op_iuwp_cas);
+         break;
+     case INDEX_op_iuwp_qmem:
+@@ -3319,4 +3386,12 @@
+                 : TARGET_LONG_BITS <= TCG_TARGET_REG_BITS ? &r_r_L
+                 : &r_r_L_L);
++    case INDEX_op_iuwp_cas: {
++        static const TCGTargetOpDef cas = { .args_ct_str = { "a", "L", "0", "L" } };
++        return &cas;
++    }
++    case INDEX_op_iuwp_ldadd: {
++        static const TCGTargetOpDef ldadd = { .args_ct_str = { "a", "L", "0" } };
++        return &ldadd;
++    }
+     case INDEX_op_iuwp_qmem: {
+         static const TCGTargetOpDef qmem = { .args_ct_str = { "L" } };

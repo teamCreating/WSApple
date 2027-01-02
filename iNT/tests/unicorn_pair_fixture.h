@@ -40,10 +40,12 @@ static bool fill(uc_engine *uc, uint64_t address, uc_mem_type type, uc_tlb_entry
     entry->perms = type == UC_MEM_FETCH ? UC_PROT_EXEC : UC_PROT_READ | UC_PROT_WRITE;
     return true;
 }
-static uc_engine *open_fixture(unsigned page, const uint32_t *code, size_t bytes, bool cache) {
+static uc_engine *open_cpu_fixture(unsigned page, const uint32_t *code, size_t bytes, bool cache,
+                                   bool max_cpu) {
     uc_engine *uc;
     OK(uc_open(UC_ARCH_ARM64, UC_MODE_ARM, &uc));
     OK(uc_ctl_set_page_size(uc, page));
+    if (max_cpu) OK(uc_ctl_set_cpu_model(uc, UC_CPU_ARM64_MAX));
     if (cache) {
         uc_hook hook;
         OK(uc_ctl_tlb_mode(uc, UC_TLB_VIRTUAL));
@@ -56,7 +58,10 @@ static uc_engine *open_fixture(unsigned page, const uint32_t *code, size_t bytes
     iuwp_bind_poll(uc, reset_budget, counter);
     return uc;
 }
-static uc_engine *open_engine(unsigned page, const uint32_t *code, size_t bytes) {
+static inline uc_engine *open_fixture(unsigned page, const uint32_t *code, size_t bytes, bool cache) {
+    return open_cpu_fixture(page, code, bytes, cache, false);
+}
+static inline uc_engine *open_engine(unsigned page, const uint32_t *code, size_t bytes) {
     return open_fixture(page, code, bytes, true);
 }
 
