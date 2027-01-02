@@ -6306,3 +6306,9 @@ The mixed-order allocation, tagged TLB, LSE, load/store pair, branch invalidatio
 Several existing frame traces contain repeated paints costing 100–500 ms. Include these frames in the idle commit check, with up to four skipped half-second probes. Track every visible window in paint order along with its context, commit, dimensions, scale and screen origin. Multi-window stacks use the shorter bound. Keep the existing bound for very expensive single windows. Activation, input follow-ups, motion, graph updates, missing commits and uncollected list edges still require actual work. Keep scripted snapshots unchanged.
 
 Rebuilt the UIKit bridge. Isolated modal sheet and full-screen presentation and dismissal produced intermediate frames. Input wake, retained-window and typing probes passed. After the scroll-edge guard, the input wake, retained window, live drag and DirectComposition texture scrolling probes passed. These are functional checks, not app performance measurements.
+
+## 2027-01-02 16:14:24 +08:00 — Retain jump targets when releasing ordinary iOS data
+
+The generic unmap path translated the data address as an instruction and cleared two jump-cache groups per guest page. On 16 KiB pages that can discard 8,192 slots for each page of a bitmap or heap allocation. The existing whole-allocation guard already removes all data TLB aliases before unmapping. Under that guard, retire any translated blocks by the live RAM block's physical offset without refilling a fetch entry or clearing unrelated branches. Keep the original unmap for executable memory, splits, cache mappings, snapshots and other engines.
+
+A new indirect-return check failed on the parent when unrelated heap data shared a cache group with code. The same check now records a second direct hit. RAM, alias and protection, LSE, load/store pair, indirect invalidation, SVC and vector checks passed. Rebuilt and installed the next-launch x64 runtime.

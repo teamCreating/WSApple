@@ -2,6 +2,7 @@
 #include "unicorn_pair_fixture.h"
 
 extern void iuwp_enable_identity_ram(uc_engine *);
+extern void iuwp_dispatch_stats(uc_engine *, uint64_t[15]);
 extern uc_err iuwp_paged_unmap(uc_engine *, uint64_t, uint64_t);
 extern uc_err iuwp_paged_protect(uc_engine *, uint64_t, uint64_t, uint32_t);
 
@@ -68,7 +69,32 @@ static void churn(unsigned page, bool identity) {
     OK(uc_close(uc));
 }
 
+static void data_unmap(void) {
+    // High address bits differ, but these 16 KiB pages have the same
+    // jump-cache group. A data release must not evict the return target.
+    enum { page = 16384 };
+    const uint64_t heap = CODE + UINT64_C(0x400000000);
+    const uint32_t code[] = {0xd65f03c0, 0x91000400, 0xd61f0040}; // ret ; add x0,x0,#1 ; br x2
+    const uint64_t stop = CODE + 0x400;
+    uint64_t stats[15] = {0};
+    uc_engine *uc = open_engine(page, code, sizeof code);
+    iuwp_enable_identity_ram(uc);
+    iuwp_dispatch_stats(uc, stats);
+    OK(uc_mem_map(uc, heap, page, UC_PROT_READ | UC_PROT_WRITE));
+    put(uc, UC_ARM64_REG_X30, CODE + 4);
+    put(uc, R0, 0);
+    put(uc, R2, stop);
+    OK(uc_emu_start(uc, CODE, stop, 0, 0));
+    OK(uc_emu_start(uc, CODE, stop, 0, 0));
+    REQUIRE(get(uc, R0) == 2 && stats[9] == 1);
+    OK(iuwp_paged_unmap(uc, heap, page));
+    OK(uc_emu_start(uc, CODE, stop, 0, 0));
+    REQUIRE(get(uc, R0) == 3 && stats[9] == 2);
+    OK(uc_close(uc));
+}
+
 int main(void) {
+    data_unmap();
     churn(4096, false);
     churn(16384, true);
     puts("RAM allocation order, gap reuse, protection and neighboring blocks passed");
