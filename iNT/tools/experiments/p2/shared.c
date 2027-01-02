@@ -4,7 +4,8 @@
 enum { CHAIN_BLOCKS = 16 };
 enum { LOAD64, STORE64, LOAD32, STORE32, STORE, CLEAR, READ, LOOP, PATCH = LOOP + 3,
        READ_LOOP = PATCH + 3, WRITE_LOOP = READ_LOOP + 3, LINEAR = WRITE_LOOP + 3,
-       CHAIN = LINEAR + 4, CHAIN_LENGTH = CHAIN_BLOCKS * 2 + 2 };
+       BYTE_LOAD = LINEAR + 4, HALF_LOAD = BYTE_LOAD + 2, PAIR_LOAD = HALF_LOAD + 2,
+       UPDATE = PAIR_LOAD + 2, SPIN = UPDATE + 5, CHAIN = SPIN + 1, CHAIN_LENGTH = CHAIN_BLOCKS * 2 + 2 };
 static const uint32_t program[] = {
     0xc85ffc60, // LDAXR X0,[X3]
     0xc801fc60, // STLXR W1,X0,[X3]
@@ -22,6 +23,12 @@ static const uint32_t program[] = {
     0xf9400060, 0xf1000442, 0x54ffffc1, // LDR, SUBS, B.NE
     0xf9000060, 0xf1000442, 0x54ffffc1, // STR, SUBS, B.NE
     0x91000400, 0x91000400, 0x91000400, 0x91000400, // straight-line ADDs
+    0x085ffc60, 0x0801fc60, // LDAXRB, STLXRB
+    0x485ffc60, 0x4801fc60, // LDAXRH, STLXRH
+    0xc87f8860, 0xc8218860, // LDAXP, STLXP
+    0xc87f8860, 0x91000400, 0xd5033bbf, 0xc8218860, // LDAXP, ADD, DMB ISH, STLXP
+    0x35ffff81, // CBNZ W1,update
+    0x35000001, // CBNZ W1,spin
 };
 
 typedef struct {
@@ -39,6 +46,7 @@ static DWORD WINAPI worker_main(void *opaque) {
         REQUIRE(WaitForSingleObject(w->start, INFINITE) == WAIT_OBJECT_0);
         if (w->stop) return 0;
         uc_err err = run_slice(&w->lane, w->first, w->count, w->serial);
+        REQUIRE(!w->lane.yielded);
         if (err) fprintf(stderr, "slice %u pc %llx %s\n", w->first,
                          (unsigned long long)get(w->lane.uc, UC_ARM64_REG_PC), uc_strerror(err));
         OK(err);
@@ -211,7 +219,9 @@ int main(int argc, char **argv) {
     check_ranges(w);
     check_overlap(w, READ);
     check_overlap(w, STORE);
-    check_host_write(w, page);
+    check_host_write(w);
+    check_alias(w);
+    check_progress(w);
     check_handoff(w);
     check_boundaries(w);
     check_retention(w);

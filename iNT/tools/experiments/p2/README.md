@@ -67,13 +67,13 @@ All 12 groups per cell favored gated execution. Both workloads are compute-heavy
 
 ## Lock granularity and targeted invalidation
 
-The current probe keeps the same one-page mapping and two private translators. While holding the code reader lock, it classifies a slice and reads the initial base register from the idle CPU. An unsigned-offset 32/64-bit LDR or STR may lead a loop only when the rest of the slice has local control flow and cannot modify the base. Single-instruction LDXR/LDAXR and STXR/STLXR are also recognized. All accesses must fit a single 64-byte stripe. The stripe size is an experimental synchronization choice.
+At 2ed3ee9 the probe kept the same one-page mapping and two private translators. While holding the code reader lock, it classifies a slice and reads the initial base register from the idle CPU. An unsigned-offset 32/64-bit LDR or STR may lead a loop only when the rest of the slice has local control flow and cannot modify the base. Single-instruction LDXR/LDAXR and STXR/STLXR are also recognized. All accesses must fit a single 64-byte stripe. The stripe size is an experimental synchronization choice.
 
 Lock order is code, page, stripe. A known access holds the page lock shared and takes the stripe shared for reads or exclusive for writes. Register-only slices skip both memory locks. Unknown or spanning accesses take the page lock exclusively and discard exclusive state at the boundaries. This conservative fallback can force retries if an unsupported exclusive sequence is split. A store advances every touched stripe's generation, even when it restores the previous bytes. A conditional store checks its reservation under the same lock. Host copies must participate in this protocol too.
 
 The pinned Unicorn revision checks the stop address during translation in `translate-a64.c`. Its return path in `softmmu/cpus.c` invalidates the preceding byte to retire the old exit. For a changed stop the probe removes translations overlapping the **new** four-byte stop instruction. For code publication the writer waits for all readers, updates both engines and invalidates translations overlapping the changed instruction. A generated-edge hook counts 15 interior translations on a cold 16-block chain, zero on the targeted revisit and 15 on a whole-page revisit. The count excludes the exit block.
 
-### Before iOS scheduler integration
+### Initial handoff tests at 2ed3ee9
 
 The tests exercise the CPU portion of `engines/ios/unicorn.cpp` context handoff in isolation. They use real Unicorn CPU snapshots and a test recovery callback for the synchronization check in `Engine::resume`. The production scheduler and its ready queue remain unchanged.
 
@@ -82,7 +82,7 @@ The tests exercise the CPU portion of `engines/ios/unicorn.cpp` context handoff 
 - Check duplicate ownership rejection, same-lane and cross-lane restores, TLS, SP, flags, SIMD state, resume PC and exclusive retry after a switch. A changed synchronization generation invokes the recovery callback.
 - Alternate shortened and extended straight-line slices on both engines and replace an interior instruction. Check the resulting PC and register value.
 
-Before live use, coordinate the actual ready queue, work budgets, pending syscall results, IPC and VM mapping lifetimes. Account for aliases and every host writer. Validate restartable ranges with the real process callback and guarantee forward progress for unsupported exclusive sequences. The experiment assumes an idle destination CPU, known terminating code, one mapped data page and no asynchronous remapping.
+The timing table below belongs to this earlier locking experiment.
 
 ### Granularity measurements
 
@@ -114,3 +114,18 @@ Both arms use both workers. Readers compare page-exclusive locking against share
 | adjacent | candidate | 4, 8 | -1.96% | 22.00% | 11/24 |
 
 The concurrent reader and disjoint writer reductions were well above local control variation. The chain also reduced translation work in the deterministic edge check. Timing was noisier for short dispatches. The adjacent case stayed within control variation and showed no reliable gain. These measurements do not establish a game frame rate or rank the two archives.
+
+## Scheduler pre-integration checks
+
+The default `run.ps1` command builds `scheduler.cpp` as a standalone C++20 test with private access enabled for that translation unit only. The test includes the iOS Unicorn engine source directly, with no application entry point or boot. The same object links separately to both experimental archives. The shared C tests still run two independent engines. These are complementary tests of the serial scheduler and the proposed parallel memory protocol.
+
+| Area | Deterministic assertions |
+|---|---|
+| Ready queue and preemption | Real `Engine::countBlock` stops before the second two-instruction block of a four-instruction quantum. Check remaining process budget, PC, TLS and thread port, resume exactly once, then check 128 alternating rotations. A suspended peer leaves the live CPU in place. |
+| VM lifetime | The mapping writer drains slices and host copies before mapping, protecting or removing the second view on both CPUs. Both views resolve to the same stripe generations. Check 16 cycles including a read-only fault, an unmapped fault, stale host tickets, cross-view conflicts and remap at the same address. The scheduler test also maps two guest views through `Engine::mapShared`. |
+| IPC and syscall resume | Real semaphore wait/signal traps feed `Process::pollWaits`. Verify wake-before-signaller ordering, held waiters, pending arm thread state, restart PC after a synchronization change, and single consumption. Expire a waiter before polling to compare Mach status with BSD errno. An injected lock completion covers the optional second result and carry flag. |
+| Exclusive progress | Check byte, halfword, word, doubleword and pair contention. Cut a paired exclusive update at every interior boundary. Force two contenders through 128 failed/successful pairs and let guest CBNZ retry. Verify exactly 256 increments and an unchanged upper half. An intentionally spinning fallback yields at a block boundary and releases the memory lock. |
+
+The page lock protects a conservative generation snapshot when the decoder cannot identify a single reservation stripe. A later conditional or complex fragment validates the snapshot before proceeding. This preserves an uninterrupted monitor across a split while still rejecting a write that restores the same bytes. A fault, thread switch or mapping mutation discards stale state. Aliased host copies require a current mapping generation and write access.
+
+Tests use counts, register values, PCs, queue state and memory contents as pass criteria. Finite event timeouts guard against hangs. No short wall-time delta is interpreted as a speedup. The standalone scheduler remains single-owner. The two-worker fixture models one backing object with one extra alias and explicit host copies. It does not exercise arbitrary application mappings, all host write paths or concurrent live process callbacks. The fallback budget bounds gate occupancy in the tested loops. It cannot prove fairness under arbitrary guest contention.

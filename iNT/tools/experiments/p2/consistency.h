@@ -7,17 +7,17 @@ static void check_ranges(Worker *w) {
     uint32_t self_load[] = {0xf9400063, program[LOOP + 1], program[LOOP + 2]};
     uint32_t pair_access[] = {program[READ], program[STORE]};
     uint32_t offset[] = {0xf9402060}; // LDR X0,[X3,#64]
-    REQUIRE(plan_slice(a->uc, base_change, 3).stripe == ALL);
-    REQUIRE(plan_slice(a->uc, self_load, 3).stripe == ALL);
-    REQUIRE(plan_slice(a->uc, pair_access, 2).stripe == ALL);
-    REQUIRE(plan_slice(a->uc, offset, 1).stripe == 1);
+    REQUIRE(plan_slice(a, base_change, 3).stripe == ALL);
+    REQUIRE(plan_slice(a, self_load, 3).stripe == ALL);
+    REQUIRE(plan_slice(a, pair_access, 2).stripe == ALL);
+    REQUIRE(plan_slice(a, offset, 1).stripe == 1);
     uint32_t from_sp = 0xf94003e0;
     put(a->uc, UC_ARM64_REG_SP, DATA + PAGE_BYTES - 8);
-    REQUIRE(plan_slice(a->uc, &from_sp, 1).stripe == ALL - 1);
+    REQUIRE(plan_slice(a, &from_sp, 1).stripe == ALL - 1);
     put(a->uc, UC_ARM64_REG_SP, DATA + PAGE_BYTES - 4);
-    REQUIRE(plan_slice(a->uc, &from_sp, 1).stripe == ALL);
-    REQUIRE(plan_slice(a->uc, program + READ_LOOP, 3).stripe == 0);
-    REQUIRE(plan_slice(a->uc, program + WRITE_LOOP, 3).stripe == 0);
+    REQUIRE(plan_slice(a, &from_sp, 1).stripe == ALL);
+    REQUIRE(plan_slice(a, program + READ_LOOP, 3).stripe == 0);
+    REQUIRE(plan_slice(a, program + WRITE_LOOP, 3).stripe == 0);
 
     // Each engine must keep its own reservation across a peer's disjoint write.
     put(b->uc, UC_ARM64_REG_X3, DATA + STRIPE);
@@ -36,7 +36,7 @@ static void check_ranges(Worker *w) {
     put(a->uc, UC_ARM64_REG_X3, DATA + STRIPE - 8);
     dispatch(w, LOAD64, 1, false);
     put(a->uc, UC_ARM64_REG_X3, DATA + STRIPE - 4);
-    REQUIRE(plan_slice(a->uc, program + STORE, 1).stripe == ALL);
+    REQUIRE(plan_slice(a, program + STORE, 1).stripe == ALL);
     OK(run_slice(a, READ, 1, false));
     uint64_t left = a->space->stripes[0].writes, right = a->space->stripes[1].writes;
     OK(run_slice(a, STORE, 1, false));
@@ -71,7 +71,7 @@ static void check_overlap(Worker *w, unsigned first) {
     put(w[1].lane.uc, UC_ARM64_REG_X3, DATA + (write ? STRIPE : 0));
     submit(w, first, count, false);
     REQUIRE(WaitForSingleObject(w->entered, 30000) == WAIT_OBJECT_0);
-    REQUIRE(!TryAcquireSRWLockExclusive(&space->code_lock));
+    REQUIRE(!TryAcquireSRWLockExclusive(&space->mapping_lock));
     if (first != PATCH) {
         REQUIRE(!TryAcquireSRWLockExclusive(&space->memory_lock));
         REQUIRE(!TryAcquireSRWLockExclusive(&space->stripes[0].lock));
@@ -138,16 +138,13 @@ static uint64_t recover(uint64_t pc) {
     return CODE + LOAD64 * 4;
 }
 
-static void check_host_write(Worker *w, void *page) {
+static void check_host_write(Worker *w) {
     Lane *lane = &w->lane;
     AddressSpace *space = lane->space;
     OK(run_slice(lane, LOAD64, 1, false));
     uint64_t value = get(lane->uc, R0);
     // A host-side copy bypasses the guest hook. Publish even identical bytes.
-    AcquireSRWLockExclusive(&space->memory_lock);
-    memcpy(page, &value, sizeof(value));
-    record_store(space, 0, sizeof(value));
-    ReleaseSRWLockExclusive(&space->memory_lock);
+    REQUIRE(host_store(space, space->generation, DATA, &value, sizeof(value)));
     OK(run_slice(lane, STORE64, 1, false));
     REQUIRE(get(lane->uc, R1) == 1);
     // No handoff or intervening write on the keep-CPU path.
@@ -221,4 +218,111 @@ static void check_retention(Worker *w) {
     }
     lane->space->wide = false;
     OK(uc_hook_del(lane->uc, hook));
+}
+
+static void check_alias(Worker *w) {
+    Lane *a = &w[0].lane, *b = &w[1].lane;
+    AddressSpace *space = a->space;
+    uint64_t alias = DATA + 2 * PAGE_BYTES;
+    unsigned rw = UC_PROT_READ | UC_PROT_WRITE;
+    put(b->uc, UC_ARM64_REG_X3, alias);
+    for (unsigned i = 0; i < 16; ++i) {
+        set_alias(space, alias, rw);
+        uint64_t epoch = space->generation;
+        uint64_t value = i + 100;
+        REQUIRE(host_store(space, epoch, alias, &value, sizeof(value)));
+        REQUIRE(!host_store(space, epoch, alias + PAGE_BYTES - 1, &value, sizeof(value)));
+        dispatch(w, LOAD64, 1, false);
+        REQUIRE(get(a->uc, R0) == value && get(b->uc, R0) == value);
+        // A guest write via the alias restores the same bytes.
+        OK(run_slice(b, STORE, 1, false));
+        OK(run_slice(a, STORE64, 1, false));
+        REQUIRE(get(a->uc, R1) == 1);
+        dispatch(w, LOAD64, 1, false);
+        dispatch(w, STORE64, 1, false);
+        REQUIRE(get(a->uc, R1) + get(b->uc, R1) == 1);
+        OK(run_slice(a, LOAD64, 1, false));
+        REQUIRE(host_store(space, epoch, alias, &value, sizeof(value)));
+        OK(run_slice(a, STORE64, 1, false));
+        REQUIRE(get(a->uc, R1) == 1);
+        set_alias(space, alias, UC_PROT_READ);
+        REQUIRE(!host_store(space, space->generation, alias, &value, sizeof(value)));
+        REQUIRE(run_slice(b, STORE, 1, false) == UC_ERR_WRITE_PROT);
+        OK(run_slice(b, READ, 1, false));
+        REQUIRE(get(b->uc, R0) == value);
+        set_alias(space, alias, rw);
+        OK(run_slice(b, LOAD64, 1, false));
+        set_alias(space, alias, 0);
+        put(a->uc, UC_ARM64_REG_X3, alias);
+        REQUIRE(run_slice(a, READ, 1, false) == UC_ERR_READ_UNMAPPED);
+        put(a->uc, UC_ARM64_REG_X3, DATA);
+        set_alias(space, alias, rw);
+        REQUIRE(!host_store(space, epoch, alias, &value, sizeof(value)));
+        OK(run_slice(b, STORE64, 1, false));
+        REQUIRE(get(b->uc, R1) == 1);
+        set_alias(space, alias, 0);
+    }
+    put(b->uc, UC_ARM64_REG_X3, DATA);
+}
+
+static void check_progress(Worker *w) {
+    Lane *a = &w->lane, *b = &w[1].lane;
+    AddressSpace *space = a->space;
+    uint64_t initial[] = {0, UINT64_C(0x1122334455667788)};
+    for (unsigned load = BYTE_LOAD; load <= PAIR_LOAD; load += 2) {
+        REQUIRE(host_store(space, space->generation, DATA, initial, sizeof(initial)));
+        for (unsigned i = 0; i < 64; ++i) {
+            dispatch(w, load, 1, false);
+            REQUIRE(get(a->uc, R0) == i && get(b->uc, R0) == i);
+            put(a->uc, R0, i + 1);
+            put(b->uc, R0, i + 1);
+            dispatch(w, load + 1, 1, false);
+            REQUIRE(get(a->uc, R1) + get(b->uc, R1) == 1);
+        }
+    }
+
+    // No interference. Every cut, including inside the page-locked fallback,
+    // must complete on the first attempt without manufacturing a success.
+    REQUIRE(host_store(space, space->generation, DATA, initial, sizeof(initial)));
+    unsigned expected = 0;
+    for (unsigned cut = 1; cut < 4; ++cut) {
+        OK(run_slice(a, UPDATE, cut, false));
+        OK(run_slice(a, UPDATE + cut, 4 - cut, false));
+        REQUIRE(get(a->uc, R1) == 0);
+        ++expected;
+    }
+    // Hold the same value across a host write. The old snapshot must fail.
+    OK(run_slice(a, UPDATE, 2, false));
+    REQUIRE(host_store(space, space->generation, DATA + 8, initial + 1, 8));
+    OK(run_slice(a, UPDATE + 2, 2, false));
+    REQUIRE(get(a->uc, R1) == 1);
+
+    // A waiter spinning in a fallback must yield before it can starve a
+    // peer. Its saved PC points at the unexecuted instruction.
+    put(a->uc, R1, 1);
+    OK(run_slice(a, SPIN, 1, false));
+    REQUIRE(a->yielded && get(a->uc, UC_ARM64_REG_PC) == CODE + SPIN * 4);
+    REQUIRE(TryAcquireSRWLockExclusive(&space->memory_lock));
+    ReleaseSRWLockExclusive(&space->memory_lock);
+    OK(run_slice(b, READ, 1, false));
+    put(a->uc, R1, 0);
+    OK(run_slice(a, SPIN, 1, false));
+    REQUIRE(!a->yielded && get(a->uc, UC_ARM64_REG_PC) == CODE + CHAIN * 4);
+
+    // Both guests execute CBNZ. Only the losing CPU branches back to LDAXP
+    // under the page gate. The fixture pins the PC and checks both outcomes.
+    for (unsigned i = 0; i < 128; ++i) {
+        dispatch(w, UPDATE, 2, false);
+        dispatch(w, UPDATE + 2, 2, false);
+        REQUIRE(get(a->uc, R1) + get(b->uc, R1) == 1);
+        REQUIRE(get(a->uc, UC_ARM64_REG_PC) == CODE + (UPDATE + 4) * 4);
+        REQUIRE(get(b->uc, UC_ARM64_REG_PC) == CODE + (UPDATE + 4) * 4);
+        dispatch(w, UPDATE + 4, 1, false);
+        REQUIRE(!get(a->uc, R1) && !get(b->uc, R1));
+        REQUIRE(get(a->uc, UC_ARM64_REG_PC) == CODE + SPIN * 4);
+        REQUIRE(get(b->uc, UC_ARM64_REG_PC) == CODE + SPIN * 4);
+        expected += 2;
+        OK(run_slice(a, PAIR_LOAD, 1, false));
+        REQUIRE(get(a->uc, R0) == expected && get(a->uc, R2) == initial[1]);
+    }
 }
